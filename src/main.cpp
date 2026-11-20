@@ -1,0 +1,222 @@
+#include "css.h"
+#include "dom.h"
+#include "js.h"
+#include "layout.h"
+#include "wasm.h"
+#include "page.h"
+#include "paint.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <vector>
+#include <string>
+
+using namespace nordwind;
+
+namespace {
+
+void count_text(const Box* b, int& lines, size_t& chars) {
+    if (!b) return;
+    for (const TextBox& tb : b->textboxes) {
+        ++lines;
+        chars += tb.text.size();
+    }
+    for (const Box* c : b->children) count_text(c, lines, chars);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // `--run-wasm <file.wasm> [args...]`: execute a WASI module as a command.
+    // This is the proof path for "another language inside wasm" -- whatever the
+    // module was compiled from, the engine only sees `_start` and its output.
+    if (argc >= 3 && std::string(argv[1]) == "--run-wasm") {
+        if (std::getenv("NW_WASM_DEBUG")) nw_install_crash_handler();
+        std::string err;
+        auto inst = WasmInstance::load_file(argv[2], err);
+        if (!inst) {
+            std::fprintf(stderr, "nordwind: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<std::string> wasm_argv{argv[2]};
+        for (int i = 3; i < argc; ++i) wasm_argv.push_back(argv[i]);
+        std::string out;
+        if (!inst->instantiate(err)) {
+            std::fprintf(stderr, "nordwind: %s\n", err.c_str());
+            return 1;
+        }
+        const bool ok = inst->has_function("_start")
+                            ? inst->run_wasi("_start", wasm_argv, "", out, err)
+                            : inst->run_wasi("main", wasm_argv, "", out, err);
+        std::fputs(out.c_str(), stdout);
+        if (!ok) {
+            std::fprintf(stderr, "nordwind: wasm: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    // `--run-js <script.js> [engine.wasm]`: run JavaScript by feeding the source
+    // to the QuickJS reactor module that is itself compiled to wasm. The engine
+    // is the only thing touching the wasm runtime; the script never runs
+    // natively.
+    if (argc >= 3 && std::string(argv[1]) == "--run-js") {
+        if (std::getenv("NW_WASM_DEBUG")) nw_install_crash_handler();
+        const std::string engine = argc >= 4 ? argv[3] : "";
+        std::string out;
+        std::string err;
+        const bool ok = nordwind::run_js_file(argv[2], engine, out, err);
+        std::fputs(out.c_str(), stdout);
+        if (!ok) {
+            std::fprintf(stderr, "nordwind: js: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    // `--measure <text>`: report HarfBuzz advances at a few sizes so wrapping can
+    // be compared with a real browser's canvas measureText.
+    if (argc >= 3 && std::string(argv[1]) == "--measure") {
+        const std::string text = argv[2];
+        const char* family = argc >= 4 ? argv[3] : "serif";
+        const float size = argc >= 5 ? static_cast<float>(std::atof(argv[4])) : 16.0f;
+        std::printf("%.2f (%s %.1fpx)\n", measure_text_width_family(text, size, false, family),
+                    family, size);
+        return 0;
+    }
+
+    std::string input = "samples/layout-rich.html";
+    std::string out_png;
+    int width = 800;
+    bool dump_none = false;
+    bool dump_boxes = false;
+    bool dump_hidden = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "-o" || a == "--png") && i + 1 < argc) {
+            out_png = argv[++i];
+        } else if (a == "--css-dump-none") {
+            dump_none = true;
+        } else if (a == "--dump-boxes") {
+            dump_boxes = true;
+        } else if (a == "--dump-hidden") {
+            dump_hidden = true;
+        } else if ((a == "-w" || a == "--width") && i + 1 < argc) {
+            width = std::atoi(argv[++i]);
+        } else if (!a.empty() && a[0] != '-') {
+            input = a;
+        }
+    }
+
+    LoadedPage page = load_page(input);
+    if (!page.error.empty()) {
+        std::fprintf(stderr, "nordwind: %s\n", page.error.c_str());
+        return 1;
+    }
+
+    auto doc = parse_html(page.html);
+    if (!doc) {
+        std::fprintf(stderr, "nordwind: parse failed\n");
+        return 1;
+    }
+
+    const JsReport js = run_scripts(doc.get(), page.base_url);
+    if (js.available) {
+        std::printf("nordwind: js %d/%d scripts ran (%d failed)%s%s\n", js.scripts_run,
+                    js.scripts_seen, js.scripts_failed, js.first_error.empty() ? "" : ": ",
+                    js.first_error.empty() ? "" : js.first_error.substr(0, 160).c_str());
+    } else {
+        std::printf("nordwind: js engine unavailable: %s\n", js.first_error.c_str());
+    }
+
+    const std::string css_text = collect_css(doc.get(), page.base_url);
+    StyleSheet sheet = StyleSheet::parse(css_text);
+    if (dump_none) {
+        for (const Rule& r : sheet.rules) {
+            for (const Declaration& d : r.decls) {
+                if (d.name == "display" && d.value == "none" && !r.selectors.empty()) {
+                    std::printf("%s\n", r.selectors.front().text.c_str());
+                }
+            }
+        }
+        return 0;
+    }
+    apply_cascade(doc.get(), sheet);
+
+    auto layout = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
+    if (!layout || !layout->root) {
+        std::fprintf(stderr, "nordwind: layout failed\n");
+        return 1;
+    }
+
+    if (dump_hidden) {
+        std::function<size_t(const Node*)> chars = [&](const Node* n) -> size_t {
+            size_t s = n->type == NodeType::Text ? n->text.size() : 0;
+            for (const auto& c : n->children) s += chars(c.get());
+            return s;
+        };
+        std::function<void(const Node*, int)> walk = [&](const Node* n, int depth) {
+            if (n->type == NodeType::Element) {
+                const std::string d = style_of(n).display;
+                if (d == "none") {
+                    std::string cls;
+                    for (const auto& kv : n->attrs) {
+                        if (kv.first == "class") cls = kv.second;
+                    }
+                    std::printf("%*s<%s class=\"%s\"> %zu chars\n", depth, "", n->tag.c_str(),
+                                cls.c_str(), chars(n));
+                    return;
+                }
+            }
+            for (const auto& c : n->children) walk(c.get(), depth + 1);
+        };
+        walk(doc.get(), 0);
+        return 0;
+    }
+
+    if (dump_boxes) {
+        std::function<void(const Box*, int)> dump = [&](const Box* b, int depth) {
+            std::string preview;
+            for (const TextBox& tb : b->textboxes) {
+                if (preview.size() > 40) break;
+                preview += tb.text + " ";
+            }
+            std::printf("%*s%-6s %-10s x=%.0f y=%.0f w=%.0f h=%.0f texts=%zu children=%zu %s\n", depth * 2,
+                        "", b->kind == BoxKind::Text ? "text" : b->kind == BoxKind::Inline ? "inline"
+                            : b->kind == BoxKind::Anonymous ? "anon" : "block",
+                        b->node && b->node->type == NodeType::Element ? b->node->tag.c_str() : "-",
+                        b->x, b->y, b->width, b->height, b->textboxes.size(), b->children.size(),
+                        preview.c_str());
+            for (const Box* c : b->children) dump(c, depth + 1);
+        };
+        dump(layout->root, 0);
+        return 0;
+    }
+
+    const int height = static_cast<int>(std::ceil(layout->root->height));
+    int lines = 0;
+    size_t chars = 0;
+    count_text(layout->root, lines, chars);
+    std::printf("nordwind: %s (%zu html bytes, %zu css bytes, %zu rules, %d text runs, %zu chars)"
+                " -> %.0fx%.0f\n",
+                input.c_str(), page.html.size(), css_text.size(), sheet.rules.size(), lines, chars,
+                layout->root->width, layout->root->height);
+
+    if (out_png.empty()) return 0;
+
+    // Guard against pathological pages: cairo image surfaces are allocation-bound.
+    const int max_height = 20000;
+    const int paint_h = height > 0 ? std::min(height, max_height) : 1;
+
+    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff")) {
+        std::fprintf(stderr, "nordwind: paint failed\n");
+        return 1;
+    }
+    std::printf("nordwind: wrote %s (%dx%d%s)\n", out_png.c_str(), width, paint_h,
+                paint_h < height ? ", clipped" : "");
+    return 0;
+}

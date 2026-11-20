@@ -1,0 +1,134 @@
+#include "text.h"
+
+#include <hb-ft.h>
+
+#include <cctype>
+#include <map>
+#include <memory>
+#include <mutex>
+
+namespace nordwind {
+namespace {
+
+FT_Library g_ft = nullptr;
+std::map<std::string, std::unique_ptr<Font>> g_cache;
+const char* const kRegular = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf";
+const char* const kBold = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf";
+const char* const kSans = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const char* const kSansBold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+const char* const kMono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+const char* const kMonoBold = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
+
+std::string key_of(const std::string& path, float size_px) {
+    return path + "|" + std::to_string(static_cast<int>(size_px * 64));
+}
+
+std::string lower_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+}  // namespace
+
+const char* default_regular_font() { return kRegular; }
+const char* default_bold_font() { return kBold; }
+
+const char* font_path_for_family(const std::string& family, bool bold) {
+    const std::string f = lower_ascii(family);
+    if (f.find("mono") != std::string::npos || f.find("courier") != std::string::npos)
+        return bold ? kMonoBold : kMono;
+    if (f.find("sans") != std::string::npos || f.find("arial") != std::string::npos ||
+        f.find("helvetica") != std::string::npos || f.find("verdana") != std::string::npos ||
+        f.find("roboto") != std::string::npos || f.find("inter") != std::string::npos ||
+        f.find("segoe") != std::string::npos || f.find("system") != std::string::npos ||
+        f.find("ui-") != std::string::npos)
+        return bold ? kSansBold : kSans;
+    // Everything else (serif, times, georgia, and the default) uses the serif
+    // face, which is what a browser picks for unstyled documents.
+    return bold ? kBold : kRegular;
+}
+
+Font* load_font_for(const std::string& family, float size_px, bool bold) {
+    return load_font(font_path_for_family(family, bold), size_px);
+}
+
+float normal_line_height_ratio(const std::string& family, bool bold) {
+    // Browsers derive `normal` from the face metrics: (ascender - descender +
+    // lineGap) / unitsPerEm. DejaVu Serif/Sans both come out near 1.164.
+    Font* font = load_font(font_path_for_family(family, bold), 100.0f);
+    if (!font || !font->face) return 1.164f;
+    FT_Face face = font->face;
+    const float upem = static_cast<float>(face->units_per_EM ? face->units_per_EM : 2048);
+    const float ratio = (static_cast<float>(face->ascender) - static_cast<float>(face->descender) +
+                         static_cast<float>(face->height) * 0.0f) /
+                        upem;
+    if (ratio <= 0.5f || ratio > 3.0f) return 1.164f;
+    return ratio;
+}
+
+bool init_text() {
+    if (g_ft) return true;
+    if (FT_Init_FreeType(&g_ft) != 0) {
+        g_ft = nullptr;
+        return false;
+    }
+    return true;
+}
+
+Font* load_font(const std::string& path, float size_px) {
+    if (!init_text()) return nullptr;
+    const std::string key = key_of(path, size_px);
+    auto it = g_cache.find(key);
+    if (it != g_cache.end()) return it->second.get();
+
+    auto font = std::make_unique<Font>();
+    font->path = path;
+    font->size_px = size_px;
+    FT_Face face = nullptr;
+    if (FT_New_Face(g_ft, path.c_str(), 0, &face) != 0) return nullptr;
+    if (FT_Set_Char_Size(face, 0, static_cast<FT_F26Dot6>(size_px * 64.0f), 72, 72) != 0) {
+        FT_Done_Face(face);
+        return nullptr;
+    }
+    font->face = face;
+    font->ascent = static_cast<float>(face->size->metrics.ascender) / 64.0f;
+    font->descent = static_cast<float>(face->size->metrics.descender) / 64.0f;
+    Font* raw = font.get();
+    g_cache.emplace(key, std::move(font));
+    return raw;
+}
+
+std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
+    std::vector<Glyph> out;
+    if (!font.face || utf8.empty()) return out;
+
+    hb_buffer_t* buf = hb_buffer_create();
+    hb_buffer_add_utf8(buf, utf8.c_str(), static_cast<int>(utf8.size()), 0,
+                       static_cast<int>(utf8.size()));
+    hb_buffer_guess_segment_properties(buf);
+
+    hb_font_t* hbfont = hb_ft_font_create_referenced(font.face);
+    hb_shape(hbfont, buf, nullptr, 0);
+
+    unsigned int count = 0;
+    const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buf, &count);
+    const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buf, &count);
+
+    out.reserve(count);
+    float cursor = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        Glyph g;
+        g.glyph_id = infos[i].codepoint;
+        g.x = cursor + static_cast<float>(pos[i].x_offset) / 64.0f;
+        g.y = static_cast<float>(pos[i].y_offset) / 64.0f;
+        g.advance = static_cast<float>(pos[i].x_advance) / 64.0f;
+        cursor += g.advance;
+        out.push_back(g);
+    }
+
+    hb_buffer_destroy(buf);
+    hb_font_destroy(hbfont);
+    return out;
+}
+
+}  // namespace nordwind

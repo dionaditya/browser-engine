@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>nordwind js demo</title>
+<style>
+  body { background: #ffffff; color: #222222; font-size: 17px; padding: 24px; }
+  h1 { font-size: 30px; color: #1a4b8c; margin-bottom: 8px; }
+  p { font-size: 16px; color: #444444; }
+  .panel { background: #eef3fb; padding: 16px; margin-top: 16px; }
+</style>
+</head>
+<body>
+  <h1 id="title">static title</h1>
+  <p id="output">this text will be replaced by javascript</p>
+  <p id="calc">waiting for the bundle...</p>
+  <div class="panel" id="panel">panel placeholder</div>
+
+  <script>
+    // 1. Plain script: text + inline style mutation.
+    document.getElementById('title').textContent = 'Hello from QuickJS';
+    document.getElementById('output').textContent = 'textContent writes reached the DOM';
+    document.getElementById('output').style.setProperty('color', '#a8410f');
+  </script>
+
+  <script>
+    // 2. A webpack-style bundle: IIFE with a module map and its own require().
+    (function () {
+      var modules = {
+        './math.js': function (module, exports, __webpack_require__) {
+          exports.add = function (a, b) { return a + b; };
+        },
+        './format.js': function (module, exports, __webpack_require__) {
+          var math = __webpack_require__('./math.js');
+          exports.summary = function (a, b) {
+            return a + ' + ' + b + ' = ' + math.add(a, b);
+          };
+        },
+        './index.js': function (module, exports, __webpack_require__) {
+          var format = __webpack_require__('./format.js');
+          document.getElementById('calc').textContent =
+            'bundle result: ' + format.summary(19, 23);
+        }
+      };
+      var cache = {};
+      function __webpack_require__(id) {
+        if (cache[id]) return cache[id].exports;
+        var module = (cache[id] = { exports: {} });
+        modules[id](module, module.exports, __webpack_require__);
+        return module.exports;
+      }
+      __webpack_require__('./index.js');
+    })();
+  </script>
+
+  <script>
+    // 3. innerHTML, template strings, JSON, promises.
+    var data = { items: ['alpha', 'beta', 'gamma'] };
+    document.getElementById('panel').innerHTML =
+      '<p>innerHTML items: ' + data.items.join(' | ') + '</p>';
+    Promise.resolve().then(function () {
+      console.log('microtask ran with ' + JSON.stringify(data).length + ' json chars');
+    });
+  </script>
+</body>
+</html>

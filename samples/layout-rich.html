@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Layout rich sample</title>
+    <style>
+      body { background: #ffffff; padding: 24px; margin: 0; color: #222222; font-size: 16px; }
+      h1 { font-size: 34px; margin-top: 0; margin-bottom: 8px; color: #1a4b8c; }
+      .lead { font-size: 20px; color: #444444; margin-bottom: 16px; }
+      .card { background: #f2efe6; padding: 16px; margin-bottom: 12px; }
+      .card p { font-size: 15px; color: #333333; }
+      .note { color: #a8410f; }
+      h2 { font-size: 24px; margin-top: 12px; margin-bottom: 6px; color: #1a4b8c; }
+    </style>
+  </head>
+  <body>
+    <h1 id="headline">Nordwind lays out its own boxes</h1>
+    <p class="lead">An own HTML parser, own CSS cascade and own block/inline layout, painting through Cairo with HarfBuzz shaping.</p>
+    <div class="card">
+      <h2>Block flow</h2>
+      <p>Every block box stacks vertically in document order and reports its height back to the parent, so the page grows downwards without any external layout engine.</p>
+    </div>
+    <div class="card">
+      <h2>Inline flow</h2>
+      <p>Words are packed into line boxes greedily until the available width runs out, then the next line starts at the same left edge. <span class="note">Spans keep their own colour.</span> Long sentences therefore wrap at a predictable place, and each line records its own advance so paint knows exactly where to stop.</p>
+    </div>
+    <p class="lead" id="footer">Rendered offline: no JIT, no Chromium, no Blink.</p>
+  </body>
+</html>

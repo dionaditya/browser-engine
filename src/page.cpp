@@ -1,0 +1,216 @@
+#include "page.h"
+
+#include <curl/curl.h>
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace nordwind {
+namespace {
+
+size_t write_cb(char* data, size_t size, size_t nmemb, void* user) {
+    auto* out = static_cast<std::string*>(user);
+    out->append(data, size * nmemb);
+    return size * nmemb;
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+bool is_http(const std::string& s) {
+    return s.rfind("http://", 0) == 0 || s.rfind("https://", 0) == 0;
+}
+
+// scheme://host[:port] portion of an absolute URL.
+std::string origin_of(const std::string& url) {
+    const size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return {};
+    const size_t slash = url.find('/', scheme + 3);
+    return slash == std::string::npos ? url : url.substr(0, slash);
+}
+
+std::string lowercase(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool wants_stylesheet(const Node* n) {
+    if (n->tag != "link") return false;
+    std::string rel = lowercase(n->get_attr("rel"));
+    return rel.find("stylesheet") != std::string::npos && !n->get_attr("href").empty();
+}
+
+void walk_css(const Node* n, const std::string& base_url, std::string& out,
+              std::map<std::string, std::string>& cache) {
+    if (n->tag == "style" && !n->children.empty()) {
+        std::string css;
+        for (const auto& c : n->children) {
+            if (c->type == NodeType::Text) css += c->text;
+        }
+        out += css;
+        out += "\n";
+    } else if (wants_stylesheet(n)) {
+        const std::string url = url_join(base_url, n->get_attr("href"));
+        auto it = cache.find(url);
+        if (it == cache.end()) {
+            std::string body, err;
+            if (is_http(url) && fetch_url(url, body, err)) {
+                it = cache.emplace(url, body).first;
+            } else {
+                it = cache.emplace(url, std::string()).first;
+                std::fprintf(stderr, "nordwind: stylesheet skipped: %s (%s)\n", url.c_str(),
+                             err.c_str());
+            }
+        }
+        out += it->second;
+        out += "\n";
+    }
+    for (const auto& c : n->children) walk_css(c.get(), base_url, out, cache);
+}
+
+}  // namespace
+
+bool fetch_url(const std::string& url, std::string& body, std::string& error) {
+    static const bool inited = [] {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        return true;
+    }();
+    (void)inited;
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error = "curl_easy_init failed";
+        return false;
+    }
+
+    body.clear();
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "nordwind/0.1 (+https://example.invalid)");
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    // conda-forge's libcurl ships its own CA bundle; use it when present.
+    const char* ca = std::getenv("NORDWIND_CAINFO");
+    const std::string env_ca = "/home/hermes/browser_engine/env/ssl/cacert.pem";
+    if (ca && *ca) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, ca);
+    } else if (access(env_ca.c_str(), R_OK) == 0) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, env_ca.c_str());
+    }
+
+    const CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+
+    if (rc != CURLE_OK) {
+        error = curl_easy_strerror(rc);
+        return false;
+    }
+    if (status >= 400) {
+        error = "HTTP " + std::to_string(status);
+        return false;
+    }
+    return true;
+}
+
+std::string url_join(const std::string& base, const std::string& ref) {
+    if (ref.empty()) return base;
+    if (is_http(ref) || ref.rfind("file://", 0) == 0) return ref;
+    if (!is_http(base)) {
+        // Local file: resolve relative to the file's directory.
+        if (ref.rfind("//", 0) == 0) return ref.substr(2);
+        const size_t slash = base.find_last_of('/');
+        return slash == std::string::npos ? ref : base.substr(0, slash + 1) + ref;
+    }
+    if (ref.rfind("//", 0) == 0) return base.substr(0, base.find(':')) + ":" + ref;
+    if (ref[0] == '/') return origin_of(base) + ref;
+    if (ref.rfind("?", 0) == 0) {
+        const size_t q = base.find('?');
+        return (q == std::string::npos ? base : base.substr(0, q)) + ref;
+    }
+
+    // Relative path: drop the base's filename, then apply ../ segments.
+    std::string dir = base;
+    const size_t q = dir.find('?');
+    if (q != std::string::npos) dir = dir.substr(0, q);
+    const size_t hash = dir.find('#');
+    if (hash != std::string::npos) dir = dir.substr(0, hash);
+    const size_t scheme = dir.find("://");
+    const size_t slash = dir.find_last_of('/');
+    if (slash != std::string::npos && (scheme == std::string::npos || slash > scheme + 2)) {
+        dir = dir.substr(0, slash + 1);
+    } else {
+        dir += "/";
+    }
+
+    std::string rel = ref;
+    const size_t rq = rel.find('?');
+    std::string query;
+    if (rq != std::string::npos) {
+        query = rel.substr(rq);
+        rel = rel.substr(0, rq);
+    }
+
+    std::vector<std::string> parts;
+    std::string cur;
+    const std::string combined = dir + rel;
+    for (size_t i = 0; i <= combined.size(); ++i) {
+        if (i == combined.size() || combined[i] == '/') {
+            if (cur == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else if (!cur.empty() && cur != ".") {
+                parts.push_back(cur);
+            }
+            cur.clear();
+        } else {
+            cur.push_back(combined[i]);
+        }
+    }
+    std::string out = origin_of(combined);
+    for (const std::string& p : parts) out += "/" + p;
+    if (out == origin_of(combined)) out += "/";
+    return out + query;
+}
+
+LoadedPage load_page(const std::string& arg) {
+    LoadedPage page;
+    if (is_http(arg)) {
+        page.from_network = true;
+        page.base_url = arg;
+        if (!fetch_url(arg, page.html, page.error)) return page;
+    } else {
+        page.base_url = arg;
+        page.html = read_file(arg);
+        if (page.html.empty()) page.error = "cannot read " + arg;
+    }
+    return page;
+}
+
+std::string collect_css(const Node* doc, const std::string& base_url) {
+    std::string out;
+    std::map<std::string, std::string> cache;
+    walk_css(doc, base_url, out, cache);
+    return out;
+}
+
+}  // namespace nordwind

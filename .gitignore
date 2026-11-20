@@ -1,0 +1,23 @@
+# Build trees
+build/
+build-*/
+cmake-build-*/
+
+# Generated renders and comparison images (regenerate with ./build/nordwind -o)
+out/
+cmp/
+
+# Objects, libs, crash dumps
+*.o
+*.a
+*.so
+core
+core.*
+
+# Editor/tooling noise
+.DS_Store
+*.swp
+compile_commands.json
+
+# Vendored clone of the abandoned wasm3 backend (unused; kept on disk only)
+third_party/wasm3/

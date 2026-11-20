@@ -1,0 +1,67 @@
+#pragma once
+#include "css.h"
+#include "dom.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nordwind {
+
+struct TextBox {
+    std::string text;
+    float x = 0, y = 0;      // y = top of the line box
+    float max_x = 0;          // right edge of previous content on the line
+    float advance = 0;        // measured width of `text`
+    float font_size = 16;
+    float line_height = 19;
+    bool bold = false;
+    std::string color = "black";
+    std::string family = "serif";
+};
+
+enum class BoxKind { Block, Inline, Text, Anonymous };
+
+struct Box {
+    BoxKind kind = BoxKind::Block;
+    const Node* node = nullptr;
+    ComputedStyle style;
+    float x = 0, y = 0, width = 0, height = 0;
+    float margin_top = 0, margin_bottom = 0;
+    float margin_left = 0, margin_right = 0;
+    float padding_top = 0, padding_bottom = 0;
+    float padding_left = 0, padding_right = 0;
+    float border_width = 0;
+    std::string border_color;  // "" = none
+    std::string background;  // "" or "transparent" = nothing to paint
+    std::string image_url;   // replaced content (<img>)
+    std::vector<Box*> children;
+    std::vector<TextBox> textboxes;
+};
+
+struct Layout {
+    Box* root = nullptr;
+    std::string base_url;
+    std::vector<std::unique_ptr<Box>> storage;
+
+    Box* alloc() {
+        storage.push_back(std::make_unique<Box>());
+        return storage.back().get();
+    }
+};
+
+std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
+                                       const std::string& base_url = "");
+
+// Length helpers shared by the layout passes.
+float css_px(const std::string& value, float fallback);
+// Text measurement hook: crude estimate now, real HarfBuzz shaping in P5.
+float measure_text_width(const std::string& text, float font_size, bool bold);
+// Same, with a CSS font-family (generic families are mapped to DejaVu faces).
+float measure_text_width_family(const std::string& text, float font_size, bool bold,
+                                const std::string& family);
+
+// Flows the inline content of an anonymous/block box into lines.
+// Returns the total height consumed. Defined in layout_inline.cpp.
+float layout_inline(Box& box, float x, float start_y, float width);
+}
