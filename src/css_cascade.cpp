@@ -1302,9 +1302,16 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
             props.push_back(&local);
             pushed = true;
         }
-        std::string raw = c.decl->value;
+        // Store the *raw* value first: custom properties resolve lazily, so
+        // `--a: var(--b)` written above `--b` in the same rule is valid. Resolving
+        // eagerly in declaration order left --a empty, which silently dropped
+        // every colour and background that reached Bootstrap through a var
+        // chain (buttons rendered with no background at all).
+        local[name] = c.decl->value;
+    }
+    if (pushed) {
         VarLookup lookup = [&](const std::string& key, std::string& out) { return lookup_prop(props, key, out); };
-        local[name] = resolve_vars(raw, lookup);
+        for (auto& kv : local) kv.second = resolve_vars(kv.second, lookup);
     }
 
     if (const char* dbg = std::getenv("NW_DEBUG_CSS")) {

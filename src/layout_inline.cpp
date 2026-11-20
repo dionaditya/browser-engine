@@ -42,6 +42,7 @@ struct Run {
     float font_size = 16;
     float line_height = 20;
     bool bold = false;
+    bool br = false;             // <br>: force a line break after this run
     std::string color = "black";
     std::string family = "serif";
 };
@@ -51,6 +52,7 @@ struct Piece {
     float atom_w = 0, atom_h = 0;
     std::string text;
     bool space_before = false;
+    bool br = false;
     float font_size = 16;
     float line_height = 20;
     bool bold = false;
@@ -137,6 +139,11 @@ void collect_runs(const Box& box, std::vector<Run>& runs) {
             }
             r.line_height = lh > 0 ? lh : r.font_size * normal_line_height_ratio(r.family, r.bold);
             runs.push_back(std::move(r));
+        } else if (child->node && child->node->type == NodeType::Element &&
+                   child->node->tag == "br") {
+            Run r;
+            r.br = true;
+            runs.push_back(std::move(r));
         } else if (is_atomic_inline(*child)) {
             Run r;
             r.atom = child;
@@ -151,6 +158,13 @@ void split_pieces(const std::vector<Run>& runs, std::vector<Piece>& pieces) {
     bool space_before = false;
     for (const Run& r : runs) {
         if (r.space_before_text) space_before = true;
+        if (r.br) {
+            Piece p;
+            p.br = true;
+            pieces.push_back(std::move(p));
+            space_before = false;
+            continue;
+        }
         if (r.atom) {
             Piece p;
             p.atom = r.atom;
@@ -311,6 +325,19 @@ float layout_inline(Box& box, float x, float start_y, float width) {
     float line_width = 0;
 
     for (const Piece& p : pieces) {
+        if (p.br) {
+            // `<br>` ends the line box; on an empty line it still advances one
+            // line (the hero's "Learn more on the blog." link starts a new one
+            // instead of butting up against "…JavaScript plugins.").
+            float h = 0;
+            if (line.empty()) h = 16 * 1.164f;
+            else emit_line(box, line, x + align_offset(line_width), y, h);
+            y += h;
+            total += h;
+            line.clear();
+            line_width = 0;
+            continue;
+        }
         if (p.atom) {
             const float space_w0 = (line.empty() || !p.space_before)
                                        ? 0.0f

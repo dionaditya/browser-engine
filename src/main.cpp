@@ -107,6 +107,11 @@ int main(int argc, char** argv) {
             dump_hidden = true;
         } else if ((a == "-w" || a == "--width") && i + 1 < argc) {
             width = std::atoi(argv[++i]);
+        } else if ((a == "--vh" || a == "--viewport-height") && i + 1 < argc) {
+            // `vh` units need a real viewport height to resolve against; without
+            // this a page laid out for a 1200px-tall window is measured against
+            // the 720px default and every full-height hero comes out short.
+            g_viewport_height = static_cast<float>(std::atoi(argv[++i]));
         } else if (!a.empty() && a[0] != '-') {
             input = a;
         }
@@ -208,7 +213,11 @@ int main(int argc, char** argv) {
                 std::printf("%*s   ml=%s mr=%s (%.1f/%.1f px)\n", depth * 2, "",
                             b->style.margin_left.c_str(), b->style.margin_right.c_str(), b->margin_left,
                             b->margin_right);
-            if (!b->style.padding_top.empty() && b->style.padding_top != "0")
+            const bool any_pad = (!b->style.padding_top.empty() && b->style.padding_top != "0") ||
+                                 (!b->style.padding_left.empty() && b->style.padding_left != "0") ||
+                                 (!b->style.padding_right.empty() && b->style.padding_right != "0") ||
+                                 (!b->style.padding_bottom.empty() && b->style.padding_bottom != "0");
+            if (any_pad)
                 std::printf("%*s   pad=t%s r%s b%s l%s\n", depth * 2, "", b->style.padding_top.c_str(),
                             b->style.padding_right.c_str(), b->style.padding_bottom.c_str(),
                             b->style.padding_left.c_str());

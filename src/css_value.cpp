@@ -1,4 +1,5 @@
 #include "css.h"
+#include "layout.h"
 
 #include <algorithm>
 #include <cctype>
@@ -249,13 +250,16 @@ Length parse_length(const std::string& raw, float font_size, float root_font) {
         out.fr_value = value;
         out.px = value;
     } else if (unit == "vw" || unit == "svw" || unit == "lvw" || unit == "dvw") {
-        // Approximated as a percentage of the containing block.
-        out.percent = value;
-        out.has_percent = true;
+        // Resolve against the viewport width. Reporting it as a percentage made
+        // `clamp(2rem, 1.5rem + 1.875vw, 2.5rem)` evaluate against the parent
+        // font size, so fluid headings came out at the wrong size.
+        out.px = value * g_viewport_width / 100.0f;
     } else if (unit == "vh" || unit == "svh" || unit == "lvh" || unit == "dvh") {
-        out.px = value * 7.2f;  // 720px reference viewport height
+        // Use the real viewport height: a hardcoded 720px made every
+        // `calc(100vh - offset)` hero come out short and un-centreable.
+        out.px = value * g_viewport_height / 100.0f;
     } else if (unit == "vmin" || unit == "vmax") {
-        out.px = value * 7.2f;
+        out.px = value * g_viewport_height / 100.0f;
     } else {
         out.valid = false;
     }

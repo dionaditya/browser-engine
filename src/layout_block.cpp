@@ -22,6 +22,12 @@ static bool has_block_child(const Node* n) {
     if (n->type != NodeType::Element) return false;
     for (auto& c : n->children) {
         if (c->type == NodeType::Comment || c->type == NodeType::Doctype) continue;
+        // A text node is inline-level by definition; ComputedStyle's default
+        // display is "block", so reading style_of() on text made every inline
+        // element with text (<a>, <b>, <span>) look like it had a block child.
+        // Those were then hoisted out of the anonymous line box, laid out as
+        // blocks of height 0, and their text disappeared from the render.
+        if (c->type != NodeType::Element) continue;
         const std::string d = style_of(c.get()).display;
         if (!d.empty() && d != "inline" && d != "none" && d != "contents") return true;
     }
@@ -166,9 +172,14 @@ float css_px(const std::string& value, float fallback) {
         head.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
         if (head.size() >= 6) break;
     }
-    if (head.rfind("calc(", 0) == 0) return calc_expr(value.substr(value.find('(') + 1),
-                                                       g_viewport_width,
-                                                       fallback);
+    if (head.rfind("calc(", 0) == 0) {
+        // Pass the *inner* expression: keeping the trailing ')' made the
+        // second term of `calc(100vh - 92px)` disappear.
+        const size_t open = value.find('(');
+        const size_t close = value.rfind(')');
+        if (open == std::string::npos || close == std::string::npos || close < open) return fallback;
+        return calc_expr(value.substr(open + 1, close - open - 1), g_viewport_width, fallback);
+    }
     char* end = nullptr;
     const double v = std::strtod(value.c_str(), &end);
     if (end == value.c_str()) return fallback;
@@ -193,6 +204,21 @@ float css_px(const std::string& value, float fallback) {
 // Length with percentage support: `basis` is the reference size for % values.
 float css_len(const std::string& value, float basis, float fallback) {
     if (value.empty()) return fallback;
+    {
+        // calc()/min()/max()/clamp() never start with a digit, so the strtod
+        // below would reject the whole value and return the fallback — which is
+        // how `height:calc(100vh - 5.75rem)` silently became `auto`.
+        std::string head;
+        for (char c : value) {
+            if (std::isspace(static_cast<unsigned char>(c))) continue;
+            head.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            if (head.size() >= 6) break;
+        }
+        if (head.rfind("calc(", 0) == 0 || head.rfind("min(", 0) == 0 ||
+            head.rfind("max(", 0) == 0 || head.rfind("clamp(", 0) == 0) {
+            return css_px(value, fallback);
+        }
+    }
     char* end = nullptr;
     const double v = std::strtod(value.c_str(), &end);
     if (end == value.c_str()) return fallback;
@@ -297,12 +323,24 @@ Box* make_box(Layout& layout, const Node* node) {
     }
 
     box->kind = BoxKind::Block;
+    // Every child of a flex/grid container is a flex item / grid item, inline
+    // elements included: wrapping them in an anonymous block loses the
+    // container's `gap` and lays them out on one line with no spacing
+    // ("v6.0.0-alpha.1·Bootstrap 5 docs·All releases").
+    const std::string& disp = box->style.display;
+    const bool itemized = disp == "flex" || disp == "inline-flex" || disp == "grid" || disp == "inline-grid";
     Box* anonymous = nullptr;
     for (auto& c : node->children) {
         const Node* child = c.get();
         if (child->type == NodeType::Comment || child->type == NodeType::Doctype) continue;
-        if (is_inline_level(child) && !has_block_child(child)) {
-            if (is_blank_text(child)) continue;
+        // Bare text stays in an anonymous block (it is one flex item, like a
+        // browser's anonymous item); inline *elements* become items themselves.
+        const bool item_child = itemized && child->type == NodeType::Element;
+        if (!item_child && is_inline_level(child) && !has_block_child(child)) {
+            // Keep a whitespace-only text node when inline content is already
+            // open: it is the gap between two inline elements, and dropping it
+            // glued "·" to "Bootstrap 5 docs".
+            if (is_blank_text(child) && !anonymous) continue;
             if (!anonymous) {
                 anonymous = layout.alloc();
                 anonymous->kind = BoxKind::Anonymous;
@@ -346,12 +384,54 @@ bool is_flex(const Box* b);
 float gap_of(const Box* b, bool horizontal);
 float to_border_box(const Box* b, float declared);
 
+// Intrinsic size of replaced content (an <svg> or an <img>): the CSS width/
+// height, then the element's own attributes, then the viewBox aspect ratio.
+// Without this the box's max-content width was "sum of children", and an svg's
+// children are <path> elements with no size — so a flex item wrapping a logo
+// measured 0 and the nav links were laid out on top of it.
+bool replaced_intrinsic_size(const Box& b, float* out_w, float* out_h) {
+    bool is_svg = b.node && b.node->type == NodeType::Element && b.node->tag == "svg";
+    if (!is_svg && b.image_url.empty()) return false;
+    float w = css_px(b.style.width, 0);
+    float h = css_px(b.style.height, 0);
+    if (b.node) {
+        if (w <= 0) w = css_px(b.node->get_attr("width"), 0);
+        if (h <= 0) h = css_px(b.node->get_attr("height"), 0);
+    }
+    float vw = 0, vh = 0;
+    if (is_svg && b.node) {
+        std::string vb = b.node->get_attr("viewBox");
+        if (vb.empty()) vb = b.node->get_attr("viewbox");
+        if (!vb.empty()) {
+            float v[4] = {0, 0, 0, 0};
+            int n = std::sscanf(vb.c_str(), "%f%*[ ,]%f%*[ ,]%f%*[ ,]%f", &v[0], &v[1], &v[2], &v[3]);
+            if (n == 4 && v[2] > 0 && v[3] > 0) { vw = v[2]; vh = v[3]; }
+        }
+    }
+    if (w <= 0 && h > 0 && vh > 0) w = h * vw / vh;
+    if (h <= 0 && w > 0 && vw > 0) h = w * vh / vw;
+    if (!is_svg && w <= 0) {
+        const Image* img = load_image(b.image_url);
+        if (img && img->width > 0) w = static_cast<float>(img->width);
+        if (img && h <= 0 && w > 0) h = w * static_cast<float>(img->height) / img->width;
+    }
+    if (w <= 0 && h <= 0) return false;
+    if (w <= 0) w = h;
+    *out_w = w;
+    *out_h = h > 0 ? h : w;
+    return true;
+}
+
 float intrinsic_width(const Box& b) {
     if (b.kind == BoxKind::Text) {
         if (!b.node) return 0;
         const float fs = css_px(b.style.font_size, 16);
         const bool bold = b.style.font_weight == "bold" || b.style.font_weight == "700";
         return measure_text_width_family(b.node->text, fs, bold, b.style.font_family);
+    }
+    {
+        float rw = 0, rh = 0;
+        if (replaced_intrinsic_size(b, &rw, &rh)) return to_border_box(&b, rw);
     }
     // max-content width. Inline and anonymous boxes plus *row* flex containers
     // put their children side by side, so their max-content width is the sum;
@@ -845,6 +925,18 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         return;
     }
 
+    // An inline-level box can still reach layout_block as a *flex item*: every
+    // child of a flex container is an item, `<span>` and `<a>` included. Flow
+    // its inline content instead of stacking the children as blocks, which
+    // returns height 0 and drops the text.
+    if (box->kind == BoxKind::Inline) {
+        box->x = x;
+        box->y = y;
+        box->width = width;
+        box->height = layout_inline(*box, x, y, width);
+        return;
+    }
+
     // <svg> is replaced content too: its width/height attributes (or the
     // viewBox aspect ratio) define the box. Without this the Bootstrap
     // navbar logo collapsed to zero height and the whole brand vanished.
@@ -921,7 +1013,11 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
             // intrinsic width (Chromium does the same for .badge pills).
             if (is_flex_row(box)) layout_flex_row(box, x, y, width);
             else layout_flex_column(box, x, y, width);
-            const float iw = std::min(width, intrinsic_width(*box));
+            // Only when the width is auto: `width:100%` on an inline-flex
+            // (the navbar search trigger) is a real size, and shrink-wrapping it
+            // to the label's intrinsic width cut the field to half its width.
+            const bool width_auto = box->style.width.empty() || box->style.width == "auto";
+            const float iw = width_auto ? std::min(width, intrinsic_width(*box)) : 0.0f;
             if (iw > 0 && iw < box->width - 0.5f) {
                 if (is_flex_row(box)) layout_flex_row(box, x, y, iw);
                 else layout_flex_column(box, x, y, iw);
@@ -962,41 +1058,52 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
     const float content_w = std::max(0.0f, bw - box->padding_left - box->padding_right -
                                               2 * box->border_width);
 
-    float cy = y + box->padding_top + box->border_width;
-    // Vertical margins between siblings collapse to the larger of the two
-    // (CSS 2.1 §8.3.1); without this, unstyled documents come out too tall.
-    float pending_margin = 0;
-    bool first_child = true;
-    for (Box* child : box->children) {
-        if (is_abs_pos(child)) continue;   // out of flow: placed by place_absolutes()
-        if (child->kind == BoxKind::Anonymous) {
-            cy += collapse_margin(first_child ? 0.0f : pending_margin, 0);
-            pending_margin = 0;
+    const float inner_top = y + box->padding_top + box->border_width;
+
+    // Flowing the children is a repeatable step: a grid container centres its
+    // content only after its natural height is known, and the second pass has to
+    // lay the inline runs out again at the new offset — moving finished boxes
+    // left the glyphs behind at the old position (the hero was painted twice).
+    auto flow_children = [&](float start_y, float dx) -> float {
+        float cy = start_y;
+        // Vertical margins between siblings collapse to the larger of the two
+        // (CSS 2.1 §8.3.1); without this, unstyled documents come out too tall.
+        float pending_margin = 0;
+        bool first_child = true;
+        const float cx = content_x + dx;
+        for (Box* child : box->children) {
+            if (is_abs_pos(child)) continue;   // out of flow: placed by place_absolutes()
+            if (child->kind == BoxKind::Anonymous) {
+                cy += collapse_margin(first_child ? 0.0f : pending_margin, 0);
+                pending_margin = 0;
+                first_child = false;
+                const float h = layout_inline(*child, cx, cy, content_w);
+                child->x = cx;
+                child->y = cy;
+                child->width = content_w;
+                child->height = h;
+                cy += h;
+                continue;
+            }
+            float inset = collapse_margin(first_child ? 0.0f : pending_margin, child->margin_top);
+            // Parent/first-child collapsing: a child's top margin escapes its parent
+            // when the parent has no top padding/border, so it overlaps the margin
+            // the parent already contributed instead of stacking on top of it.
+            if (first_child && box->padding_top == 0 && box->border_width == 0) {
+                inset = std::max(0.0f, child->margin_top - box->margin_top);
+            }
+            cy += inset;
             first_child = false;
-            const float h = layout_inline(*child, content_x, cy, content_w);
-            child->x = content_x;
-            child->y = cy;
-            child->width = content_w;
-            child->height = h;
-            cy += h;
-            continue;
+            pending_margin = child->margin_bottom;
+            child->x = cx + child->margin_left;
+            layout_block(child, cx + child->margin_left, cy,
+                         std::max(0.0f, content_w - child->margin_left - child->margin_right));
+            cy += child->height;
         }
-        float inset = collapse_margin(first_child ? 0.0f : pending_margin, child->margin_top);
-        // Parent/first-child collapsing: a child's top margin escapes its parent
-        // when the parent has no top padding/border, so it overlaps the margin
-        // the parent already contributed instead of stacking on top of it.
-        if (first_child && box->padding_top == 0 && box->border_width == 0) {
-            inset = std::max(0.0f, child->margin_top - box->margin_top);
-        }
-        cy += inset;
-        first_child = false;
-        pending_margin = child->margin_bottom;
-        child->x = content_x + child->margin_left;
-        layout_block(child, content_x + child->margin_left, cy,
-                     std::max(0.0f, content_w - child->margin_left - child->margin_right));
-        cy += child->height;
-    }
-    cy += pending_margin;
+        return cy + pending_margin;
+    };
+
+    float cy = flow_children(inner_top, 0);
     box->height = (cy - y) + box->padding_bottom + box->border_width;
     // Explicit `height` wins over content (the hero uses calc(100vh - offset)
     // to fill the viewport); `min-height` floors it.
@@ -1009,6 +1116,29 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
     if (!box->style.min_height.empty() && box->style.min_height != "auto") {
         const float h = css_len(box->style.min_height, g_viewport_height, -1);
         if (h > 0) box->height = std::max(box->height, h);
+    }
+
+    // Grid containers: `place-items: center` on a single-column grid centres its
+    // content in the block axis. Bootstrap's masthead is `display:grid;
+    // height:calc(100vh - offset); place-items:center`, so without this the hero
+    // sat at the top of the full-height band and the page looked half empty.
+    if (is_grid(box)) {
+        const float avail = box->height - box->padding_top - box->padding_bottom - 2 * box->border_width;
+        const float inner_h = cy - inner_top;
+        float dy = avail - inner_h;
+        const std::string& ai = box->style.align_items;
+        if (ai == "flex-end" || ai == "end") dy = dy;
+        else if (ai == "center") dy = dy / 2.0f;
+        else dy = 0;
+        // `place-items: center` centres on both axes; only a single in-flow child
+        // is handled (the masthead's one container).
+        float dx = 0;
+        if (ai == "center" && box->children.size() == 1 && !is_abs_pos(box->children.front())) {
+            dx = std::max(0.0f, (content_w - box->children.front()->width) / 2.0f);
+        }
+        if (dy > 0.5f || dx > 0.5f) {
+            cy = flow_children(inner_top + std::max(0.0f, dy), dx);
+        }
     }
 }
 

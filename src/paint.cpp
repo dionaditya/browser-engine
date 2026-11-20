@@ -585,6 +585,19 @@ static void paint_svg_path(cairo_t* cr, const Node* path, const Box* box,
     cairo_restore(cr);
 }
 
+static const Node* svg_document_root(const Node* n) {
+    while (n->parent) n = n->parent;
+    return n;
+}
+
+static const Node* svg_find_by_id(const Node* n, const std::string& id) {
+    if (n->type == NodeType::Element && n->get_attr("id") == id) return n;
+    for (auto& c : n->children) {
+        if (const Node* hit = svg_find_by_id(c.get(), id)) return hit;
+    }
+    return nullptr;
+}
+
 static void paint_svg_subtree(cairo_t* cr, const Node* parent, const Box* box,
                               double ox, double oy, double sx, double sy, double vx, double vy,
                               int depth) {
@@ -595,6 +608,28 @@ static void paint_svg_subtree(cairo_t* cr, const Node* parent, const Box* box,
             paint_svg_path(cr, c.get(), box, ox, oy, sx, sy, vx, vy);
         } else if (c->tag == "g" || c->tag == "svg" || c->tag == "symbol") {
             paint_svg_subtree(cr, c.get(), box, ox, oy, sx, sy, vx, vy, depth + 1);
+        } else if (c->tag == "use") {
+            // `<use href="#id">` icons: the symbol lives in a hidden sprite
+            // elsewhere in the document, so its <path> children are not in this
+            // subtree at all. Resolve the id against the document, then paint
+            // the symbol into the *use* viewport using the symbol's own viewBox
+            // — reusing the outer svg's scale sizes a 28px rocket into a 16px
+            // slot and it overlaps the label instead of sitting inside it.
+            std::string href = c->get_attr("href");
+            if (href.empty()) href = c->get_attr("xlink:href");
+            if (href.size() < 2 || href[0] != '#') continue;
+            const Node* target = svg_find_by_id(svg_document_root(parent), href.substr(1));
+            if (!target) continue;
+            float svb[4] = {0, 0, 0, 0};
+            double tx = box->x, ty = box->y, tsx = box->width, tsy = box->height;
+            double tvx = 0, tvy = 0;
+            if (svg_viewbox(target, svb)) {
+                tvx = svb[0];
+                tvy = svb[1];
+                tsx = box->width / svb[2];
+                tsy = box->height / svb[3];
+            }
+            paint_svg_subtree(cr, target, box, tx, ty, tsx, tsy, tvx, tvy, depth + 1);
         }
     }
 }
@@ -690,6 +725,20 @@ void paint_box(cairo_t* cr, const Box* box) {
                          {{x, y}, {x + bl, y + bt}, {x + bl, y + h - bb}, {x, y + h}});
     }
 
+    // `overflow: hidden|clip|scroll|auto` clips the box's content to its
+    // padding box. Bootstrap's `.visually-hidden` is a 1px box with
+    // `overflow:hidden`; without clipping its label ("Toggle theme") painted
+    // across the navbar.
+    const std::string ov = lowered(box->style.overflow);
+    const bool clips = ov.find("hidden") != std::string::npos || ov.find("clip") != std::string::npos ||
+                       ov.find("scroll") != std::string::npos || ov.find("auto") != std::string::npos;
+    if (clips && box->width > 0 && box->height > 0) {
+        cairo_save(cr);
+        cairo_rectangle(cr, box->x + box->border_left, box->y + box->border_top,
+                        box->width - 2 * box->border_width, box->height - 2 * box->border_width);
+        cairo_clip(cr);
+    }
+
     if (!box->image_url.empty()) paint_image(cr, box);
     if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") paint_svg(cr, box);
     for (const TextBox& tb : box->textboxes) draw_text(cr, tb);
@@ -721,6 +770,7 @@ void paint_box(cairo_t* cr, const Box* box) {
     }
 
     for (const Box* child : box->children) paint_box(cr, child);
+    if (clips && box->width > 0 && box->height > 0) cairo_restore(cr);
 
     if (grouped) {
         cairo_pop_group_to_source(cr);
