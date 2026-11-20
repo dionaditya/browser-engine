@@ -39,7 +39,7 @@ int main() {
     auto doc = parse_html(ss.str());
 
     const JsReport report = run_scripts(doc.get(), "");
-    check(report.available, "QuickJS is linked in");
+    check(report.available, "wasm JS engine (quickjs-wasm/nw_js.wasm) loaded");
     check(report.scripts_seen == 3, "three <script> elements were found");
     check(report.scripts_run == 3, "all three scripts executed");
     check(report.scripts_failed == 0, "no script failed");
