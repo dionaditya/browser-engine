@@ -84,10 +84,23 @@ Rgb resolve_color(const std::string& value, const Box* box) {
 // value is honoured; that covers the pills, cards and inputs on real sites.
 double corner_radius(const Box* box) {
     if (box->style.border_radius.empty() || box->style.border_radius == "0") return 0.0;
-    const double pct_hint = box->style.border_radius.find('%') != std::string::npos;
-    double r = num(box->style.border_radius);
-    if (pct_hint) r = r / 100.0 * std::min(box->width, box->height);
-    return std::max(0.0, std::min(r, std::min(box->width, box->height) / 2.0));
+    // Only the first radius is honoured ("8px 8px 0 0" keeps its top corners).
+    // The value goes through css_px, not strtod: Bootstrap writes `var(--bs-radius-5)`
+    // which resolves to `.375rem`, and reading that with strtod gave 0.375px —
+    // i.e. every button and field came out with square corners.
+    std::string first = box->style.border_radius;
+    const size_t sp = first.find_first_of(" \t");
+    if (sp != std::string::npos) first = first.substr(0, sp);
+    double r;
+    if (!first.empty() && first.back() == '%') {
+        r = std::atof(first.c_str()) / 100.0 * std::min(box->width, box->height);
+    } else {
+        r = css_px(first, 0.0f);
+    }
+    const double limit = std::min(box->width, box->height) / 2.0;
+    if (limit <= 0) return 0.0;
+    if (r < 0) r = std::min(-r, limit);   // the pill idiom `border-radius: 9999px`
+    return std::max(0.0, std::min(r, limit));
 }
 
 void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
@@ -190,9 +203,12 @@ void parse_position(const std::string& text, double w, double h, double& fx, dou
 
     // Resolve one position token to a fraction of w/h. `ok` is false for
     // keywords that do not belong to the requested axis.
+    // Keywords are axis-specific: "left" is not a vertical position, and
+    // accepting it as one put `at center left` on the *top* edge, which is why
+    // the masthead's pink blob sat at the top of the band instead of the middle.
     auto resolve = [&](const std::string& t, bool horizontal, double& out) -> bool {
-        if (t == "left" || t == "top") { out = 0.0; return true; }
-        if (t == "right" || t == "bottom") { out = 1.0; return true; }
+        if (horizontal && (t == "left" || t == "right")) { out = t == "left" ? 0.0 : 1.0; return true; }
+        if (!horizontal && (t == "top" || t == "bottom")) { out = t == "top" ? 0.0 : 1.0; return true; }
         if (t == "center") { out = 0.5; return true; }
         const double dim = horizontal ? w : h;
         if (dim <= 0) return false;
@@ -219,9 +235,12 @@ void parse_position(const std::string& text, double w, double h, double& fx, dou
         else if (resolve(toks[0], true, v)) fx = v;
         return;
     }
-    // Two values. CSS allows the vertical keyword first ("top center").
+    // Two values, in either order ("top center", "center left"). The axis is
+    // decided by the keyword itself, not by its position.
     std::string a = toks[0], b = toks[1];
-    if (y_keyword(a) && (b == "left" || b == "right" || b == "center")) std::swap(a, b);
+    const bool a_y = y_keyword(a), b_y = y_keyword(b);
+    const bool a_x = a == "left" || a == "right", b_x = b == "left" || b == "right";
+    if ((a_y && !b_y) || (b_x && !a_x)) std::swap(a, b);
     double v = 0;
     if (resolve(a, true, v)) fx = v;
     if (resolve(b, false, v)) fy = v;
@@ -325,8 +344,12 @@ bool paint_gradient(cairo_t* cr, const Box* box, const std::string& raw) {
         const double cy = box->y + fy * box->height;
         // CSS default is `farthest-corner`; an ellipse spanning the box is the
         // closest cheap approximation and matches how gradients are authored.
-        if (rx <= 0) rx = std::max(fx, 1.0 - fx) * box->width;
-        if (ry <= 0) ry = std::max(fy, 1.0 - fy) * box->height;
+        // `farthest-corner` (the default): the ellipse has to reach the far
+        // corner, so each radius is the far-side distance times sqrt(2) — using
+        // the plain side distance stopped every blob at 50% of the half-box and
+        // left the middle of the band washed out.
+        if (rx <= 0) rx = std::max(fx, 1.0 - fx) * box->width * M_SQRT2;
+        if (ry <= 0) ry = std::max(fy, 1.0 - fy) * box->height * M_SQRT2;
         rx = std::max(1.0, rx);
         ry = std::max(1.0, ry);
         if (getenv("NW_DEBUG_BG"))
@@ -341,7 +364,43 @@ bool paint_gradient(cairo_t* cr, const Box* box, const std::string& raw) {
         pattern = cairo_pattern_create_linear(x0, y0, x1, y1);
     }
     if (repeating) cairo_pattern_set_extend(pattern, CAIRO_EXTEND_REPEAT);
-    for (const Stop& s : stops) {
+    // CSS interpolates gradients in *premultiplied* space: fading to
+    // `transparent` keeps the hue and only drops alpha. Cairo interpolates the
+    // channels independently, so a stop fading to (0,0,0,0) drifts toward black
+    // — every translucent overlay (the hero's radial glows) came out muddy and
+    // darker than Chromium. Bake the premultiplied result into the stop list.
+    std::vector<Stop> painted;
+    painted.reserve(stops.size() * 8);
+    for (size_t i = 0; i < stops.size(); ++i) {
+        painted.push_back(stops[i]);
+        if (i + 1 >= stops.size()) break;
+        const Stop& a = stops[i];
+        const Stop& b = stops[i + 1];
+        if (!a.color.ok || !b.color.ok) continue;
+        if (std::fabs(a.color.a - b.color.a) < 0.004) continue;
+        const int kSteps = 12;
+        for (int k = 1; k < kSteps; ++k) {
+            const double t = static_cast<double>(k) / kSteps;
+            Stop m;
+            m.offset = a.offset + (b.offset - a.offset) * t;
+            m.color.ok = true;
+            m.color.a = a.color.a + (b.color.a - a.color.a) * t;
+            const double pr = a.color.r * a.color.a * (1 - t) + b.color.r * b.color.a * t;
+            const double pg = a.color.g * a.color.a * (1 - t) + b.color.g * b.color.a * t;
+            const double pb = a.color.b * a.color.a * (1 - t) + b.color.b * b.color.a * t;
+            if (m.color.a > 1e-4) {
+                m.color.r = pr / m.color.a;
+                m.color.g = pg / m.color.a;
+                m.color.b = pb / m.color.a;
+            } else {
+                m.color.r = a.color.r;
+                m.color.g = a.color.g;
+                m.color.b = a.color.b;
+            }
+            painted.push_back(m);
+        }
+    }
+    for (const Stop& s : painted) {
         cairo_pattern_add_color_stop_rgba(pattern, s.offset, s.color.r, s.color.g, s.color.b, s.color.a);
     }
     if (getenv("NW_DEBUG_BG"))
@@ -453,6 +512,76 @@ static bool num_at(PathParser& p, double* out) {
     return true;
 }
 
+// SVG elliptical arc (the `A`/`a` command) -> cairo curves. Icons draw their
+// circles as arcs (Bootstrap's magnifier is two 6.5/5.5-radius arcs), so
+// approximating an arc with a straight line to its endpoint left the circle
+// missing and only the little handle visible.
+static void svg_arc_to(cairo_t* cr, const double from[2], double x2, double y2,
+                       double rx, double ry, double phi_deg, bool large_arc, bool sweep,
+                       double cur[2]) {
+    const double PI = M_PI;
+    rx = std::fabs(rx);
+    ry = std::fabs(ry);
+    if (rx < 1e-9 || ry < 1e-9) {
+        cairo_line_to(cr, x2, y2);
+        cur[0] = x2; cur[1] = y2;
+        return;
+    }
+    const double phi = phi_deg * PI / 180.0;
+    const double cphi = std::cos(phi), sphi = std::sin(phi);
+    const double dx2 = (from[0] - x2) / 2.0, dy2 = (from[1] - y2) / 2.0;
+    const double x1p =  cphi * dx2 + sphi * dy2;
+    const double y1p = -sphi * dx2 + cphi * dy2;
+    const double lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1.0) {
+        const double k = std::sqrt(lam);
+        rx *= k;
+        ry *= k;
+    }
+    const double rx2 = rx * rx, ry2 = ry * ry;
+    const double num = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p;
+    const double den = rx2 * y1p * y1p + ry2 * x1p * x1p;
+    double coef = (den > 1e-12) ? std::sqrt(std::max(0.0, num / den)) : 0.0;
+    if (large_arc == sweep) coef = -coef;
+    const double cxp =  coef * rx * y1p / ry;
+    const double cyp = -coef * ry * x1p / rx;
+    const double cx = cphi * cxp - sphi * cyp + (from[0] + x2) / 2.0;
+    const double cy = sphi * cxp + cphi * cyp + (from[1] + y2) / 2.0;
+    auto ang = [](double ux, double uy, double vx, double vy) {
+        const double d = (ux * vx + uy * vy) /
+                         std::max(1e-12, std::sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy)));
+        const double a = std::acos(std::max(-1.0, std::min(1.0, d)));
+        return (ux * vy - uy * vx < 0) ? -a : a;
+    };
+    const double ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
+    const double vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
+    const double theta1 = ang(1, 0, ux, uy);
+    double dtheta = ang(ux, uy, vx, vy);
+    if (!sweep && dtheta > 0) dtheta -= 2 * PI;
+    if (sweep && dtheta < 0) dtheta += 2 * PI;
+    const int segs = std::max(1, static_cast<int>(std::ceil(std::fabs(dtheta) / (PI / 2))));
+    const double step = dtheta / segs;
+    double t = theta1;
+    for (int i = 0; i < segs; ++i) {
+        const double t2 = t + step;
+        const double alpha = 4.0 / 3.0 * std::tan(step / 4.0);
+        const double c0 = std::cos(t), s0 = std::sin(t), c1 = std::cos(t2), s1 = std::sin(t2);
+        const double p0x = cx + cphi * rx * c0 - sphi * ry * s0;
+        const double p0y = cy + sphi * rx * c0 + cphi * ry * s0;
+        const double p1x = cx + cphi * rx * c1 - sphi * ry * s1;
+        const double p1y = cy + sphi * rx * c1 + cphi * ry * s1;
+        const double d0x = cphi * (-rx * s0) - sphi * (ry * c0);
+        const double d0y = sphi * (-rx * s0) + cphi * (ry * c0);
+        const double d1x = cphi * (-rx * s1) - sphi * (ry * c1);
+        const double d1y = sphi * (-rx * s1) + cphi * (ry * c1);
+        cairo_curve_to(cr, p0x + alpha * d0x, p0y + alpha * d0y,
+                       p1x - alpha * d1x, p1y - alpha * d1y, p1x, p1y);
+        t = t2;
+    }
+    cur[0] = x2;
+    cur[1] = y2;
+}
+
 static void svg_path_to_cairo(cairo_t* cr, const std::string& d) {
     PathParser p{d.c_str(), d.c_str() + d.size()};
     cairo_new_path(cr);
@@ -536,11 +665,8 @@ static void svg_path_to_cairo(cairo_t* cr, const std::string& d) {
             p.cur[0] = x; p.cur[1] = y;
         } else if (up == 'A') {
             if (!take(7)) break;
-            // Arcs are extremely rare in icon path data; a straight segment to
-            // the endpoint keeps the shape closed and recognisable.
             const double x = abs_x(a[5]), y = abs_y(a[6]);
-            cairo_line_to(cr, x, y);
-            p.cur[0] = x; p.cur[1] = y;
+            svg_arc_to(cr, p.cur, x, y, a[0], a[1], a[2], a[3] != 0.0, a[4] != 0.0, p.cur);
         } else {
             break;   // unknown command: stop rather than loop forever
         }
