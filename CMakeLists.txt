@@ -18,10 +18,10 @@ set(NW_LIBS ${NW_ENV}/lib/libcairo.so ${NW_ENV}/lib/libfreetype.so
 # quickjs-wasm/nw_js.wasm and executed by WAMR, so page scripts only ever run as
 # wasm bytecode. Rebuild the module with quickjs-wasm/build.sh.
 
-# WAMR (wasm-micro-runtime) is the wasm interpreter. wasm3 was tried first but
-# segfaulted inside the QuickJS module; WAMR runs it correctly, ships its own
-# WASI implementation, and is built once by tools/build_wamr.sh into a static
-# archive. Set NW_WAMR to the checkout root to build against a different copy.
+# WAMR (wasm-micro-runtime) is the wasm interpreter for the sandboxed QuickJS
+# engine. It ships its own WASI implementation and is built once by
+# tools/build_wamr.sh into a static archive (see third_party/wasm3, unused).
+# Set NW_WAMR to the checkout root to build against a different copy.
 # Declared before the include dirs below, which need NW_WAMR to be set.
 set(NW_WAMR "${CMAKE_SOURCE_DIR}/../wamr" CACHE PATH "wasm-micro-runtime checkout")
 set(NW_WAMR_LIB "${NW_WAMR}/product-mini/platforms/linux/build-wasi/libiwasm.a")

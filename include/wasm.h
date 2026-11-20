@@ -8,8 +8,7 @@ namespace nordwind {
 
 void nw_install_crash_handler();
 
-// A loaded WebAssembly module plus its WAMR instance. The wasm3 backend was
-// dropped: it segfaulted while running the QuickJS module. Documents execute
+// A loaded WebAssembly module plus its WAMR instance. Documents execute
 // script by loading a JS engine compiled to wasm and handing it the page's
 // source, so script execution stays inside the sandbox.
 //
