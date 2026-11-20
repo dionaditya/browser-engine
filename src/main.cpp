@@ -185,12 +185,25 @@ int main(int argc, char** argv) {
                 if (preview.size() > 40) break;
                 preview += tb.text + " ";
             }
-            std::printf("%*s%-6s %-10s x=%.0f y=%.0f w=%.0f h=%.0f texts=%zu children=%zu %s\n", depth * 2,
+            const char* bg = b->background_image.empty() ? "" : b->background_image.c_str();
+            std::string tagcol = (b->node && b->node->type == NodeType::Element) ? b->node->tag : std::string("-");
+            if (b->node && b->node->type == NodeType::Element) {
+                std::string cls = b->node->get_attr("class");
+                if (!cls.empty()) tagcol += "." + cls.substr(0, 34);
+            }
+            std::printf("%*s%-6s %-28s d=%-11s sw=%-10s x=%.0f y=%.0f w=%.0f h=%.0f fs=%-6s c=%-28s texts=%zu children=%zu %s%.40s\n",
+                        depth * 2,
                         "", b->kind == BoxKind::Text ? "text" : b->kind == BoxKind::Inline ? "inline"
                             : b->kind == BoxKind::Anonymous ? "anon" : "block",
-                        b->node && b->node->type == NodeType::Element ? b->node->tag.c_str() : "-",
-                        b->x, b->y, b->width, b->height, b->textboxes.size(), b->children.size(),
-                        preview.c_str());
+                        tagcol.c_str(),
+                        b->style.display.c_str(), b->style.width.c_str(),
+                        b->x, b->y, b->width, b->height, b->style.font_size.c_str(), b->style.color.c_str(),
+                        b->textboxes.size(), b->children.size(),
+                        preview.c_str(), bg);
+            if (!b->style.margin_bottom.empty() && b->style.margin_bottom != "0")
+                std::printf("%*s   mb=%s mt=%s gap=%s/%s\n", depth * 2, "", b->style.margin_bottom.c_str(),
+                            b->style.margin_top.c_str(), b->style.row_gap.c_str(), b->style.column_gap.c_str());
+            if (!b->background.empty()) std::printf("%*s   bgcolor=%s\n", depth * 2, "", b->background.c_str());
             for (const Box* c : b->children) dump(c, depth + 1);
         };
         dump(layout->root, 0);

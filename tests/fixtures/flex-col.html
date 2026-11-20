@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>flex column</title>
+<style>
+  body { margin: 0; font-family: serif; font-size: 16px; color: #111; }
+  .wrap { display: flex; flex-direction: column; height: 360px; padding: 16px 24px; background: #f7f7f7; }
+  .hd { padding: 10px; background: #cfe0f0; }
+  .bd { flex: 1; padding: 10px; background: #e8f0e0; }
+  .ft { padding: 10px; background: #f0e0d0; }
+  .row { display: flex; justify-content: space-between; margin-top: 24px; }
+  .box { width: 100px; height: 60px; background: #8899aa; color: #fff; text-align: center; }
+</style></head>
+<body>
+  <div class="wrap">
+    <div class="hd">Header block, intrinsic height</div>
+    <div class="bd">
+      <h1>Body grows to fill</h1>
+      <p>The middle child takes all leftover height of the 360px column.</p>
+    </div>
+    <div class="ft">Footer block</div>
+  </div>
+  <div class="row">
+    <div class="box">one</div>
+    <div class="box">two</div>
+    <div class="box">three</div>
+  </div>
+</body></html>

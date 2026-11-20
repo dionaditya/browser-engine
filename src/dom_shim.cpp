@@ -1,57 +1,20 @@
 // Generated from the original inline shim: the page-facing DOM API the sandboxed
 // QuickJS module evaluates before any page script. Kept in its own translation
 // unit so the C++ in js_host.cpp stays readable.
+//
+// Elements are thin wrappers around host-assigned integer handles (0 is the
+// document), so every property read/write goes straight to the real node tree
+// the renderer walks. Script insertion runs immediately: a synchronous model
+// still satisfies webpack's `script.onload` chunk loader.
 namespace nordwind {
 
 extern const char* const kDomShim;
 
 const char* const kDomShim = R"NW_SHIM((function () {
-  var el = function (sel) {
-    return {
-      _sel: sel,
-      set textContent(v) { __nw_set_text(sel, String(v)); },
-      get textContent() { return __nw_get_text(sel); },
-      set innerHTML(v) { __nw_set_html(sel, String(v)); },
-      set innerText(v) { __nw_set_text(sel, String(v)); },
-      set className(v) { __nw_set_attr(sel, 'class', String(v)); },
-      get className() { return __nw_get_attr(sel, 'class'); },
-      setAttribute: function (k, v) { __nw_set_attr(sel, String(k), String(v)); },
-      getAttribute: function (k) { return __nw_get_attr(sel, String(k)); },
-      appendChild: function () { return null; },
-      addEventListener: function () {},
-      removeEventListener: function () {},
-      style: {
-        setProperty: function (k, v) { __nw_set_style(sel, String(k), String(v)); }
-      }
-    };
-  };
-  var cache = {};
-  var doc = {
-    getElementById: function (id) {
-      return cache['#' + id] || (cache['#' + id] = el('#' + id));
-    },
-    querySelector: function (sel) {
-      return cache[sel] || (cache[sel] = el(String(sel)));
-    },
-    querySelectorAll: function () { return []; },
-    getElementsByTagName: function () { return []; },
-    createElement: function (tag) {
-      return el('__phantom_' + tag + '_' + Math.random().toString(36).slice(2));
-    },
-    createTextNode: function (t) { return { textContent: String(t) }; },
-    addEventListener: function () {},
-    write: function () {}
-  };
-  Object.defineProperty(doc, 'body', { get: function () { return el('body'); } });
-  Object.defineProperty(doc, 'documentElement', { get: function () { return el('html'); } });
-  Object.defineProperty(doc, 'readyState', { get: function () { return 'complete'; } });
-
-  globalThis.document = doc;
-  globalThis.window = globalThis;
-  globalThis.self = globalThis;
-  globalThis.navigator = { userAgent: 'nordwind/0.1', language: 'en-US', languages: ['en-US'] };
-
+  'use strict';
+  var DOC = 0;
   var BASE = (typeof __nw_base_url === 'function' ? __nw_base_url() : '');
+
   function resolveURL(u) {
     var s = String(u);
     if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
@@ -62,8 +25,401 @@ const char* const kDomShim = R"NW_SHIM((function () {
     var dir = BASE.replace(/[^\/]*$/, '');
     return dir + s;
   }
+  function kebab(s) {
+    return String(s).replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
+  }
+
+  // ---- events -------------------------------------------------------------
+  var listeners = new WeakMap();
+  function addListener(el, type, fn) {
+    if (typeof fn !== 'function') return;
+    var map = listeners.get(el);
+    if (!map) { map = {}; listeners.set(el, map); }
+    (map[type] || (map[type] = [])).push(fn);
+  }
+  function fire(el, type, detail) {
+    var ev = { type: type, target: el, currentTarget: el, defaultPrevented: false,
+               detail: detail, preventDefault: function () { this.defaultPrevented = true; },
+               stopPropagation: function () {} };
+    var map = listeners.get(el);
+    if (map && map[type]) map[type].slice().forEach(function (fn) { try { fn.call(el, ev); } catch (e) { __nw_log('listener: ' + e); } });
+    if (el && el['on' + type]) { try { el['on' + type](ev); } catch (e) {} }
+    return ev;
+  }
+
+  // ---- timers -------------------------------------------------------------
+  var timers = [];
+  var timerSeq = 1;
+  function schedule(fn, delay, repeat) {
+    var id = timerSeq++;
+    if (typeof fn === 'function') timers.push({ id: id, fn: fn, args: [].slice.call(arguments, 3), repeat: !!repeat });
+    return id;
+  }
+  globalThis.setTimeout = function (fn) { return schedule.apply(null, [fn, 0, false].concat([].slice.call(arguments, 2))); };
+  globalThis.setInterval = function (fn) { return schedule.apply(null, [fn, 0, true].concat([].slice.call(arguments, 2))); };
+  globalThis.clearTimeout = function (id) { for (var i = 0; i < timers.length; i++) if (timers[i].id === id) { timers.splice(i, 1); return; } };
+  globalThis.clearInterval = globalThis.clearTimeout;
+  globalThis.requestAnimationFrame = function (fn) { return schedule(fn, 16, false); };
+  globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+  globalThis.queueMicrotask = function (fn) { return schedule(fn, 0, false); };
+  // Called by the host once the document has been parsed and laid out.
+  globalThis.__nw_run_timers = function () {
+    var budget = 512;
+    for (var guard = 0; guard < 32 && timers.length && budget-- > 0; guard++) {
+      var pending = timers.slice();
+      timers.length = 0;
+      for (var i = 0; i < pending.length; i++) {
+        var t = pending[i];
+        try { t.fn.apply(null, t.args); } catch (e) { __nw_log('timer: ' + e); }
+        if (t.repeat) timers.push(t);
+      }
+    }
+    if (timers.length > 4096) timers.length = 4096;
+  };
+
+  // ---- promises/fetch -----------------------------------------------------
+  function resolved(value) {
+    var p = { _v: value, then: function (ok) { try { var r = ok ? ok(value) : value; return r && r.then ? r : resolved(r); } catch (e) { return rejected(e); } },
+              catch: function () { return p; }, finally: function (f) { try { f(); } catch (e) {} return p; } };
+    return p;
+  }
+  function rejected(err) {
+    var p = { then: function (ok, bad) { try { return bad ? resolved(bad(err)) : p; } catch (e) { return p; } },
+              catch: function (bad) { try { bad(err); } catch (e) {} return p; }, finally: function () { return p; } };
+    return p;
+  }
+  function makeResponse(text, status) {
+    return { ok: status >= 200 && status < 300, status: status, url: '',
+             text: function () { return resolved(text); },
+             json: function () { try { return resolved(JSON.parse(text)); } catch (e) { return rejected(e); } },
+             headers: { get: function () { return null; }, has: function () { return false; } },
+             clone: function () { return makeResponse(text, status); } };
+  }
+  globalThis.fetch = function (input, init) {
+    var url = resolveURL(typeof input === 'string' ? input : input.url);
+    try {
+      var body = __nw_fetch(url);
+      if (body === '' && init && init.method && init.method !== 'GET') return resolved(makeResponse('', 200));
+      return resolved(makeResponse(body === null ? '' : body, body === '' ? 404 : 200));
+    } catch (e) { return rejected(e); }
+  };
+  globalThis.Headers = function () { this.get = function () { return null; }; };
+  globalThis.Request = function (u, i) { this.url = resolveURL(u); this.init = i || {}; };
+  globalThis.Response = function (t, o) { return makeResponse(t, (o && o.status) || 200); };
+  globalThis.AbortController = function () { this.signal = { aborted: false, addEventListener: function () {} }; this.abort = function () {}; };
+
+  // ---- elements -----------------------------------------------------------
+  // One prototype for every element; each object carries only its handle.
+  var ElementProto = {};
+  function makeElement(h) {
+    if (h === null || h === undefined) return null;
+    var tag = '';
+    try { tag = __nw_tag(h); } catch (e) { return null; }
+    if (!tag || tag === '#document') return document;
+    var el = Object.create(ElementProto);
+    el.__h = h;
+    return el;
+  }
+
+  function classList(el) {
+    function parts() { return (el.getAttribute('class') || '').split(/\s+/).filter(Boolean); }
+    function write(list) { el.setAttribute('class', list.join(' ')); }
+    return {
+      add: function () { var l = parts(); for (var i = 0; i < arguments.length; i++) if (l.indexOf(arguments[i]) < 0) l.push(arguments[i]); write(l); },
+      remove: function () { var l = parts(); for (var i = 0; i < arguments.length; i++) { var k = l.indexOf(arguments[i]); if (k >= 0) l.splice(k, 1); } write(l); },
+      contains: function (c) { return parts().indexOf(c) >= 0; },
+      toggle: function (c, force) {
+        var has = parts().indexOf(c) >= 0;
+        var on = force === undefined ? !has : !!force;
+        if (on && !has) this.add(c); else if (!on && has) this.remove(c);
+        return on;
+      },
+      replace: function (a, b) { var l = parts(); var k = l.indexOf(a); if (k < 0) return false; l[k] = b; write(l); return true; },
+      item: function (i) { return parts()[i] || null; },
+      get length() { return parts().length; },
+      get value() { return el.getAttribute('class') || ''; }
+    };
+  }
+
+  function styleProxy(el) {
+    var store = {};
+    var h = el && el.__h !== undefined ? el.__h : DOC;
+    return new Proxy(store, {
+      get: function (t, k) {
+        if (k === 'setProperty') return function (p, v) { __nw_style_set(h, String(p), String(v)); store[kebab(p)] = String(v); };
+        if (k === 'getPropertyValue') return function (p) { return __nw_style_get(h, String(p)) || store[kebab(p)] || ''; };
+        if (k === 'removeProperty') return function (p) { __nw_style_set(h, String(p), ''); delete store[kebab(p)]; };
+        if (k === 'cssText') return '';
+        if (typeof k !== 'string') return undefined;
+        var v = __nw_style_get(h, kebab(k));
+        return v || store[kebab(k)] || '';
+      },
+      set: function (t, k, v) {
+        if (typeof k !== 'string') return true;
+        if (k === 'cssText') return true;
+        __nw_style_set(h, kebab(k), String(v));
+        store[kebab(k)] = String(v);
+        return true;
+      },
+      has: function () { return true; }
+    });
+  }
+
+  function datasetProxy(el) {
+    return new Proxy({}, {
+      get: function (t, k) {
+        if (typeof k !== 'string' || k === 'toString') return undefined;
+        var v = __nw_attr(el.__h, 'data-' + kebab(k));
+        return __nw_has_attr(el.__h, 'data-' + kebab(k)) ? v : undefined;
+      },
+      set: function (t, k, v) { __nw_attr_set(el.__h, 'data-' + kebab(k), String(v)); return true; },
+      has: function (t, k) { return !!__nw_has_attr(el.__h, 'data-' + kebab(k)); }
+    });
+  }
+
+  function childrenOf(el) {
+    var n = __nw_child_count(el.__h), out = [];
+    for (var i = 0; i < n; i++) {
+      var e = makeElement(__nw_child(el.__h, i));
+      if (e) out.push(e);
+    }
+    return out;
+  }
+
+  var shared = {
+    get nodeType() { return 1; },
+    get nodeName() { return (__nw_tag(this.__h) || '').toUpperCase(); },
+    get tagName() { return (__nw_tag(this.__h) || '').toUpperCase(); },
+    get localName() { return __nw_tag(this.__h); },
+    get id() { return this.getAttribute('id') || ''; },
+    set id(v) { this.setAttribute('id', v); },
+    get className() { return this.getAttribute('class') || ''; },
+    set className(v) { this.setAttribute('class', v); },
+    get classList() { return classList(this); },
+    get dataset() { return datasetProxy(this); },
+    get style() { return styleProxy(this); },
+    get attributes() { return []; },
+    getAttribute: function (k) {
+      var key = String(k);
+      return __nw_has_attr(this.__h, key) ? __nw_attr(this.__h, key) : null;
+    },
+    setAttribute: function (k, v) { __nw_attr_set(this.__h, String(k), String(v)); },
+    hasAttribute: function (k) { return !!__nw_has_attr(this.__h, String(k)); },
+    removeAttribute: function (k) { __nw_attr_set(this.__h, String(k), ''); },
+    toggleAttribute: function (k, force) {
+      var has = this.hasAttribute(k);
+      var on = force === undefined ? !has : !!force;
+      if (on) this.setAttribute(k, ''); else this.removeAttribute(k);
+      return on;
+    },
+    get textContent() { return __nw_text(this.__h); },
+    set textContent(v) { __nw_text_set(this.__h, String(v)); },
+    get innerText() { return __nw_text(this.__h); },
+    set innerText(v) { __nw_text_set(this.__h, String(v)); },
+    get outerText() { return __nw_text(this.__h); },
+    get innerHTML() { return __nw_text(this.__h); },
+    set innerHTML(v) { __nw_html_set(this.__h, String(v)); this.__scripts(); },
+    get outerHTML() { return __nw_text(this.__h); },
+    insertAdjacentHTML: function (pos, html) { __nw_html_set(this.__h, String(html)); this.__scripts(); },
+    get children() { return childrenOf(this); },
+    get childElementCount() { return childrenOf(this).length; },
+    get firstElementChild() { return childrenOf(this)[0] || null; },
+    get lastElementChild() { var c = childrenOf(this); return c[c.length - 1] || null; },
+    get firstChild() { return this.firstElementChild; },
+    get lastChild() { return this.lastElementChild; },
+    get parentElement() { var h = __nw_parent(this.__h); return h ? makeElement(h) : null; },
+    get parentNode() { return this.parentElement; },
+    get nextElementSibling() { return null; },
+    get previousElementSibling() { return null; },
+    get isConnected() { return true; },
+    get offsetWidth() { return 0; },
+    get offsetHeight() { return 0; },
+    get clientWidth() { return 0; },
+    get clientHeight() { return 0; },
+    get scrollTop() { return 0; },
+    set scrollTop(v) {},
+    getBoundingClientRect: function () { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+    getClientRects: function () { return []; },
+    appendChild: function (child) {
+      if (child === null || child === undefined) return child;
+      if (child.__h === undefined) {  // fragment or text node
+        if (child.__frag) { for (var i = 0; i < child.children.length; i++) this.appendChild(child.children[i]); }
+        else if (child.text !== undefined) { var t = document.createElement('span'); t.textContent = child.text; this.appendChild(t); }
+        return child;
+      }
+      __nw_append(this.__h, child.__h);
+      if (this.__afterInsert) this.__afterInsert(child);
+      if (child.__scripts) child.__scripts();
+      return child;
+    },
+    insertBefore: function (child, ref) { return this.appendChild(child); },
+    append: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
+    prepend: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
+    removeChild: function (child) { if (child) __nw_remove(child.__h); return child; },
+    replaceChild: function (n, o) { this.appendChild(n); if (o) __nw_remove(o.__h); return o; },
+    remove: function () { __nw_remove(this.__h); },
+    cloneNode: function () { var c = document.createElement(__nw_tag(this.__h)); c.innerHTML = this.innerHTML; return c; },
+    contains: function (other) {
+      var n = other;
+      while (n) { if (n.__h === this.__h) return true; n = n.parentElement; }
+      return false;
+    },
+    querySelector: function (sel) { return makeElement(__nw_qat(String(sel), 0)); },
+    querySelectorAll: function (sel) {
+      var s = String(sel), n = __nw_qcount(s), out = [];
+      for (var i = 0; i < n; i++) { var e = makeElement(__nw_qat(s, i)); if (e) out.push(e); }
+      out.item = function (i) { return this[i] || null; };
+      return out;
+    },
+    getElementsByClassName: function (c) { return this.querySelectorAll('.' + String(c).trim().split(/\s+/).join('.')); },
+    getElementsByTagName: function (t) { return this.querySelectorAll(String(t)); },
+    matches: function (sel) {
+      var s = String(sel), n = __nw_qcount(s);
+      for (var i = 0; i < n; i++) if (__nw_qat(s, i) === this.__h) return true;
+      return false;
+    },
+    webkitMatchesSelector: function (s) { return this.matches(s); },
+    closest: function (sel) {
+      var n = this;
+      while (n) { if (n.matches && n.matches(sel)) return n; n = n.parentElement; }
+      return null;
+    },
+    addEventListener: function (type, fn) { addListener(this, type, fn); },
+    removeEventListener: function (type, fn) {
+      var map = listeners.get(this);
+      if (map && map[type]) { var i = map[type].indexOf(fn); if (i >= 0) map[type].splice(i, 1); }
+    },
+    dispatchEvent: function (ev) { return fire(this, ev.type, ev.detail); },
+    click: function () { fire(this, 'click'); },
+    focus: function () { fire(this, 'focus'); },
+    blur: function () { fire(this, 'blur'); },
+    scrollIntoView: function () {},
+    setSelectionRange: function () {},
+    select: function () {},
+    getContext: function () { return null; },
+    __scripts: function () {
+      var n = __nw_qcount('script');
+      for (var i = 0; i < n; i++) {
+        var el = makeElement(__nw_qat('script', i));
+        if (el && !el.__ran && el.src) {
+          el.__ran = true;
+          var isModule = (el.getAttribute('type') || '').indexOf('module') >= 0;
+          var rc = __nw_run_script(resolveURL(el.src), isModule ? 1 : 0);
+          if (rc === 0) fire(el, 'load');
+          else fire(el, 'error');
+        }
+      }
+    }
+  };
+
+  // Attributes that browsers reflect as element properties.
+  var reflected = { src: 1, href: 1, rel: 1, type: 1, media: 1, title: 1, alt: 1, width: 1, height: 1,
+                    placeholder: 1, name: 1, target: 1, role: 1, tabindex: 1, action: 1, method: 1,
+                    value: 1, content: 1, lang: 1, dir: 1, download: 1, integrity: 1, crossorigin: 1,
+                    referrerpolicy: 1, pattern: 1, min: 1, max: 1, step: 1, id: 0 };
+  Object.keys(reflected).forEach(function (k) {
+    if (!reflected[k]) return;
+    Object.defineProperty(shared, k, {
+      get: function () { return this.getAttribute(k); },
+      set: function (v) { this.setAttribute(k, v); },
+      configurable: true
+    });
+  });
+  ['defer', 'async', 'disabled', 'checked', 'hidden', 'required', 'readOnly', 'multiple', 'selected', 'open', 'autofocus'].forEach(function (k) {
+    var attr = k === 'readOnly' ? 'readonly' : k.toLowerCase();
+    Object.defineProperty(shared, k, {
+      get: function () { return this.hasAttribute(attr); },
+      set: function (v) { if (v) this.setAttribute(attr, ''); else this.removeAttribute(attr); },
+      configurable: true
+    });
+  });
+
+
+  Object.keys(shared).forEach(function (k) {
+    var d = Object.getOwnPropertyDescriptor(shared, k);
+    try { Object.defineProperty(ElementProto, k, d); } catch (e) {}
+  });
+  globalThis.Element = function Element() {};
+  globalThis.Element.prototype = ElementProto;
+  globalThis.HTMLElement = globalThis.Element;
+  globalThis.Node = globalThis.Element;
+
+
+  // ---- document -----------------------------------------------------------
+  var document = {
+    __h: DOC,
+    nodeType: 9,
+    get documentElement() { return makeElement(__nw_qat('html', 0)); },
+    get head() { return makeElement(__nw_qat('head', 0)); },
+    get body() { return makeElement(__nw_qat('body', 0)); },
+    get title() { var t = __nw_qat('title', 0); return t ? __nw_text(t) : ''; },
+    set title(v) { var t = __nw_qat('title', 0); if (t) __nw_text_set(t, String(v)); },
+    get readyState() { return 'complete'; },
+    get currentScript() { return null; },
+    get location() { return globalThis.location; },
+    get defaultView() { return globalThis; },
+    getElementById: function (id) { return makeElement(__nw_qat('#' + String(id).replace(/^\#/, ''), 0)); },
+    querySelector: function (sel) { return makeElement(__nw_qat(String(sel), 0)); },
+    querySelectorAll: function (sel) {
+      var s = String(sel), n = __nw_qcount(s), out = [];
+      for (var i = 0; i < n; i++) { var e = makeElement(__nw_qat(s, i)); if (e) out.push(e); }
+      out.item = function (i) { return this[i] || null; };
+      return out;
+    },
+    getElementsByClassName: function (c) { return document.querySelectorAll('.' + String(c).trim().split(/\s+/).join('.')); },
+    getElementsByTagName: function (t) { return document.querySelectorAll(String(t)); },
+    getElementsByName: function (n) { return document.querySelectorAll('[name="' + n + '"]'); },
+    createElement: function (tag) { return makeElement(__nw_create(DOC, String(tag))); },
+    createElementNS: function (ns, tag) { return makeElement(__nw_create(DOC, String(tag))); },
+    createTextNode: function (t) { return { __text: true, text: String(t), textContent: String(t) }; },
+    createDocumentFragment: function () { return { __frag: true, children: [], appendChild: function (c) { this.children.push(c); return c; } }; },
+    createComment: function () { return { __text: true, text: '' }; },
+    importNode: function (n) { return n; },
+    adoptNode: function (n) { return n; },
+    addEventListener: function (type, fn) { addListener(document, type, fn); },
+    removeEventListener: function () {},
+    dispatchEvent: function (ev) { return fire(document, ev.type); },
+    write: function () {},
+    writeln: function () {},
+    close: function () {},
+    hasFocus: function () { return true; },
+    get activeElement() { return document.body; },
+    get visibilityState() { return 'visible'; },
+    get hidden() { return false; },
+    get cookie() { return ''; },
+    set cookie(v) {}
+  };
+  globalThis.document = document;
+  globalThis.window = globalThis;
+  globalThis.self = globalThis;
+  globalThis.frames = globalThis;
+  globalThis.top = globalThis;
+  globalThis.parent = globalThis;
+
+  globalThis.getComputedStyle = function (el) {
+    return el && el.__h !== undefined ? styleProxy(el) : styleProxy({ __h: DOC });
+  };
+
+  // ---- platform -----------------------------------------------------------
+  globalThis.navigator = {
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 nordwind/0.1',
+    appName: 'Netscape', appVersion: '5.0 (X11)', platform: 'Linux x86_64',
+    language: 'en-US', languages: ['en-US', 'en'], cookieEnabled: true, onLine: true,
+    doNotTrack: null, hardwareConcurrency: 4, maxTouchPoints: 0, vendor: '',
+    clipboard: { writeText: function () { return resolved(undefined); }, readText: function () { return resolved(''); } },
+    sendBeacon: function () { return true; }
+  };
+  globalThis.location = {
+    href: BASE, protocol: (BASE.match(/^[a-z]+:/i) || [''])[0],
+    host: (BASE.match(/^[a-z]+:\/\/([^\/]+)/i) || ['', ''])[1],
+    hostname: (BASE.match(/^[a-z]+:\/\/([^\/:]+)/i) || ['', ''])[1],
+    port: '', pathname: BASE.replace(/^[a-z]+:\/\/[^\/]+/i, '') || '/',
+    search: '', hash: '', origin: (BASE.match(/^[a-z]+:\/\/[^\/]+/i) || [''])[0],
+    assign: function () {}, replace: function () {}, reload: function () {},
+    toString: function () { return BASE; }
+  };
   function URL(u, b) {
-    var href = resolveURL(u === undefined ? BASE : u);
+    var href = resolveURL(u === undefined ? (b || BASE) : u);
     var m = href.match(/^([a-z][a-z0-9+.-]*:)\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i) || [];
     this.href = href;
     this.protocol = m[1] || '';
@@ -74,9 +430,12 @@ const char* const kDomShim = R"NW_SHIM((function () {
     this.search = m[4] || '';
     this.hash = m[5] || '';
     this.origin = m[1] && m[2] ? m[1] + '//' + m[2] : '';
+    this.searchParams = new URLSearchParams(this.search);
     this.toString = function () { return this.href; };
   }
   URL.prototype.toString = function () { return this.href; };
+  URL.createObjectURL = function () { return 'blob:nordwind'; };
+  URL.revokeObjectURL = function () {};
   globalThis.URL = URL;
   globalThis.URLSearchParams = function (init) {
     var pairs = [];
@@ -88,36 +447,28 @@ const char* const kDomShim = R"NW_SHIM((function () {
                     decodeURIComponent(i < 0 ? '' : kv.slice(i + 1))]);
       });
     }
-    this.get = function (k) {
-      for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) return pairs[i][1];
-      return null;
-    };
+    this.get = function (k) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) return pairs[i][1]; return null; };
+    this.getAll = function (k) { var o = []; pairs.forEach(function (p) { if (p[0] === k) o.push(p[1]); }); return o; };
     this.has = function (k) { return this.get(k) !== null; };
     this.append = function (k, v) { pairs.push([String(k), String(v)]); };
     this.set = function (k, v) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === k) { pairs[i][1] = String(v); return; } pairs.push([String(k), String(v)]); };
-    this.toString = function () {
-      return pairs.map(function (p) {
-        return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]);
-      }).join('&');
-    };
-  };
-  globalThis.location = {
-    href: BASE, protocol: (BASE.match(/^[a-z]+:/i) || [''])[0],
-    host: (BASE.match(/^[a-z]+:\/\/([^\/]+)/i) || ['', ''])[1],
-    pathname: BASE.replace(/^[a-z]+:\/\/[^\/]+/i, '') || '/',
-    search: '', hash: '', origin: (BASE.match(/^[a-z]+:\/\/[^\/]+/i) || [''])[0],
-    assign: function () {}, replace: function () {}, reload: function () {},
-    toString: function () { return BASE; }
+    this.delete = function (k) { for (var i = pairs.length - 1; i >= 0; i--) if (pairs[i][0] === k) pairs.splice(i, 1); };
+    this.forEach = function (fn) { pairs.forEach(function (p) { fn(p[1], p[0]); }); };
+    this.toString = function () { return pairs.map(function (p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&'); };
   };
   globalThis.performance = globalThis.performance || {
-    now: function () { return Date.now(); },
-    mark: function () {}, measure: function () {}
+    now: function () { return Date.now(); }, timeOrigin: Date.now(),
+    mark: function () {}, measure: function () {}, getEntriesByName: function () { return []; }
   };
-  globalThis.matchMedia = function () {
-    return { matches: false, addListener: function () {}, removeListener: function () {},
-             addEventListener: function () {}, removeEventListener: function () {} };
+  globalThis.matchMedia = function (q) {
+    return { media: String(q), matches: false, addListener: function () {}, removeListener: function () {},
+             addEventListener: function () {}, removeEventListener: function () {}, onchange: null };
   };
   globalThis.devicePixelRatio = 1;
+  globalThis.innerWidth = 1280; globalThis.innerHeight = 800;
+  globalThis.outerWidth = 1280; globalThis.outerHeight = 800;
+  globalThis.scrollX = 0; globalThis.scrollY = 0; globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
+  globalThis.screen = { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24 };
   function NoopObserver() {
     this.observe = function () {}; this.unobserve = function () {};
     this.disconnect = function () {}; this.takeRecords = function () { return []; };
@@ -125,38 +476,92 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.MutationObserver = NoopObserver;
   globalThis.IntersectionObserver = NoopObserver;
   globalThis.ResizeObserver = NoopObserver;
-  globalThis.requestIdleCallback = function (fn) { try { fn({ timeRemaining: function () { return 5; } }); } catch (e) {} return 0; };
-  globalThis.cancelIdleCallback = function () {};
-  globalThis.structuredClone = function (v) { return JSON.parse(JSON.stringify(v)); };
-  globalThis.localStorage = { getItem: function () { return null; }, setItem: function () {},
-                              removeItem: function () {}, clear: function () {} };
-  globalThis.sessionStorage = globalThis.localStorage;
+  globalThis.PerformanceObserver = NoopObserver;
+  globalThis.requestIdleCallback = function (fn) { return schedule(function () { try { fn({ didTimeout: false, timeRemaining: function () { return 5; } }); } catch (e) {} }, 1, false); };
+  globalThis.cancelIdleCallback = globalThis.clearTimeout;
+  globalThis.structuredClone = function (v) {
+    if (typeof structuredClone.native === 'function') return structuredClone.native(v);
+    try { return JSON.parse(JSON.stringify(v)); } catch (e) { return v; }
+  };
+  function storage() {
+    var data = {};
+    return { getItem: function (k) { return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
+             setItem: function (k, v) { data[k] = String(v); },
+             removeItem: function (k) { delete data[k]; }, clear: function () { data = {}; },
+             key: function (i) { return Object.keys(data)[i] || null; },
+             get length() { return Object.keys(data).length; } };
+  }
+  globalThis.localStorage = storage();
+  globalThis.sessionStorage = storage();
+  globalThis.getSelection = function () { return { toString: function () { return ''; }, removeAllRanges: function () {}, addRange: function () {}, rangeCount: 0 }; };
+  globalThis.scrollTo = function () {};
+  globalThis.scrollBy = function () {};
+  globalThis.history = { pushState: function () {}, replaceState: function () {}, back: function () {}, forward: function () {}, go: function () {}, state: null, length: 1 };
+  globalThis.alert = function () {};
+  globalThis.confirm = function () { return false; };
+  globalThis.prompt = function () { return null; };
+  globalThis.open = function () { return null; };
+  globalThis.close = function () {};
+  globalThis.focus = function () {};
+  globalThis.blur = function () {};
+  globalThis.addEventListener = function (type, fn) { addListener(globalThis, type, fn); };
+  globalThis.removeEventListener = function () {};
+  globalThis.dispatchEvent = function (ev) { return fire(globalThis, ev.type); };
+
   var log = function () {
     __nw_log(Array.prototype.slice.call(arguments).map(function (a) {
       try { return typeof a === 'string' ? a : JSON.stringify(a); } catch (e) { return String(a); }
     }).join(' '));
   };
-  globalThis.console = { log: log, info: log, warn: log, error: log, debug: log };
-  globalThis.alert = function () {};
-  globalThis.addEventListener = function () {};
-  globalThis.removeEventListener = function () {};
-  globalThis.setTimeout = function (fn) {
-    if (typeof fn === 'function') { try { fn(); } catch (e) { __nw_log('timer: ' + e); } }
-    return 0;
-  };
-  globalThis.setInterval = function () { return 0; };
-  globalThis.clearTimeout = function () {};
-  globalThis.clearInterval = function () {};
-  globalThis.requestAnimationFrame = function (fn) { try { fn(0); } catch (e) {} return 0; };
-  globalThis.fetch = function () {
-    var p = { then: function () { return p; }, catch: function () { return p; } };
-    return p;
-  };
+  globalThis.console = { log: log, info: log, warn: log, error: log, debug: log, trace: log,
+                         group: function () {}, groupEnd: function () {}, table: log, dir: log,
+                         time: function () {}, timeEnd: function () {}, assert: function () {} };
+
   globalThis.XMLHttpRequest = function () {
-    this.open = function () {};
-    this.send = function () {};
+    var self = this;
+    this.readyState = 0; this.status = 0; this.responseText = ''; this.response = '';
+    this.open = function (method, url) { self.__url = url; self.readyState = 1; };
     this.setRequestHeader = function () {};
+    this.getResponseHeader = function () { return null; };
+    this.send = function () {
+      self.responseText = __nw_fetch(resolveURL(self.__url)) || '';
+      self.response = self.responseText;
+      self.status = self.responseText ? 200 : 404;
+      self.readyState = 4;
+      if (self.onreadystatechange) self.onreadystatechange();
+      if (self.onload) self.onload();
+    };
+    this.abort = function () {};
+    this.addEventListener = function () {};
   };
-})();)NW_SHIM";
+  globalThis.CustomEvent = function (type, init) { this.type = type; this.detail = init && init.detail; };
+
+  // Custom element registry: the site defines its own elements (theme picker,
+  // code-copy buttons). We record the definitions so lookups succeed; upgrade
+  // callbacks are not run because nothing schedules element reactions.
+  globalThis.customElements = {
+    __defs: {},
+    define: function (name, ctor) { this.__defs[String(name)] = ctor; },
+    get: function (name) { var d = this.__defs[String(name)]; return typeof d === 'function' ? d : undefined; },
+    whenDefined: function (name) { return resolved(this.get(name)); },
+    upgrade: function () {}
+  };
+  if (!globalThis.CSS) globalThis.CSS = {};
+  if (!globalThis.CSS.escape) globalThis.CSS.escape = function (s) {
+    return String(s).replace(/[^a-zA-Z0-9_-]/g, function (c) { return '\\' + c; });
+  };
+  if (!globalThis.CSS.supports) globalThis.CSS.supports = function () { return true; };
+  ElementProto.attachShadow = function () {
+    var host = this;
+    return { host: host, mode: 'open', innerHTML: '',
+             appendChild: function (c) { return c; },
+             querySelector: function (s) { return host.querySelector(s); },
+             querySelectorAll: function (s) { return host.querySelectorAll(s); },
+             addEventListener: function () {}, removeEventListener: function () {} };
+  };
+  ElementProto.getRootNode = function () { return document; };
+  ElementProto.animate = function () { return { finished: resolved(undefined), cancel: function () {}, play: function () {}, pause: function () {}, onfinish: null }; };
+})();
+)NW_SHIM";
 
 }  // namespace nordwind

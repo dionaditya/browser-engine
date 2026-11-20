@@ -19,9 +19,14 @@ struct Node {
     std::map<std::string, std::string> computed_style;
     // Inline styles applied by scripts; they win over the cascade.
     std::map<std::string, std::string> style_override;
+    // Custom properties ("--bs-body-bg" -> value) declared on this element.
+    // Consumers inherit these down the tree while applying the cascade.
+    std::map<std::string, std::string> custom_props;
 
     Node* find_by_id(const std::string& id);
     std::string get_attr(const std::string& name) const;
+    void set_attr(const std::string& name, const std::string& value);
+    bool has_class(const std::string& cls) const;
 };
 
 std::unique_ptr<Node> parse_html(const std::string& html);

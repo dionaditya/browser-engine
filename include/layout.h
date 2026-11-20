@@ -31,10 +31,17 @@ struct Box {
     float margin_left = 0, margin_right = 0;
     float padding_top = 0, padding_bottom = 0;
     float padding_left = 0, padding_right = 0;
-    float border_width = 0;
-    std::string border_color;  // "" = none
+    float border_width = 0;             // max of the four sides (compat helper)
+    std::string border_color;           // "" = none
+    float border_top = 0, border_right = 0, border_bottom = 0, border_left = 0;
+    std::string border_top_color, border_right_color;
+    std::string border_bottom_color, border_left_color;
+    float radius_tl = 0, radius_tr = 0, radius_br = 0, radius_bl = 0;
+    float opacity = 1;
     std::string background;  // "" or "transparent" = nothing to paint
+    std::string background_image;  // css gradient text ("" = none)
     std::string image_url;   // replaced content (<img>)
+    int z_index = 0;
     std::vector<Box*> children;
     std::vector<TextBox> textboxes;
 };
@@ -42,6 +49,7 @@ struct Box {
 struct Layout {
     Box* root = nullptr;
     std::string base_url;
+    float viewport_width = 1280;
     std::vector<std::unique_ptr<Box>> storage;
 
     Box* alloc() {
@@ -55,6 +63,10 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
 
 // Length helpers shared by the layout passes.
 float css_px(const std::string& value, float fallback);
+// Percentage-aware length; `basis` is what 100% refers to.
+float css_len(const std::string& value, float basis, float fallback);
+extern float g_viewport_width;
+extern float g_viewport_height;
 // Text measurement hook: crude estimate now, real HarfBuzz shaping in P5.
 float measure_text_width(const std::string& text, float font_size, bool bold);
 // Same, with a CSS font-family (generic families are mapped to DejaVu faces).

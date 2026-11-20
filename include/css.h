@@ -1,11 +1,17 @@
 #pragma once
 #include "dom.h"
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace nordwind {
-struct Declaration { std::string name, value; };
+
+struct Declaration {
+    std::string name;
+    std::string value;
+    bool important = false;
+};
 
 struct ComplexSelector {
     std::string text;
@@ -16,6 +22,11 @@ struct ComplexSelector {
 struct Rule {
     std::vector<ComplexSelector> selectors;
     std::vector<Declaration> decls;
+    // Prelude of the enclosing conditional group rule ("" = unconditional).
+    // @media keeps its query, @supports its condition; both may be present.
+    std::string media;
+    std::string supports;
+    size_t order = 0;        // document order, for the cascade
 };
 
 struct StyleSheet {
@@ -23,28 +34,123 @@ struct StyleSheet {
     static StyleSheet parse(const std::string& css);
 };
 
+int selector_specificity(const std::string& selector);
+
+// ---- values ---------------------------------------------------------------
+
+// A CSS length reduced to a linear expression: px + percent * containing block,
+// plus fr (grid) and auto. calc() sums are folded into px/percent when the
+// terms allow it.
+struct Length {
+    float px = 0;
+    float percent = 0;
+    bool has_percent = false;
+    bool fr = false;
+    float fr_value = 1;
+    bool is_auto = false;
+    bool valid = false;
+};
+
+// Parses "12px", "1.5rem", "50%", "auto", "0", "calc(100% - 2rem)",
+// "min(...)"/"max(...)" (first argument wins), "clamp(a,b,c)" (b).
+Length parse_length(const std::string& value, float font_size = 16.0f,
+                    float root_font = 16.0f);
+
+inline float length_px(const Length& l, float basis, float fallback = 0.0f) {
+    if (!l.valid || l.is_auto) return fallback;
+    return l.px + (l.has_percent ? l.percent * basis / 100.0f : 0.0f);
+}
+
+struct MediaEnv {
+    float width = 1280.0f;
+    float height = 720.0f;
+};
+
+// True when `query` (an @media prelude or a matchMedia argument) matches the
+// environment. Unknown features evaluate false, `not` negates, `,` is a union.
+bool media_matches(const std::string& query, const MediaEnv& env);
+// Same for @supports conditions; the engine implements the properties it knows.
+bool supports_matches(const std::string& condition);
+
+// ---- computed style -------------------------------------------------------
+
 struct ComputedStyle {
     std::string color = "black";
     std::string background = "transparent";
-    std::string font_size = "16px";
+    std::string background_image;      // "" for none
+    std::string font_size = "16px";    // always resolved to px by the cascade
     std::string font_family = "serif";
     std::string font_weight = "normal";
     std::string font_style = "normal";
     std::string line_height = "normal";
     std::string display = "block";
     std::string text_align = "left";
+    std::string text_decoration = "none";
+    std::string text_transform = "none";
+    std::string white_space = "normal";
+    std::string letter_spacing = "normal";
     std::string flex_direction = "row";
+    std::string flex_wrap = "nowrap";
+    std::string justify_content = "flex-start";
+    std::string align_items = "stretch";
+    std::string align_self = "auto";
+    std::string flex_grow = "0";
+    std::string flex_shrink = "1";
+    std::string flex_basis = "auto";
+    std::string row_gap = "0";
+    std::string column_gap = "0";
+    std::string grid_template_columns = "none";
+    std::string grid_template_rows = "none";
+    std::string grid_auto_flow = "row";
+    std::string grid_column = "auto";
+    std::string order = "0";
+    std::string box_sizing = "content-box";
     std::string width = "auto";
     std::string height = "auto";
+    std::string min_width = "0";
+    std::string max_width = "none";
+    std::string min_height = "0";
+    std::string max_height = "none";
+    std::string position = "static";
+    std::string top = "auto", right = "auto", bottom = "auto", left = "auto";
+    std::string z_index = "auto";
+    std::string opacity = "1";
+    std::string overflow = "visible";
+    std::string border_style = "solid";
     std::string border_width = "0";
     std::string border_color = "currentColor";
+    std::string border_top_width = "0", border_right_width = "0";
+    std::string border_bottom_width = "0", border_left_width = "0";
+    std::string border_top_color = "currentColor", border_right_color = "currentColor";
+    std::string border_bottom_color = "currentColor", border_left_color = "currentColor";
+    std::string border_radius = "0";
     std::string margin_top = "0", margin_bottom = "0";
     std::string margin_left = "0", margin_right = "0";
     std::string padding_top = "0", padding_bottom = "0";
     std::string padding_left = "0", padding_right = "0";
+    std::string vertical_align = "baseline";
+    std::string visibility = "visible";
+    std::string cursor;
 };
 
-int selector_specificity(const std::string& selector);
-void apply_cascade(Node* doc, const StyleSheet& sheet);
+// Applies `sheet` to `doc`: resolves the cascade (specificity, document order,
+// !important, conditional groups, custom properties/inheritance) and leaves the
+// winning specified values in Node::computed_style. `viewport_width` drives
+// media queries and vw units.
+void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width = 1280.0f);
+
 ComputedStyle style_of(const Node* n);
-}
+
+// Resolves one specified value (var()/calc() left as text by the cascade)
+// against a node's custom properties. Public for tests.
+std::string resolve_value(const std::string& value,
+                          const std::map<std::string, std::string>& custom_props,
+                          int depth = 0);
+
+// Generic var() substitution: `lookup` returns false when a property is not
+// defined for the element (the fallback, if any, is then used).
+using VarLookup = std::function<bool(const std::string&, std::string&)>;
+std::string resolve_vars(const std::string& value, const VarLookup& lookup, int depth = 0);
+
+
+}  // namespace nordwind

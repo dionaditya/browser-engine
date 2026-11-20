@@ -1,6 +1,8 @@
 #include "css.h"
+#include "css_color.h"
 #include "dom.h"
 
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -40,7 +42,8 @@ int main() {
         "@media screen { body { color: red; } }\n";
     StyleSheet sheet = StyleSheet::parse(css);
     std::printf("parsed %zu rules\n", sheet.rules.size());
-    check(sheet.rules.size() == 5, "five style rules parsed (at-rule skipped)");
+    // @media rules are kept (conditional group rules are filtered at cascade time).
+    check(sheet.rules.size() == 6, "six rules parsed (media rule retained)");
 
     std::ifstream in(std::string(SAMPLE_DIR) + "/mini.html");
     if (!in) {
@@ -79,9 +82,46 @@ int main() {
     check(p != nullptr, "paragraph exists");
     if (p) check(p->computed_style["font-size"] == "20px", "font-size inherited by p");
 
+    // A second apply_cascade() is a full restyle against sheet2 only: p has no
+    // rule of its own there, so it inherits body's colour rather than keeping
+    // the stale "blue" from the previous sheet.
     ComputedStyle pstyle = style_of(p);
-    check(pstyle.color == "blue", "style_of reports p's own color");
+    check(pstyle.color == "#333", "restyle inherits body colour, no stale value");
     check(pstyle.display == "block", "p defaults to block");
+
+    // Re-applying the first sheet restores p's own rule.
+    apply_cascade(doc.get(), sheet);
+    check(p->computed_style["color"] == "blue", "p's own colour returns after restyle");
+    check(p->computed_style["font-size"] == "16px", "stale font-size dropped on restyle");
+
+    // Colour conversions (plan 2.1/2.2). Tolerances are 3/255: the matrices are
+    // double-precision, so anything larger means a wrong formula, not rounding.
+    {
+        double r = 0, g = 0, b = 0, a = 0;
+        bool ok = css_color("oklch(0.6 0.2 250)", r, g, b, a);
+        check(ok, "oklch parses");
+        if (ok) {
+            // #0081f1: cross-checked against the reference Oklab matrices in
+            // Python. (plan.md guessed #2f7ef7; that value is out of gamut and
+            // too light on red, so the matrices, not the guess, are the source
+            // of truth here.)
+            check(std::abs(r - 0x00 / 255.0) < 0.012, "oklch(0.6 0.2 250) red channel");
+            check(std::abs(g - 0x81 / 255.0) < 0.012, "oklch(0.6 0.2 250) green channel");
+            check(std::abs(b - 0xf1 / 255.0) < 0.012, "oklch(0.6 0.2 250) blue channel");
+        }
+        // Premultiplied mixing: 50% red + transparent keeps red, alpha 0.5. A
+        // naive (non-premultiplied) mix would give #800000 at alpha 0.5.
+        ok = css_color("color-mix(in srgb, #ff0000 50%, transparent)", r, g, b, a);
+        check(ok, "color-mix with transparent parses");
+        if (ok) {
+            check(r > 0.99, "color-mix keeps red hue");
+            check(g < 0.01 && b < 0.01, "color-mix does not darken the other channels");
+            check(std::abs(a - 0.5) < 0.01, "color-mix alpha is 0.5");
+        }
+        // Two opaque colours still average normally.
+        ok = css_color("color-mix(in srgb, #000 50%, #fff)", r, g, b, a);
+        check(ok && std::abs(r - 0.5) < 0.01 && std::abs(a - 1.0) < 0.01, "color-mix opaque average");
+    }
 
     if (failures == 0) std::printf("test_css: all checks passed\n");
     return failures == 0 ? 0 : 1;

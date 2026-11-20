@@ -10,6 +10,10 @@
 
 namespace nordwind {
 
+// Defined in layout_block.cpp; anonymous inline boxes need to be laid out at
+// their intrinsic size while a line is being broken.
+void layout_block_public(Box* box, float x, float y, float width);
+
 // P5: real advances from HarfBuzz shaping (the P4 estimate is gone).
 float measure_text_width_family(const std::string& text, float font_size, bool bold,
                                 const std::string& family) {
@@ -27,7 +31,14 @@ float measure_text_width(const std::string& text, float font_size, bool bold) {
 namespace {
 
 struct Run {
+    const Box* atom = nullptr;   // inline-level box that occupies the line as-is
+    float atom_w = 0, atom_h = 0;
     std::string text;
+    // Whitespace that collapsed() drops at the edges of a text node still
+    // separates it from its neighbours ("our contributors</a>." vs
+    // "plugins.</a> Learn more").
+    bool space_before_text = false;
+    bool space_after_text = false;
     float font_size = 16;
     float line_height = 20;
     bool bold = false;
@@ -36,6 +47,8 @@ struct Run {
 };
 
 struct Piece {
+    const Box* atom = nullptr;
+    float atom_w = 0, atom_h = 0;
     std::string text;
     bool space_before = false;
     float font_size = 16;
@@ -64,21 +77,69 @@ std::string collapse(const std::string& s) {
     return out;
 }
 
+// Inline-level boxes that occupy the line as a single opaque rectangle: icons,
+// images and inline-blocks. Plain inlines (even with a background or border)
+// keep flowing their text so line breaking and baselines stay unchanged.
+bool is_atomic_inline(const Box& c) {
+    const std::string& d = c.style.display;
+    if (d == "inline-block" || d == "inline-flex" || d == "inline-grid" || d == "inline-table") return true;
+    if (!c.image_url.empty()) return true;
+    if (c.node && c.node->type == NodeType::Element) {
+        const std::string& t = c.node->tag;
+        if (t == "img" || t == "svg" || t == "canvas" || t == "video" || t == "input" ||
+            t == "button" || t == "select" || t == "textarea" || t == "iframe" || t == "object")
+            return true;
+    }
+    return false;
+}
+
 void collect_runs(const Box& box, std::vector<Run>& runs) {
     for (const Box* child : box.children) {
+        // Out-of-flow inlines are positioned against their containing block,
+        // never inside the line box (`.visually-hidden` spans).
+        if (child->style.position == "absolute" || child->style.position == "fixed") continue;
         if (child->kind == BoxKind::Text) {
             Run r;
             const std::string raw = child->node ? child->node->text : std::string();
             r.text = collapse(raw);
-            if (r.text.empty()) continue;
+            if (!raw.empty()) {
+                r.space_before_text = is_space(raw.front());
+                r.space_after_text = is_space(raw.back());
+            }
+            if (r.text.empty()) {
+                if (r.space_after_text || r.space_before_text) runs.push_back(std::move(r));
+                continue;
+            }
             r.font_size = css_px(child->style.font_size, 16);
             r.bold = child->style.font_weight == "bold" || child->style.font_weight == "700";
             r.color = child->style.color;
             r.family = child->style.font_family;
-            // `line-height` is already resolved to px by the cascade; `normal`
-            // falls back to the face's own metric ratio, like a browser.
-            const float lh = css_px(child->style.line_height, 0);
+            // `line-height` arrives either as px or as a bare multiplier
+            // (Bootstrap's `--bs-body-line-height: 1.5` is unitless); a
+            // multiplier is relative to this run's own font-size.
+            const std::string lh_raw = child->style.line_height;
+            float lh = 0;
+            {
+                bool numeric = !lh_raw.empty();
+                int dots = 0;
+                for (char c : lh_raw) {
+                    if (c == '.') { if (++dots > 1) numeric = false; }
+                    else if (!std::isdigit(static_cast<unsigned char>(c)) && c != '-' && c != '+') numeric = false;
+                }
+                if (numeric) lh = static_cast<float>(std::atof(lh_raw.c_str())) * r.font_size;
+                else {
+                    std::string lc = lh_raw;
+                    lc.erase(0, lc.find_first_not_of(" \t\n"));
+                    lc.erase(lc.find_last_not_of(" \t\n") + 1);
+                    for (char& c : lc) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (lc != "normal") lh = css_px(lh_raw, 0);
+                }
+            }
             r.line_height = lh > 0 ? lh : r.font_size * normal_line_height_ratio(r.family, r.bold);
+            runs.push_back(std::move(r));
+        } else if (is_atomic_inline(*child)) {
+            Run r;
+            r.atom = child;
             runs.push_back(std::move(r));
         } else {
             collect_runs(*child, runs);
@@ -89,6 +150,15 @@ void collect_runs(const Box& box, std::vector<Run>& runs) {
 void split_pieces(const std::vector<Run>& runs, std::vector<Piece>& pieces) {
     bool space_before = false;
     for (const Run& r : runs) {
+        if (r.space_before_text) space_before = true;
+        if (r.atom) {
+            Piece p;
+            p.atom = r.atom;
+            p.space_before = space_before;
+            pieces.push_back(std::move(p));
+            space_before = false;
+            continue;
+        }
         std::string word;
         for (char c : r.text) {
             if (is_space(c)) {
@@ -128,7 +198,7 @@ void split_pieces(const std::vector<Run>& runs, std::vector<Piece>& pieces) {
         if (!word.empty()) {
             Piece p;
             p.text = word;
-            p.space_before = space_before || !pieces.empty();
+            p.space_before = space_before;
             p.font_size = r.font_size;
             p.line_height = r.line_height;
             p.bold = r.bold;
@@ -136,7 +206,7 @@ void split_pieces(const std::vector<Run>& runs, std::vector<Piece>& pieces) {
             p.family = r.family;
             pieces.push_back(std::move(p));
         }
-        space_before = true;  // runs are separated by at least a space
+        space_before = r.space_after_text;
     }
 }
 
@@ -149,6 +219,17 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
     float cursor = x;
     size_t i = 0;
     while (i < line.size()) {
+        if (line[i].atom) {
+            if (line[i].space_before && cursor > x)
+                cursor += measure_text_width_family(" ", line[i].font_size, false, line[i].family);
+            Box* a = const_cast<Box*>(line[i].atom);
+            const float ah = line[i].atom_h;
+            const float ay = y + std::max(0.0f, max_lh - ah);
+            layout_block_public(a, cursor, ay, line[i].atom_w);
+            cursor += line[i].atom_w;
+            ++i;
+            continue;
+        }
         size_t j = i;
         std::string text;
         float fs = line[i].font_size;
@@ -162,6 +243,12 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
             text += line[j].text;
             first = false;
             ++j;
+        }
+        if (line[i].space_before && i > 0) {
+            // A style change (e.g. text followed by a link) starts a new
+            // text box; the collapsing space between them still has to be
+            // advanced on the line, or "plugins." + "Learn more" butt up.
+            cursor += measure_text_width_family(" ", line[i].font_size, line[i].bold, line[i].family);
         }
         if (line[i].space_before && !box.textboxes.empty() && cursor > x) {
             // leading space between segments
@@ -191,6 +278,11 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
 }  // namespace
 
 float layout_inline(Box& box, float x, float start_y, float width) {
+    // Layout runs more than once per box (an intrinsic pass to measure, then the
+    // final pass). Text boxes are the painted output of one pass, so start from
+    // empty: appending left stale glyphs from the measure pass on the page,
+    // which is what made headings look doubled and "skewed".
+    box.textboxes.clear();
     std::vector<Run> runs;
     collect_runs(box, runs);
     std::vector<Piece> pieces;
@@ -202,12 +294,42 @@ float layout_inline(Box& box, float x, float start_y, float width) {
         return 0.0f;
     };
 
+    // Inline-level boxes are opaque: lay them out once at their intrinsic size
+    // so line breaking can use their real width/height.
+    for (Piece& p : pieces) {
+        if (!p.atom) continue;
+        Box* a = const_cast<Box*>(p.atom);
+        layout_block_public(a, x, start_y, width);
+        p.atom_w = a->width;
+        p.atom_h = a->height;
+        p.line_height = std::max(p.line_height, a->height);
+    }
+
     float y = start_y;
     float total = 0;
     std::vector<Piece> line;
     float line_width = 0;
 
     for (const Piece& p : pieces) {
+        if (p.atom) {
+            const float space_w0 = (line.empty() || !p.space_before)
+                                       ? 0.0f
+                                       : measure_text_width_family(" ", p.font_size, p.bold, p.family);
+            if (!line.empty() && line_width + space_w0 + p.atom_w > width) {
+                float h = 0;
+                emit_line(box, line, x + align_offset(line_width), y, h);
+                y += h;
+                total += h;
+                line.clear();
+                line_width = 0;
+            }
+            Piece q = p;
+            q.space_before = !line.empty() && p.space_before;
+            if (!line.empty() && q.space_before) line_width += space_w0;
+            line_width += p.atom_w;
+            line.push_back(std::move(q));
+            continue;
+        }
         const float word_w = measure_text_width_family(p.text, p.font_size, p.bold, p.family);
         const float space_w = (line.empty() || !p.space_before)
                                   ? 0.0f

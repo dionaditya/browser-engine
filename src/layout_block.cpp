@@ -9,14 +9,188 @@
 
 namespace nordwind {
 
+float g_viewport_width = 1280.0f;
+float g_viewport_height = 720.0f;
+
+// Absolutely/fixed positioned boxes are taken out of flow and placed by
+// place_absolutes() once the flow layout is known (bootstrap.com centres the
+// docs search field that way).
+// Inline elements that contain block-level boxes (the navbar brand <a> with a
+// display:block logo) must not be wrapped in an anonymous block: they become
+// ordinary block-level boxes so the parent can size them as a flow/flex item.
+static bool has_block_child(const Node* n) {
+    if (n->type != NodeType::Element) return false;
+    for (auto& c : n->children) {
+        if (c->type == NodeType::Comment || c->type == NodeType::Doctype) continue;
+        const std::string d = style_of(c.get()).display;
+        if (!d.empty() && d != "inline" && d != "none" && d != "contents") return true;
+    }
+    return false;
+}
+
+static bool is_abs_pos(const Box* b) {
+    return b->style.position == "absolute" || b->style.position == "fixed";
+}
+static bool is_positioned(const Box* b) {
+    return !b->style.position.empty() && b->style.position != "static";
+}
+
+// Minimal calc()/min()/max()/clamp() evaluator. Terms are lengths in px, so
+// `calc(100vh - 4rem)` becomes a number the layout pass can use directly.
+float calc_expr(const std::string& src, float basis, float fallback);
+
+float calc_term(const std::string& raw, float basis, float fallback) {
+    const std::string t = [&] {
+        std::string s = raw;
+        size_t a = s.find_first_not_of(" \t\n");
+        size_t b = s.find_last_not_of(" \t\n");
+        if (a == std::string::npos) return std::string();
+        return s.substr(a, b - a + 1);
+    }();
+    if (t.empty()) return fallback;
+    const std::string lt = [&] {
+        std::string s = t;
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }();
+    if (lt.rfind("calc(", 0) == 0 || lt.rfind("min(", 0) == 0 || lt.rfind("max(", 0) == 0 ||
+        lt.rfind("clamp(", 0) == 0) {
+        const size_t open = lt.find('(');
+        return calc_expr(t.substr(open + 1, t.size() - open - (t.back() == ')' ? 2 : 1)), basis, fallback);
+    }
+    if (!t.empty() && t.back() == '%') {
+        char* end = nullptr;
+        const double v = std::strtod(t.c_str(), &end);
+        if (end != t.c_str()) return static_cast<float>(v * basis / 100.0);
+        return fallback;
+    }
+    return css_px(t, fallback);
+}
+
+float calc_expr(const std::string& src, float basis, float fallback) {
+    // Split on the outermost min()/max()/clamp() first.
+    {
+        std::string head;
+        for (char c : src) {
+            if (std::isspace(static_cast<unsigned char>(c))) break;
+            head.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        const bool is_fn = head == "min(" || head == "max(" || head == "clamp(";
+        if (is_fn && !src.empty() && src.back() == ')') {
+            const size_t open = src.find('(');
+            std::vector<std::string> args;
+            std::string cur;
+            int depth = 0;
+            for (size_t i = open + 1; i < src.size(); ++i) {
+                const char c = src[i];
+                if (c == '(') ++depth;
+                if (c == ')') {
+                    if (depth == 0 && i == src.size() - 1) { args.push_back(cur); break; }
+                    --depth;
+                }
+                if (c == ',' && depth == 0) { args.push_back(cur); cur.clear(); continue; }
+                cur.push_back(c);
+            }
+            std::vector<float> vals;
+            for (auto& a : args) vals.push_back(calc_term(a, basis, fallback));
+            if (vals.empty()) return fallback;
+            if (head == "min(") { float m = vals[0]; for (float v : vals) m = std::min(m, v); return m; }
+            if (head == "max(") { float m = vals[0]; for (float v : vals) m = std::max(m, v); return m; }
+            if (vals.size() < 3) return fallback;
+            return std::min(std::max(vals[1], vals[0]), vals[2]);
+        }
+    }
+
+    // Otherwise: + - * / with * and / binding tighter.
+    std::vector<float> nums;
+    std::vector<char> ops;
+    std::string cur;
+    int depth = 0;
+    auto flush = [&](char op) {
+        nums.push_back(calc_term(cur, basis, fallback));
+        ops.push_back(op);
+        cur.clear();
+    };
+    char pending = 0;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        if (depth == 0 && (c == '+' || c == '-' || c == '*' || c == '/')) {
+            // A leading sign belongs to the number.
+            if (cur.empty() && (c == '-' || c == '+') && nums.empty()) { cur.push_back(c); continue; }
+            flush(c);
+            continue;
+        }
+        cur.push_back(c);
+    }
+    flush(0);
+    if (nums.empty()) return fallback;
+    // Pass 1: * and /
+    std::vector<float> n2{nums[0]};
+    std::vector<char> o2;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const char op = ops[i];
+        if (op == '*' || op == '/') {
+            const float rhs = nums[i + 1];
+            n2.back() = (op == '*') ? n2.back() * rhs : (rhs != 0 ? n2.back() / rhs : n2.back());
+        } else {
+            n2.push_back(nums[i + 1]);
+            o2.push_back(op);
+        }
+    }
+    float acc = n2[0];
+    for (size_t i = 0; i < o2.size(); ++i) {
+        if (o2[i] == '+') acc += n2[i + 1];
+        else if (o2[i] == '-') acc -= n2[i + 1];
+    }
+    (void)pending;
+    return acc;
+}
+
+// Absolute lengths in px. Font-relative units use the 16px initial font size
+// (Bootstrap's `rem` spacing scale would otherwise collapse to 3px, not 48px).
 float css_px(const std::string& value, float fallback) {
+    if (value.empty()) return fallback;
+    std::string head;
+    for (char c : value) {
+        if (std::isspace(static_cast<unsigned char>(c))) continue;
+        head.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        if (head.size() >= 6) break;
+    }
+    if (head.rfind("calc(", 0) == 0) return calc_expr(value.substr(value.find('(') + 1),
+                                                       g_viewport_width,
+                                                       fallback);
+    char* end = nullptr;
+    const double v = std::strtod(value.c_str(), &end);
+    if (end == value.c_str()) return fallback;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    std::string unit(end);
+    for (char& c : unit) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (unit.empty() || unit == "px") return static_cast<float>(v);
+    if (unit == "%") return fallback;
+    if (unit == "rem" || unit == "em") return static_cast<float>(v * 16.0);
+    if (unit == "pt") return static_cast<float>(v * 4.0 / 3.0);
+    if (unit == "pc") return static_cast<float>(v * 16.0);
+    if (unit == "in") return static_cast<float>(v * 96.0);
+    if (unit == "cm") return static_cast<float>(v * 96.0 / 2.54);
+    if (unit == "mm") return static_cast<float>(v * 96.0 / 25.4);
+    if (unit == "vw") return static_cast<float>(v * g_viewport_width / 100.0);
+    if (unit == "vh") return static_cast<float>(v * g_viewport_height / 100.0);
+    if (unit == "vmin") return static_cast<float>(v * std::min(g_viewport_width, g_viewport_height) / 100.0);
+    if (unit == "vmax") return static_cast<float>(v * std::max(g_viewport_width, g_viewport_height) / 100.0);
+    return static_cast<float>(v);
+}
+
+// Length with percentage support: `basis` is the reference size for % values.
+float css_len(const std::string& value, float basis, float fallback) {
     if (value.empty()) return fallback;
     char* end = nullptr;
     const double v = std::strtod(value.c_str(), &end);
     if (end == value.c_str()) return fallback;
     while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-    if (*end == '%') return fallback;
-    return static_cast<float>(v);
+    if (*end == '%') return static_cast<float>(v * basis / 100.0);
+    return css_px(value, fallback);
 }
 
 namespace {
@@ -40,6 +214,23 @@ Box* make_box(Layout& layout, const Node* node) {
     Box* box = layout.alloc();
     box->node = node;
     box->style = style_of(node);
+    // Text nodes have no computed style of their own, so they take the
+    // inherited text properties from the parent element (font-size above all —
+    // otherwise every h1 renders at 16px).
+    if (node->type == NodeType::Text && node->parent) {
+        const ComputedStyle ps = style_of(node->parent);
+        box->style.font_size = ps.font_size;
+        box->style.font_family = ps.font_family;
+        box->style.font_weight = ps.font_weight;
+        box->style.font_style = ps.font_style;
+        box->style.line_height = ps.line_height;
+        box->style.color = ps.color;
+        box->style.letter_spacing = ps.letter_spacing;
+        box->style.white_space = ps.white_space;
+        box->style.text_transform = ps.text_transform;
+        box->style.text_decoration = ps.text_decoration;
+        box->style.text_align = ps.text_align;
+    }
 
     // <img> is replaced content: always a block-level box of its own so the
     // layout pass can give it a real width/height from the bitmap.
@@ -62,6 +253,9 @@ Box* make_box(Layout& layout, const Node* node) {
     if (!box->style.background.empty() && box->style.background != "transparent") {
         box->background = box->style.background;
     }
+    if (!box->style.background_image.empty() && box->style.background_image != "none") {
+        box->background_image = box->style.background_image;
+    }
     box->border_width = css_px(box->style.border_width, 0);
     if (box->border_width > 0 && !box->style.border_color.empty()) {
         box->border_color = box->style.border_color;
@@ -69,10 +263,25 @@ Box* make_box(Layout& layout, const Node* node) {
 
     if (is_inline_level(node)) {
         box->kind = (node->type == NodeType::Text) ? BoxKind::Text : BoxKind::Inline;
+        // An inline element with a block-level child (the navbar brand <a>
+        // wrapping a display:block <svg>) generates block wrappers in CSS, so
+        // it must not report a zero-size box: the links after it were laid out
+        // on top of the logo.
+        if (node->type == NodeType::Element) {
+            for (auto& c : node->children) {
+                if (c->type != NodeType::Element) continue;
+                const std::string d = style_of(c.get()).display;
+                if (!d.empty() && d != "inline" && d != "none" && d != "contents") {
+                    box->kind = BoxKind::Block;
+                    break;
+                }
+            }
+        }
         if (node->type == NodeType::Element) {
             for (auto& c : node->children) {
                 if (c->type == NodeType::Comment || c->type == NodeType::Doctype) continue;
                 if (style_of(c.get()).display == "none") continue;
+                if (c->type == NodeType::Element && c->tag == "dialog" && c->get_attr("open").empty()) continue;
                 box->children.push_back(make_box(layout, c.get()));
             }
         }
@@ -84,18 +293,34 @@ Box* make_box(Layout& layout, const Node* node) {
     for (auto& c : node->children) {
         const Node* child = c.get();
         if (child->type == NodeType::Comment || child->type == NodeType::Doctype) continue;
-        if (is_inline_level(child)) {
+        if (is_inline_level(child) && !has_block_child(child)) {
             if (is_blank_text(child)) continue;
             if (!anonymous) {
                 anonymous = layout.alloc();
                 anonymous->kind = BoxKind::Anonymous;
                 anonymous->node = nullptr;
-                anonymous->style.text_align = box->style.text_align;
+                // Anonymous blocks inherit the parent's text properties but no
+                // box decoration (background, border, padding).
+                anonymous->style = box->style;
+                anonymous->style.background = "transparent";
+                anonymous->style.background_image.clear();
+                anonymous->style.display = "block";
+                anonymous->style.width = "auto";
+                anonymous->style.height = "auto";
+                anonymous->style.max_width = "none";
+                anonymous->style.min_width = "0";
+                anonymous->style.margin_top = anonymous->style.margin_bottom = "0";
+                anonymous->style.margin_left = anonymous->style.margin_right = "0";
+                anonymous->style.padding_top = anonymous->style.padding_bottom = "0";
+                anonymous->style.padding_left = anonymous->style.padding_right = "0";
+                anonymous->style.border_width = "0";
+                anonymous->style.position = "static";
                 box->children.push_back(anonymous);
             }
             anonymous->children.push_back(make_box(layout, child));
         } else {
             if (style_of(child).display == "none") continue;
+            if (child->type == NodeType::Element && child->tag == "dialog" && child->get_attr("open").empty()) continue;
             anonymous = nullptr;
             box->children.push_back(make_box(layout, child));
         }
@@ -104,7 +329,14 @@ Box* make_box(Layout& layout, const Node* node) {
 }
 
 // Max-content width: what the box would take on a single line.
-void layout_block(Box* box, float x, float y, float width);
+// `width_final` means the caller already resolved the box's outer width (a flex
+// item's main size): percentages inside the box must not be re-applied to it.
+void layout_block(Box* box, float x, float y, float width, bool width_final = false);
+
+bool is_flex_row(const Box* b);
+bool is_flex(const Box* b);
+float gap_of(const Box* b, bool horizontal);
+float to_border_box(const Box* b, float declared);
 
 float intrinsic_width(const Box& b) {
     if (b.kind == BoxKind::Text) {
@@ -113,11 +345,47 @@ float intrinsic_width(const Box& b) {
         const bool bold = b.style.font_weight == "bold" || b.style.font_weight == "700";
         return measure_text_width_family(b.node->text, fs, bold, b.style.font_family);
     }
+    // max-content width. Inline and anonymous boxes plus *row* flex containers
+    // put their children side by side, so their max-content width is the sum;
+    // plain blocks stack them, so it is the widest child. Getting this wrong for
+    // a row flex container made every nav bar collapse to its narrowest item and
+    // wrap into a vertical column.
+    const bool row = is_flex_row(&b) || b.style.display == "inline-flex";
+    const bool sum_children = b.kind == BoxKind::Inline || b.kind == BoxKind::Anonymous || row;
+    const float gap = row ? gap_of(&b, true) : 0;
     float inner = 0;
-    if (b.kind == BoxKind::Inline || b.kind == BoxKind::Anonymous) {
-        for (const Box* c : b.children) inner += intrinsic_width(*c);
-    } else {
-        for (const Box* c : b.children) inner = std::max(inner, intrinsic_width(*c));
+    bool first = true;
+    for (const Box* c : b.children) {
+        float cw = intrinsic_width(*c);
+        const std::string& w = c->style.width;
+        if (!w.empty() && w != "auto" && w.find('%') == std::string::npos) {
+            const float dw = css_len(w, 0, -1);
+            // A fixed width is the box's width, not a cap on its text: using
+            // min() here shrank a 280px search button to the size of its label.
+            if (dw > 0) cw = to_border_box(c, dw);
+        }
+        // Negative margins (bootstrap.com centres the navbar search with
+        // `margin-left:-140px`) must not drag a sibling's contribution below 0.
+        cw = std::max(0.0f, cw + css_px(c->style.margin_left, 0) + css_px(c->style.margin_right, 0));
+        if (getenv("NW_DEBUG_INTR") && b.node && (b.node->tag == "ul" || b.node->tag == getenv("NW_DEBUG_INTR"))) {
+            std::string ct = (c->node && c->node->type == NodeType::Element) ? c->node->tag : std::string("anon");
+            const std::string cc = (c->node && c->node->type == NodeType::Element) ? c->node->get_attr("class") : "";
+            std::fprintf(stderr, "   [kid] %s.%s cw=%.1f kind=%d ml=%.1f mr=%.1f w=%s\n", ct.c_str(), cc.substr(0, 24).c_str(), cw, (int)c->kind, css_px(c->style.margin_left, 0), css_px(c->style.margin_right, 0), c->style.width.c_str());
+        }
+        if (sum_children) {
+            inner += cw + (first ? 0.0f : gap);
+            first = false;
+        } else {
+            inner = std::max(inner, cw);
+        }
+    }
+    if (getenv("NW_DEBUG_INTR")) {
+        std::string t = (b.node && b.node->type == NodeType::Element) ? b.node->tag : std::string("anon");
+        const std::string cls = (b.node && b.node->type == NodeType::Element) ? b.node->get_attr("class") : "";
+        if (t == getenv("NW_DEBUG_INTR"))
+            std::fprintf(stderr, "[intr] %s.%s sum=%d row=%d children=%zu inner=%.1f -> %.1f\n", t.c_str(),
+                         cls.substr(0, 22).c_str(), (int)sum_children, (int)row, b.children.size(), inner,
+                         inner + b.padding_left + b.padding_right + 2 * b.border_width);
     }
     return inner + b.padding_left + b.padding_right + 2 * b.border_width;
 }
@@ -170,12 +438,108 @@ void collapse_through(Box* box) {
     }
 }
 
-bool is_flex_row(const Box* b) {
-    return b->style.display == "flex" && b->style.flex_direction != "column";
+// ---- sizing helpers -------------------------------------------------------
+
+// `width: 200px` under box-sizing: content-box means 200px of content plus
+// padding and border on top; under border-box (Bootstrap and Tailwind set it
+// globally) it already includes them. layout_block() works in border-box
+// widths, so content-box declarations get their padding added here.
+float to_border_box(const Box* b, float declared) {
+    if (b->style.box_sizing == "border-box") return declared;
+    return declared + b->padding_left + b->padding_right + 2 * b->border_width;
 }
 
-// Row flex: share the line by intrinsic widths, grow when there is room and
-// scale down proportionally when there is not.
+// Declared outer width, or -1 for auto/none. `basis` resolves percentages.
+float declared_width(const Box* b, float basis) {
+    const std::string& w = b->style.width;
+    if (w.empty() || w == "auto") return -1;
+    const float v = css_len(w, basis, -1);
+    return v < 0 ? -1 : to_border_box(b, v);
+}
+
+float declared_height(const Box* b, float pct_base = -1.0f) {
+    const std::string& h = b->style.height;
+    if (h.empty() || h == "auto") return -1;
+    // A percentage height resolves against the containing block, never the
+    // viewport: `height:100%` under an auto-height parent is simply auto in
+    // CSS, and resolving it against the viewport inflates whole pages.
+    float v;
+    if (h.find('%') != std::string::npos) {
+        if (pct_base < 0) return -1;
+        v = pct_base * static_cast<float>(std::atof(h.c_str())) / 100.0f;
+    } else {
+        v = css_len(h, g_viewport_height, -1);
+    }
+    if (v < 0) return -1;
+    if (b->style.box_sizing == "border-box") return v;
+    return v + b->padding_top + b->padding_bottom + 2 * b->border_width;
+}
+
+float clamp_width(const Box* b, float w, float basis) {
+    const std::string& mx = b->style.max_width;
+    if (!mx.empty() && mx != "none") {
+        const float m = css_len(mx, basis, -1);
+        if (m >= 0) w = std::min(w, to_border_box(b, m));
+    }
+    const std::string& mn = b->style.min_width;
+    if (!mn.empty()) {
+        const float m = css_len(mn, basis, -1);
+        if (m >= 0) w = std::max(w, to_border_box(b, m));
+    }
+    return w;
+}
+
+bool is_flex(const Box* b) {
+    return b->style.display == "flex" || b->style.display == "inline-flex";
+}
+
+bool is_flex_row(const Box* b) {
+    return is_flex(b) && b->style.flex_direction != "column" &&
+           b->style.flex_direction != "column-reverse";
+}
+
+bool is_grid(const Box* b) { return b->style.display == "grid" || b->style.display == "inline-grid"; }
+
+float gap_of(const Box* b, bool horizontal) {
+    const std::string& g = horizontal ? b->style.column_gap : b->style.row_gap;
+    if (g.empty() || g == "normal") return 0;
+    return css_px(g, 0);
+}
+
+// Flex base size in border-box pixels: flex-basis wins over width, which wins
+// over max-width, which wins over the content's intrinsic width.
+float flex_base_width(const Box* c, float avail) {
+    const std::string& fb = c->style.flex_basis;
+    if (!fb.empty() && fb != "auto" && fb != "content") {
+        const float v = css_len(fb, avail, -1);
+        if (v >= 0) return to_border_box(c, v);
+    }
+    const float dw = declared_width(c, avail);
+    if (dw >= 0) return dw;
+    const std::string& mx = c->style.max_width;
+    if (!mx.empty() && mx != "none") {
+        const float m = css_len(mx, avail, -1);
+        if (m > 0) return std::min(intrinsic_width(*c), to_border_box(c, m));
+    }
+    const float iw = intrinsic_width(*c);
+    if (getenv("NW_DEBUG_BASE") && c->node && c->node->get_attr("class").find(getenv("NW_DEBUG_BASE")) != std::string::npos)
+        std::fprintf(stderr, "[base] '%s' w='%s' fb='%s' maxw='%s' avail=%.1f -> %.1f\n",
+                     c->node->get_attr("class").substr(0, 40).c_str(), c->style.width.c_str(),
+                     fb.c_str(), c->style.max_width.c_str(), avail, iw);
+    return iw;
+}
+
+float flex_base_height(const Box* c) {
+    const float dh = declared_height(c);
+    if (dh >= 0) return dh;
+    // No declared height: the item is as tall as its content at the width it
+    // will get. Laid out once by the caller, so its height is already known.
+    return c->height + c->margin_top + c->margin_bottom;
+}
+
+// Row flex: bases come from flex-basis/width/intrinsic size, slack goes to
+// flex-grow, deficits are taken from flex-shrink (never below min-content),
+// and justify-content positions what is left. Handles wrapping.
 void layout_flex_row(Box* box, float x, float y, float width) {
     box->x = x;
     box->y = y;
@@ -183,49 +547,322 @@ void layout_flex_row(Box* box, float x, float y, float width) {
 
     const float inset_l = box->padding_left + box->border_width;
     const float inset_r = box->padding_right + box->border_width;
+    const float inset_t = box->padding_top + box->border_width;
     const float content_x = x + inset_l;
     const float content_w = std::max(0.0f, width - inset_l - inset_r);
+    const float col_gap = gap_of(box, true);
 
-    std::vector<float> widths(box->children.size());
-    std::vector<float> margins(box->children.size());
-    float total = 0;
-    for (size_t i = 0; i < box->children.size(); ++i) {
-        const Box* c = box->children[i];
-        widths[i] = std::max(1.0f, intrinsic_width(*c));
-        margins[i] = css_px(c->style.margin_left, 0) + css_px(c->style.margin_right, 0);
-        total += widths[i] + margins[i];
+    struct Item {
+        Box* box;
+        float base = 0;      // border-box main size
+        float min_main = 0;  // min-content floor when shrinking
+        float grow = 0, shrink = 1;
+        float ml = 0, mr = 0, mt = 0, mb = 0;
+        bool auto_l = false, auto_r = false;   // `margin-*: auto`
+        float main = 0;      // resolved main size
+    };
+    std::vector<Item> items;
+    for (Box* c : box->children) {
+        if (is_abs_pos(c)) continue;   // out of flow: placed by place_absolutes()
+        Item it;
+        it.box = c;
+        it.base = std::max(0.0f, flex_base_width(c, content_w));
+        it.min_main = std::min(it.base, intrinsic_width(*c));
+        it.grow = css_px(c->style.flex_grow, 0);
+        it.shrink = css_px(c->style.flex_shrink, 1);
+        it.ml = css_px(c->style.margin_left, 0);
+        it.mr = css_px(c->style.margin_right, 0);
+        it.auto_l = c->style.margin_left == "auto";
+        it.auto_r = c->style.margin_right == "auto";
+        it.mt = css_px(c->style.margin_top, 0);
+        it.mb = css_px(c->style.margin_bottom, 0);
+        it.main = it.base;
+        items.push_back(it);
     }
 
-    if (total > 0 && total < content_w && box->children.size() > 1) {
-        // Spread the slack: browsers grow flex:1 items; without flex parsing the
-        // closest sane approximation is an even share of the leftover space.
-        const float slack = (content_w - total) / static_cast<float>(box->children.size());
-        for (size_t i = 0; i < widths.size(); ++i) widths[i] += slack;
-    } else if (total > content_w && total > 0) {
-        const float scale = content_w / total;
-        for (size_t i = 0; i < widths.size(); ++i) widths[i] *= scale;
+    // Wrap into lines: greedy fill up to the content width.
+    const bool wrap = box->style.flex_wrap == "wrap" || box->style.flex_wrap == "wrap-reverse";
+    std::vector<std::vector<size_t>> lines;
+    {
+        std::vector<size_t> line;
+        float used = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const float outer = items[i].base + items[i].ml + items[i].mr;
+            const float extra = (line.empty() ? 0.0f : col_gap) + outer;
+            if (wrap && !line.empty() && used + extra > content_w + 0.5f) {
+                lines.push_back(line);
+                line.clear();
+                used = 0;
+            }
+            used += (line.empty() ? 0.0f : col_gap) + outer;
+            line.push_back(i);
+        }
+        if (!line.empty()) lines.push_back(line);
     }
 
-    float cursor = content_x;
-    float max_h = 0;
-    for (size_t i = 0; i < box->children.size(); ++i) {
-        Box* c = box->children[i];
-        cursor += css_px(c->style.margin_left, 0);
-        layout_block(c, cursor, y + box->padding_top + box->border_width, widths[i]);
-        max_h = std::max(max_h, c->height + css_px(c->style.margin_top, 0) +
-                                     css_px(c->style.margin_bottom, 0));
-        cursor += widths[i] + css_px(c->style.margin_right, 0);
+    float cursor_y = y + inset_t;
+    float total_h = 0;
+    const std::string justify = box->style.justify_content;
+    for (auto& line : lines) {
+        float used = 0;
+        for (size_t k = 0; k < line.size(); ++k) {
+            const Item& it = items[line[k]];
+            used += it.base + it.ml + it.mr + (k ? col_gap : 0.0f);
+        }
+        const float slack = content_w - used;
+        float grow_sum = 0, shrink_scaled = 0;
+        for (size_t i : line) {
+            grow_sum += items[i].grow;
+            shrink_scaled += items[i].shrink * items[i].base;
+        }
+        if (slack > 0 && grow_sum > 0) {
+            for (size_t i : line) {
+                float add = slack * items[i].grow / grow_sum;
+                items[i].main = clamp_width(items[i].box, items[i].base + add, content_w);
+            }
+        } else if (slack < 0 && shrink_scaled > 0) {
+            // Weight the deficit by flex-shrink * base size, and stop an item at
+            // its min-content width instead of letting text be crushed to zero.
+            float deficit = -slack;
+            for (size_t i : line) {
+                float want = deficit * (items[i].shrink * items[i].base) / shrink_scaled;
+                float got = std::min(want, std::max(0.0f, items[i].main - items[i].min_main));
+                items[i].main -= got;
+            }
+        }
+
+        float x_off = 0, extra_gap = 0;
+        const float after = content_w - used;  // recomputed below for grown lines
+        (void)after;
+        float line_used = 0;
+        for (size_t k = 0; k < line.size(); ++k)
+            line_used += items[line[k]].main + items[line[k]].ml + items[line[k]].mr + (k ? col_gap : 0.0f);
+        const float rest = content_w - line_used;
+        // `margin-left/right: auto` eats the positive free space before
+        // justify-content ever sees it — that is how `ms-auto` / `mx-auto`
+        // push a nav group to the far edge.
+        int auto_count = 0;
+        for (size_t i : line) {
+            if (items[i].auto_l) ++auto_count;
+            if (items[i].auto_r) ++auto_count;
+        }
+        float auto_share = 0;
+        if (auto_count > 0 && rest > 0.5f) auto_share = rest / static_cast<float>(auto_count);
+        if (auto_count == 0 && grow_sum == 0 && rest > 0 && !line.empty()) {
+            const float n = static_cast<float>(line.size());
+            if (justify == "center") x_off = rest / 2.0f;
+            else if (justify == "flex-end" || justify == "end" || justify == "right") x_off = rest;
+            else if (justify == "space-between" && line.size() > 1) extra_gap = rest / (n - 1);
+            else if (justify == "space-around") { extra_gap = rest / n; x_off = extra_gap / 2.0f; }
+            else if (justify == "space-evenly") { extra_gap = rest / (n + 1); x_off = extra_gap; }
+        }
+
+        float cx = content_x + x_off;
+        float line_h = 0;
+        for (size_t k = 0; k < line.size(); ++k) {
+            Item& it = items[line[k]];
+            cx += (k ? col_gap + extra_gap : 0.0f) + it.ml;
+            if (it.auto_l) cx += auto_share;
+            layout_block(it.box, cx, cursor_y + it.mt, std::max(0.0f, it.main), true);
+            cx += it.main + it.mr;
+            if (it.auto_r) cx += auto_share;
+            line_h = std::max(line_h, it.box->height + it.mt + it.mb);
+        }
+
+        if (std::getenv("NW_DEBUG_FLEX")) {
+            std::string tag = "(anon)";
+            if (box->node && box->node->type == NodeType::Element) {
+                tag = box->node->tag;
+                const std::string cls = box->node->get_attr("class");
+                if (!cls.empty()) tag += "." + cls.substr(0, 26);
+            }
+            std::fprintf(stderr, "[flexrow '%.34s' w=%.0f items=%zu line_h=%.1f]\n", tag.c_str(), width,
+                         line.size(), line_h);
+            for (size_t k = 0; k < line.size(); ++k) {
+                const Item& q = items[line[k]];
+                std::string t = "(anon)";
+                if (q.box->node && q.box->node->type == NodeType::Element) {
+                    t = q.box->node->tag;
+                    const std::string cls = q.box->node->get_attr("class");
+                    if (!cls.empty()) t += "." + cls.substr(0, 20);
+                }
+                std::fprintf(stderr, "   item '%.30s' base=%.1f main=%.1f h=%.1f mt=%.1f mb=%.1f\n", t.c_str(),
+                             q.base, q.main, q.box->height, q.mt, q.mb);
+            }
+        }
+        // Cross-axis alignment inside the line. `stretch` (the default) gives
+        // auto-height items the full line height, which is what makes cards and
+        // buttons in a nav row line up.
+        const std::string ai = box->style.align_items;
+        for (size_t k = 0; k < line.size(); ++k) {
+            Item& it = items[line[k]];
+            Box* c = it.box;
+            const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto")
+                                         ? ai : c->style.align_self;
+            const float free = line_h - (c->height + it.mt + it.mb);
+            if (self == "center") c->y += std::max(0.0f, free) / 2.0f;
+            else if (self == "flex-end" || self == "end") c->y += std::max(0.0f, free);
+            else if (self == "stretch" && declared_height(c) < 0) c->height = std::max(c->height, line_h - it.mt - it.mb);
+        }
+        cursor_y += line_h;
+        total_h += line_h;
+        if (&line != &lines.back()) total_h += gap_of(box, false);
     }
-    box->height = max_h + box->padding_top + box->padding_bottom + 2 * box->border_width;
+    total_h += gap_of(box, false) * static_cast<float>(lines.empty() ? 0 : lines.size() - 1);
+    box->height = total_h + box->padding_top + box->padding_bottom + 2 * box->border_width;
+    const float dh = declared_height(box);
+    if (dh >= 0) box->height = dh;
 }
 
-void layout_block(Box* box, float x, float y, float width) {
+// Column flex: main axis is vertical. Children are measured first (with an
+// auto height), then flex-grow hands out the leftover main size and
+// justify-content positions the stack inside the container.
+void layout_flex_column(Box* box, float x, float y, float width) {
+    box->x = x;
+    box->y = y;
+    box->width = width;
+
+    const float inset_l = box->padding_left + box->border_width;
+    const float inset_r = box->padding_right + box->border_width;
+    const float inset_t = box->padding_top + box->border_width;
+    const float inset_b = box->padding_bottom + box->border_width;
+    const float content_x = x + inset_l;
+    const float content_w = std::max(0.0f, width - inset_l - inset_r);
+    const float row_gap = gap_of(box, false);
+
+    const std::string ai = box->style.align_items;
+
+    // Measure pass: lay every child out at its cross-axis width so we know its
+    // natural height, then place them properly in the second pass.
+    std::vector<float> ml, mr, mt, mb, grow, main_h;
+    float total = 0;
+    for (Box* c : box->children) {
+        float cw = content_w;
+        const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto") ? ai : c->style.align_self;
+        const float dw = declared_width(c, content_w);
+        if (dw >= 0) cw = dw;
+        else if (self != "stretch") cw = content_w;  // measured below at intrinsic width
+        const float m_l = css_px(c->style.margin_left, 0), m_r = css_px(c->style.margin_right, 0);
+        layout_block(c, content_x + m_l, y, std::max(0.0f, cw - m_l - m_r));
+        if (dw < 0 && self != "stretch") {
+            // Cross-axis alignment on an auto-width item shrink-wraps it.
+            const float iw = std::min(content_w, intrinsic_width(*c) + m_l + m_r);
+            if (iw < cw - 0.5f) {
+                cw = iw;
+                layout_block(c, content_x + m_l, y, std::max(0.0f, cw - m_l - m_r));
+            }
+        }
+        const float h = declared_height(c) >= 0 ? declared_height(c) : c->height;
+        ml.push_back(m_l);
+        mr.push_back(m_r);
+        mt.push_back(css_px(c->style.margin_top, 0));
+        mb.push_back(css_px(c->style.margin_bottom, 0));
+        grow.push_back(css_px(c->style.flex_grow, 0));
+        main_h.push_back(h);
+        total += mt.back() + h + mb.back();
+    }
+    if (!box->children.empty()) total += row_gap * static_cast<float>(box->children.size() - 1);
+
+    const float declared_h = declared_height(box);
+    const bool fixed_main = declared_h >= 0;
+    float content_h = fixed_main ? std::max(0.0f, declared_h - inset_t - inset_b) : total;
+
+    // flex-grow only has meaning when the container has a definite main size.
+    float grow_sum = 0;
+    for (float g : grow) grow_sum += g;
+    if (fixed_main && total < content_h && grow_sum > 0) {
+        const float slack = content_h - total;
+        for (size_t i = 0; i < main_h.size(); ++i) main_h[i] += slack * grow[i] / grow_sum;
+    }
+
+    float cursor = y + inset_t;
+    if (fixed_main && total < content_h) {
+        float used = 0;
+        for (size_t i = 0; i < main_h.size(); ++i) used += mt[i] + main_h[i] + mb[i];
+        used += row_gap * static_cast<float>(box->children.empty() ? 0 : box->children.size() - 1);
+        const float rest = content_h - used;
+        const std::string j = box->style.justify_content;
+        if (j == "center") cursor += rest / 2.0f;
+        else if (j == "flex-end" || j == "end") cursor += rest;
+        else if (j == "space-between" && box->children.size() > 1) {
+            /* distributed as extra gap below */
+        }
+    }
+    const float extra_gap = [&] {
+        if (!fixed_main || box->children.size() < 2) return 0.0f;
+        float used = 0;
+        for (size_t i = 0; i < main_h.size(); ++i) used += mt[i] + main_h[i] + mb[i];
+        used += row_gap * static_cast<float>(box->children.size() - 1);
+        const float rest = content_h - used;
+        if (rest <= 0) return 0.0f;
+        const std::string j = box->style.justify_content;
+        const float n = static_cast<float>(box->children.size());
+        if (j == "space-between") return rest / (n - 1);
+        if (j == "space-around") return rest / n;
+        if (j == "space-evenly") return rest / (n + 1);
+        return 0.0f;
+    }();
+    if (box->style.justify_content == "space-around" && extra_gap > 0) cursor += extra_gap / 2.0f;
+
+    for (size_t i = 0; i < box->children.size(); ++i) {
+        Box* c = box->children[i];
+        const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto") ? ai : c->style.align_self;
+        float cw = content_w;
+        float dw = declared_width(c, content_w);
+        if (dw >= 0) cw = dw;
+        else if (self != "stretch")
+            cw = std::min(content_w, intrinsic_width(*c) + ml[i] + mr[i]);  // shrink-wrap
+        cursor += mt[i];
+        float cx = content_x + ml[i];
+        if (self != "stretch") {
+            if (self == "center") cx = content_x + (content_w - cw) / 2.0f + ml[i];
+            else if (self == "flex-end" || self == "end") cx = content_x + content_w - cw + ml[i];
+        }
+        layout_block(c, cx, cursor, std::max(0.0f, cw - ml[i] - mr[i]), dw >= 0);
+        if (main_h[i] > 0 && std::abs(main_h[i] - c->height) > 0.5f) c->height = main_h[i];
+        cursor += c->height + mb[i] + row_gap + extra_gap;
+    }
+
+    box->height = fixed_main ? declared_h : (cursor - row_gap - extra_gap - y - inset_b + inset_t);
+    if (!fixed_main) box->height = (cursor - row_gap - extra_gap) - y + box->padding_bottom + box->border_width;
+}
+
+void layout_block(Box* box, float x, float y, float width, bool width_final) {
     // Anonymous boxes only ever hold inline content: flow it, never stack it.
     if (box->kind == BoxKind::Anonymous) {
         box->x = x;
         box->y = y;
         box->width = width;
         box->height = layout_inline(*box, x, y, width);
+        return;
+    }
+
+    // <svg> is replaced content too: its width/height attributes (or the
+    // viewBox aspect ratio) define the box. Without this the Bootstrap
+    // navbar logo collapsed to zero height and the whole brand vanished.
+    if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") {
+        float w = css_px(box->style.width, 0);
+        if (w <= 0) w = css_px(box->node->get_attr("width"), 0);
+        float h = css_px(box->style.height, 0);
+        if (h <= 0) h = css_px(box->node->get_attr("height"), 0);
+        float vw = 0, vh = 0;
+        {
+            std::string vb = box->node->get_attr("viewBox");
+            if (vb.empty()) vb = box->node->get_attr("viewbox");
+            if (!vb.empty()) {
+                float v[4] = {0, 0, 0, 0};
+                int n = std::sscanf(vb.c_str(), "%f%*[ ,]%f%*[ ,]%f%*[ ,]%f", &v[0], &v[1], &v[2], &v[3]);
+                if (n == 4 && v[2] > 0 && v[3] > 0) { vw = v[2]; vh = v[3]; }
+            }
+        }
+        if (w <= 0 && h > 0 && vh > 0) w = h * vw / vh;
+        if (h <= 0 && w > 0 && vw > 0) h = w * vh / vw;
+        if (w <= 0) w = 300;
+        if (h <= 0) h = vw > 0 ? w * vh / vw : w;
+        box->x = x;
+        box->y = y;
+        box->width = w;
+        box->height = h;
         return;
     }
 
@@ -249,19 +886,72 @@ void layout_block(Box* box, float x, float y, float width) {
         return;
     }
 
-    if (is_flex_row(box)) {
-        layout_flex_row(box, x, y, width);
+    if (is_flex(box)) {
+        // A flex container still honours its own `width` / `max-width` and
+        // `margin: auto` (Bootstrap's `lg:col-10 mx-auto` hero column); only
+        // the *contents* are flex items.
+        float fx = x, fw = width;
+        if (!width_final) {
+            const float dw = declared_width(box, width);
+            if (dw >= 0) fw = std::min(fw, dw);
+        }
+        fw = clamp_width(box, fw, width);
+        if (!width_final) {
+            const bool al = box->style.margin_left == "auto";
+            const bool ar = box->style.margin_right == "auto";
+            const float extra = width - fw;
+            if (extra > 0 && (al || ar)) {
+                if (al && ar) fx += extra / 2.0f;
+                else if (al) fx += extra;
+            }
+        }
+        x = fx;
+        width = fw;
+        if (box->style.display == "inline-flex") {
+            // An inline-flex box is inline-level: it shrink-wraps to its
+            // content instead of filling the parent, then re-lays out at the
+            // intrinsic width (Chromium does the same for .badge pills).
+            if (is_flex_row(box)) layout_flex_row(box, x, y, width);
+            else layout_flex_column(box, x, y, width);
+            const float iw = std::min(width, intrinsic_width(*box));
+            if (iw > 0 && iw < box->width - 0.5f) {
+                if (is_flex_row(box)) layout_flex_row(box, x, y, iw);
+                else layout_flex_column(box, x, y, iw);
+            }
+            return;
+        }
+        if (is_flex_row(box)) layout_flex_row(box, x, y, width);
+        else layout_flex_column(box, x, y, width);
         return;
     }
 
-    box->x = x;
+    // `width` / `max-width` + `margin: auto` is how every Bootstrap container
+    // and docs column gets centred, so resolve those before flowing children.
+    float bx = x;
+    float bw = width;
+    // declared_width() already folds in box-sizing and max/min-width, so a
+    // border-box `width: 100%` with padding no longer overflows its parent.
+    const float dw = width_final ? -1.0f : declared_width(box, width);
+    if (dw >= 0) bw = std::min(bw, dw);
+    bw = clamp_width(box, bw, width);
+    if (!width_final) {
+        const bool auto_l = box->style.margin_left == "auto";
+        const bool auto_r = box->style.margin_right == "auto";
+        const float extra = width - bw;
+        if (extra > 0 && (auto_l || auto_r)) {
+            if (auto_l && auto_r) bx += extra / 2.0f;
+            else if (auto_l) bx += extra;
+        }
+    }
+
+    box->x = bx;
     box->y = y;
-    box->width = width;
+    box->width = bw;
     box->height = 0;
 
     // Children live in the content box, so horizontal padding/border insets them.
-    const float content_x = x + box->padding_left + box->border_width;
-    const float content_w = std::max(0.0f, width - box->padding_left - box->padding_right -
+    const float content_x = bx + box->padding_left + box->border_width;
+    const float content_w = std::max(0.0f, bw - box->padding_left - box->padding_right -
                                               2 * box->border_width);
 
     float cy = y + box->padding_top + box->border_width;
@@ -270,6 +960,7 @@ void layout_block(Box* box, float x, float y, float width) {
     float pending_margin = 0;
     bool first_child = true;
     for (Box* child : box->children) {
+        if (is_abs_pos(child)) continue;   // out of flow: placed by place_absolutes()
         if (child->kind == BoxKind::Anonymous) {
             cy += collapse_margin(first_child ? 0.0f : pending_margin, 0);
             pending_margin = 0;
@@ -299,6 +990,18 @@ void layout_block(Box* box, float x, float y, float width) {
     }
     cy += pending_margin;
     box->height = (cy - y) + box->padding_bottom + box->border_width;
+    // Explicit `height` wins over content (the hero uses calc(100vh - offset)
+    // to fill the viewport); `min-height` floors it.
+    const float dh = declared_height(box);
+    if (dh >= 0) box->height = dh;
+    if (!box->style.max_height.empty() && box->style.max_height != "none") {
+        const float h = css_len(box->style.max_height, g_viewport_height, -1);
+        if (h > 0) box->height = std::min(box->height, h);
+    }
+    if (!box->style.min_height.empty() && box->style.min_height != "auto") {
+        const float h = css_len(box->style.min_height, g_viewport_height, -1);
+        if (h > 0) box->height = std::max(box->height, h);
+    }
 }
 
 const Node* find_first(const Node* n, const char* tag) {
@@ -310,6 +1013,37 @@ const Node* find_first(const Node* n, const char* tag) {
 }
 
 }  // namespace
+
+// Resolve `left`/`top`/`width` against the containing block; percentages are
+// relative to its width, `auto` keeps the natural value.
+static float cb_len(const std::string& v, float ref, float fallback) {
+    if (v.empty() || v == "auto") return fallback;
+    if (v.back() == '%') return ref * std::atof(v.c_str()) / 100.0f;
+    return css_px(v, fallback);
+}
+
+// Place one out-of-flow box inside its containing block and lay it out there.
+static void place_absolute(Box* c, float cbx, float cby, float cbw) {
+    float w = cb_len(c->style.width, cbw, 0);
+    if (w <= 0) w = intrinsic_width(*c);
+    float x = cbx + cb_len(c->style.left, cbw, 0) + css_px(c->style.margin_left, 0);
+    float y = cby + cb_len(c->style.top, cbw, 0) + css_px(c->style.margin_top, 0);
+    layout_block(c, x, y, std::max(0.0f, w), true);
+}
+
+// Walk the finished tree: every abs/fixed child is positioned against the
+// nearest positioned ancestor's *content* box (viewport when there is none).
+static void place_absolutes(Box* b, float cbx, float cby, float cbw) {
+    for (Box* c : b->children) {
+        if (is_abs_pos(c)) place_absolute(c, cbx, cby, cbw);
+        if (is_positioned(c)) {
+            place_absolutes(c, c->x + c->border_left, c->y + c->border_top,
+                            c->width - 2 * c->border_width);
+        } else {
+            place_absolutes(c, cbx, cby, cbw);
+        }
+    }
+}
 
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url) {
@@ -327,9 +1061,19 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
         }
         for (auto& c : n->children) todo.push_back(c.get());
     }
-    // Always run the cascade: it also installs the user-agent defaults that make
-    // an unstyled document look like a browser's rendering.
-    apply_cascade(doc, StyleSheet::parse(css));
+    // Run the cascade unless the caller already did (the CLI parses the page's
+    // full stylesheet set, including linked sheets, and cascades once).
+    bool already_cascaded = false;
+    std::vector<Node*> probe{doc};
+    while (!probe.empty() && !already_cascaded) {
+        Node* n = probe.back();
+        probe.pop_back();
+        if (n->type == NodeType::Element && !n->computed_style.empty()) already_cascaded = true;
+        for (auto& c : n->children) probe.push_back(c.get());
+    }
+    if (!already_cascaded) apply_cascade(doc, StyleSheet::parse(css), viewport_width);
+
+    g_viewport_width = viewport_width;
 
     auto layout = std::make_unique<Layout>();
     layout->base_url = base_url;
@@ -342,7 +1086,14 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     layout->root = make_box(*layout, root_node);
     collapse_through(layout->root);
     layout_block(layout->root, 0, 0, viewport_width);
+    place_absolutes(layout->root, 0, 0, viewport_width);
     return layout;
+}
+
+// External entry point for the inline formatting pass: it must be able to lay
+// out an inline-level box at its intrinsic size while breaking a line.
+void layout_block_public(Box* box, float x, float y, float width) {
+    layout_block(box, x, y, width);
 }
 
 }  // namespace nordwind

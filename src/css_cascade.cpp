@@ -1,582 +1,1573 @@
 #include "css.h"
+#include "dom.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
-#include <sstream>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace nordwind {
 namespace {
 
-bool is_color_keyword(const std::string& v) {
-    static const char* keys[] = {"black",  "white", "red",   "green", "blue",   "gray",
-                                 "grey",   "silver", "navy", "teal",  "maroon", "olive",
-                                 "purple", "orange", "yellow", "transparent", "currentcolor"};
-    for (const char* k : keys) {
-        if (v == k) return true;
-    }
-    return false;
+std::string trim(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
 }
 
-// HTML user-agent display defaults.
-const char* ua_display(const std::string& tag) {
-    static const char* none_tags[] = {"head", "script",  "style", "meta",   "link", "title",
-                                      "base", "template", "datalist", "param", "source", "track"};
-    for (const char* t : none_tags) {
-        if (tag == t) return "none";
-    }
-    static const char* inline_tags[] = {"a",      "span",  "b",     "i",     "em",    "strong",
-                                        "code",   "small", "label", "abbr",  "cite",  "q",
-                                        "sub",    "sup",   "u",     "s",     "mark",  "time",
-                                        "bdi",    "bdo",   "kbd",   "samp",  "var",   "dfn",
-                                        "ins",    "del",   "big",   "tt",    "br",    "wbr"};
-    for (const char* t : inline_tags) {
-        if (tag == t) return "inline";
-    }
-    static const char* inline_block_tags[] = {"img",     "input", "button", "select", "textarea",
-                                              "svg",     "video", "audio",  "canvas", "iframe",
-                                              "object",  "embed", "meter",  "progress"};
-    for (const char* t : inline_block_tags) {
-        if (tag == t) return "inline-block";
-    }
-    return "block";
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
+
+std::string collapse_ws(const std::string& s) {
+    std::string out;
+    bool pending = false;
+    for (char c : s) {
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            pending = !out.empty();
+            continue;
+        }
+        if (pending) out.push_back(' ');
+        pending = false;
+        out.push_back(c);
+    }
+    return out;
+}
+
+bool is_ident_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '\\';
+}
+
+// ---- selector model -------------------------------------------------------
+
+struct AttrSel {
+    std::string name, op, value;
+    bool ci = false;
+};
+
+struct Pseudo {
+    std::string name, arg;
+    bool element = false;
+};
 
 struct Compound {
-    std::string tag = "*";
+    std::string tag;  // "" or "*" = any
     std::string id;
     std::vector<std::string> classes;
-    std::vector<std::pair<std::string, std::string>> attrs;
+    std::vector<AttrSel> attrs;
+    std::vector<Pseudo> pseudos;
     bool empty() const {
-        return tag == "*" && id.empty() && classes.empty() && attrs.empty();
+        return tag.empty() && id.empty() && classes.empty() && attrs.empty() && pseudos.empty();
     }
 };
 
 struct Part {
-    Compound compound;
-    char combinator = 0;  // 0 = none, ' ' = descendant, '>' = child
+    char comb = ' ';  // relation of this part to the part on its left
+    Compound c;
 };
+using Parts = std::vector<Part>;
 
-std::vector<std::string> split_ws(const std::string& s) {
+size_t matching_paren(const std::string& s, size_t open) {
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = open; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '(') ++depth;
+        if (c == ')') {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
+std::vector<std::string> split_top_commas(const std::string& s) {
     std::vector<std::string> out;
-    std::istringstream in(s);
-    std::string w;
-    while (in >> w) out.push_back(w);
+    int depth = 0;
+    char quote = 0;
+    std::string cur;
+    for (char c : s) {
+        if (quote) {
+            cur.push_back(c);
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') quote = c;
+        if (c == '(' || c == '[') ++depth;
+        if (c == ')' || c == ']') --depth;
+        if (c == ',' && depth == 0) {
+            out.push_back(trim(cur));
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!trim(cur).empty()) out.push_back(trim(cur));
     return out;
 }
 
-std::vector<Part> parse_selector(const std::string& text) {
-    std::vector<Part> parts;
-    size_t i = 0;
-    const size_t n = text.size();
-    char pending_combinator = 0;  // combinator that precedes the next compound
-    bool first = true;
+Parts parse_complex(const std::string& text);
 
-    while (i < n) {
-        // separator
-        bool saw_space = false;
-        while (i < n && std::isspace(static_cast<unsigned char>(text[i]))) {
-            ++i;
-            saw_space = true;
-        }
-        if (i >= n) break;
-        if (text[i] == '>') {
-            pending_combinator = '>';
-            ++i;
+// Nested selector lists (:is/:not/:where/:has) parsed once and cached.
+const Parts& nested_parts(const std::string& text) {
+    static std::unordered_map<std::string, Parts> cache;
+    auto it = cache.find(text);
+    if (it != cache.end()) return it->second;
+    Parts parsed = parse_complex(text);
+    return cache.emplace(text, std::move(parsed)).first->second;
+}
+
+const Parts& cached_complex(const std::string& text) {
+    static std::unordered_map<std::string, Parts> cache;
+    auto it = cache.find(text);
+    if (it != cache.end()) return it->second;
+    return cache.emplace(text, parse_complex(text)).first->second;
+}
+
+// CSS escapes in identifiers: `\:` in Tailwind/Bootstrap's `lg:d-flex` utilities,
+// `\.` in numeric class names, and `\3A ` hex escapes. The escape is swallowed and
+// the literal character kept, so the selector compares against the real class
+// attribute value.
+std::string unescape_ident(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '\\' || i + 1 >= in.size()) {
+            out.push_back(in[i]);
             continue;
         }
-        if (text[i] == '+' || text[i] == '~') {
-            // not supported: bail out with an unmatched selector
-            return {};
-        }
-        if (!first && saw_space && pending_combinator == 0) pending_combinator = ' ';
-
-        Compound comp;
-        bool any = false;
-        while (i < n && !std::isspace(static_cast<unsigned char>(text[i])) && text[i] != '>' &&
-               text[i] != '+' && text[i] != '~') {
-            const char c = text[i];
-            if (c == '.' || c == '#') {
-                ++i;
-                size_t b = i;
-                while (i < n && (std::isalnum(static_cast<unsigned char>(text[i])) ||
-                                 text[i] == '-' || text[i] == '_')) {
-                    ++i;
-                }
-                std::string name = text.substr(b, i - b);
-                if (c == '.') comp.classes.push_back(name);
-                else comp.id = name;
-                any = true;
-            } else if (c == '[') {
-                size_t close = text.find(']', i);
-                if (close == std::string::npos) {
-                    i = n;
-                    break;
-                }
-                std::string body = text.substr(i + 1, close - i - 1);
-                size_t eq = body.find('=');
-                if (eq == std::string::npos) {
-                    comp.attrs.emplace_back(body, std::string());
-                } else {
-                    std::string v = body.substr(eq + 1);
-                    if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'')) {
-                        v = v.substr(1, v.size() - 2);
-                    }
-                    comp.attrs.emplace_back(body.substr(0, eq), v);
-                }
-                i = close + 1;
-                any = true;
-            } else if (c == ':') {
-                // pseudo-classes (:first-child, ::before) are not matched
-                while (i < n && (std::isalnum(static_cast<unsigned char>(text[i])) ||
-                                 text[i] == '-' || text[i] == ':')) {
-                    ++i;
-                }
-                if (i < n && text[i] == '(') {
-                    size_t close = text.find(')', i);
-                    i = (close == std::string::npos) ? n : close + 1;
-                }
-                any = true;
-                comp.tag = comp.tag;  // ignore
-                return {};            // unsupported pseudo: never matches
-            } else if (c == '*') {
-                ++i;
-                any = true;
-            } else {
-                size_t b = i;
-                while (i < n && (std::isalnum(static_cast<unsigned char>(text[i])) ||
-                                 text[i] == '-' || text[i] == '_')) {
-                    ++i;
-                }
-                if (i == b) {  // unknown character, give up
-                    ++i;
-                    any = true;
-                    continue;
-                }
-                comp.tag = text.substr(b, i - b);
-                std::transform(comp.tag.begin(), comp.tag.end(), comp.tag.begin(),
-                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                any = true;
+        size_t j = i + 1;
+        if (std::isxdigit(static_cast<unsigned char>(in[j]))) {
+            unsigned cp = 0;
+            size_t digits = 0;
+            while (j < in.size() && digits < 6 && std::isxdigit(static_cast<unsigned char>(in[j]))) {
+                const char h = in[j];
+                cp = cp * 16 + static_cast<unsigned>((h <= '9') ? h - '0' : (std::tolower(h) - 'a' + 10));
+                ++j;
+                ++digits;
             }
+            if (j < in.size() && std::isspace(static_cast<unsigned char>(in[j]))) ++j;
+            if (cp < 0x80) out.push_back(static_cast<char>(cp));
+            else out.append("?");
+            i = j - 1;
+        } else {
+            out.push_back(in[j]);
+            i = j;
         }
-        if (any) {
+    }
+    return out;
+}
+
+// Reads an identifier, keeping escapes intact ("lg\:d-flex" stays one token);
+// unescape_ident() turns them back into real characters afterwards.
+std::string scan_ident(const std::string& s, size_t& i) {
+    std::string out;
+    while (i < s.size()) {
+        if (s[i] == '\\') {
+            out.push_back(s[i++]);
+            if (i >= s.size()) break;
+            if (std::isxdigit(static_cast<unsigned char>(s[i]))) {
+                size_t digits = 0;
+                while (i < s.size() && digits < 6 && std::isxdigit(static_cast<unsigned char>(s[i]))) {
+                    out.push_back(s[i++]);
+                    ++digits;
+                }
+                if (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) out.push_back(s[i++]);
+            } else {
+                out.push_back(s[i++]);
+            }
+            continue;
+        }
+        if (!is_ident_char(s[i])) break;
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+void parse_compound(const std::string& s, size_t& i, Compound& c) {
+    while (i < s.size()) {
+        const char ch = s[i];
+        if (ch == ' ' || ch == '>' || ch == '+' || ch == '~') break;
+        if (ch == '*') {
+            c.tag = "*";
+            ++i;
+        } else if (ch == '#') {
+            ++i;
+            const std::string name = scan_ident(s, i);
+            if (!name.empty()) c.id = unescape_ident(name);
+        } else if (ch == '.') {
+            ++i;
+            const std::string name = scan_ident(s, i);
+            if (!name.empty()) c.classes.push_back(unescape_ident(name));
+        } else if (ch == '[') {
+            const size_t close = s.find(']', i);
+            const std::string inner = s.substr(i + 1, (close == std::string::npos ? s.size() : close) - i - 1);
+            AttrSel a;
+            size_t p = 0;
+            while (p < inner.size() && !std::isspace(static_cast<unsigned char>(inner[p])) && inner[p] != '=' &&
+                   inner[p] != '~' && inner[p] != '|' && inner[p] != '^' && inner[p] != '$' && inner[p] != '*') {
+                a.name.push_back(inner[p++]);
+            }
+            while (p < inner.size() && std::isspace(static_cast<unsigned char>(inner[p]))) ++p;
+            if (p < inner.size()) {
+                if (inner[p] == '~' || inner[p] == '|' || inner[p] == '^' || inner[p] == '$' || inner[p] == '*') {
+                    a.op.push_back(inner[p++]);
+                }
+                if (p < inner.size() && inner[p] == '=') {
+                    a.op.push_back('=');
+                    ++p;
+                }
+                while (p < inner.size() && std::isspace(static_cast<unsigned char>(inner[p]))) ++p;
+                std::string value;
+                if (p < inner.size() && (inner[p] == '"' || inner[p] == '\'')) {
+                    const char q = inner[p++];
+                    while (p < inner.size() && inner[p] != q) value.push_back(inner[p++]);
+                    if (p < inner.size()) ++p;
+                } else {
+                    while (p < inner.size() && !std::isspace(static_cast<unsigned char>(inner[p]))) value.push_back(inner[p++]);
+                }
+                a.value = value;
+                while (p < inner.size() && std::isspace(static_cast<unsigned char>(inner[p]))) ++p;
+                if (p < inner.size() && (inner[p] == 'i' || inner[p] == 'I')) a.ci = true;
+            }
+            if (!a.name.empty()) c.attrs.push_back(std::move(a));
+            i = close == std::string::npos ? s.size() : close + 1;
+        } else if (ch == ':') {
+            bool element = false;
+            ++i;
+            if (i < s.size() && s[i] == ':') {
+                element = true;
+                ++i;
+            }
+            std::string name;
+            while (i < s.size() && is_ident_char(s[i])) name.push_back(s[i++]);
+            Pseudo p;
+            p.name = lower(name);
+            p.element = element;
+            if (i < s.size() && s[i] == '(') {
+                const size_t close = matching_paren(s, i);
+                p.arg = s.substr(i + 1, (close == std::string::npos ? s.size() : close) - i - 1);
+                i = close == std::string::npos ? s.size() : close + 1;
+            }
+            if (!p.name.empty()) c.pseudos.push_back(std::move(p));
+        } else if (is_ident_char(ch)) {
+            std::string name;
+            while (i < s.size() && is_ident_char(s[i])) name.push_back(s[i++]);
+            // namespace prefix: svg|a -> a
+            const size_t bar = name.find('|');
+            if (bar != std::string::npos) name = name.substr(bar + 1);
+            if (!name.empty()) c.tag = lower(name);
+        } else {
+            ++i;  // stray character
+        }
+    }
+}
+
+Parts parse_complex(const std::string& raw) {
+    Parts parts;
+    const std::string s = trim(raw);
+    size_t i = 0;
+    char pending_comb = 0;  // 0 = none yet
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size()) break;
+        char comb = pending_comb ? pending_comb : ' ';
+        if (s[i] == '>' || s[i] == '+' || s[i] == '~') {
+            comb = s[i++];
+            while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        }
+        Compound c;
+        parse_compound(s, i, c);
+        if (!c.empty() || !parts.empty()) {
             Part p;
-            p.compound = comp;
-            p.combinator = first ? 0 : pending_combinator;
-            if (!p.combinator && !first) p.combinator = ' ';
+            p.comb = parts.empty() ? ' ' : comb;
+            p.c = std::move(c);
             parts.push_back(std::move(p));
         }
-        pending_combinator = 0;
-        first = false;
+        pending_comb = 0;
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i < s.size() && (s[i] == '>' || s[i] == '+' || s[i] == '~')) {
+            pending_comb = s[i++];
+        }
     }
     return parts;
 }
 
-bool compound_matches(const Compound& c, const Node* n) {
-    if (!n || n->type != NodeType::Element) return false;
-    if (c.tag != "*" && c.tag != n->tag) return false;
-    if (!c.id.empty() && n->get_attr("id") != c.id) return false;
-    if (!c.classes.empty()) {
-        std::vector<std::string> have = split_ws(n->get_attr("class"));
-        for (const std::string& want : c.classes) {
-            if (std::find(have.begin(), have.end(), want) == have.end()) return false;
-        }
+// ---- matching -------------------------------------------------------------
+
+bool match_nth(int index, const std::string& arg_raw) {
+    const std::string arg = lower(trim(arg_raw));
+    if (arg == "odd") return index % 2 == 1;
+    if (arg == "even") return index % 2 == 0;
+    const size_t npos = arg.find('n');
+    if (npos == std::string::npos) {
+        char* end = nullptr;
+        const long v = std::strtol(arg.c_str(), &end, 10);
+        return end != arg.c_str() && v == index;
     }
-    for (const auto& a : c.attrs) {
-        if (n->get_attr(a.first).empty()) return false;
-        if (!a.second.empty() && n->get_attr(a.first) != a.second) return false;
-    }
-    return true;
+    std::string a_text = trim(arg.substr(0, npos));
+    std::string b_text = trim(arg.substr(npos + 1));
+    long a = 1;
+    if (a_text == "-") a = -1;
+    else if (!a_text.empty()) a = std::strtol(a_text.c_str(), nullptr, 10);
+    long b = 0;
+    if (!b_text.empty()) b = std::strtol(b_text.c_str(), nullptr, 10);
+    if (a == 0) return index == b;
+    const long delta = index - b;
+    if (a > 0) return delta >= 0 && delta % a == 0;
+    return delta <= 0 && (-delta) % (-a) == 0;
 }
 
-bool match_from(const Node* n, const std::vector<Part>& parts, size_t idx) {
-    if (!n) return false;
-    if (!compound_matches(parts[idx].compound, n)) return false;
-    if (idx == 0) return true;
-    const char comb = parts[idx].combinator;
-    if (comb == '>') {
-        return n->parent && match_from(n->parent, parts, idx - 1);
+std::vector<const Node*> element_siblings(const Node* n) {
+    std::vector<const Node*> out;
+    const Node* parent = n ? n->parent : nullptr;
+    if (!parent) return out;
+    for (const auto& c : parent->children)
+        if (c->type == NodeType::Element) out.push_back(c.get());
+    return out;
+}
+
+bool match_compound(const Node* n, const Compound& c);
+bool match_parts(const Node* n, const Parts& parts, size_t idx);
+
+bool match_simple_list(const Node* n, const std::string& arg, bool negate_all) {
+    if (trim(arg).empty()) return false;
+    for (const std::string& piece : split_top_commas(arg)) {
+        if (piece.empty()) continue;
+        bool hit = false;
+        const Parts& parts = nested_parts(piece);
+        if (parts.empty()) continue;
+        // A :where()/:is()/:not() argument may itself be a complex selector
+        // (".space-y-4>:not(:last-child)"); matching only the trailing compound
+        // made every element that is not a last child match, which inflated
+        // margins and heights across whole pages.
+        hit = match_parts(n, parts, parts.size() - 1);
+        if (negate_all ? hit : hit) {
+            if (negate_all) return false;
+            return true;
+        }
     }
-    for (const Node* p = n->parent; p; p = p->parent) {
-        if (p->type != NodeType::Element && p->type != NodeType::Document) continue;
-        if (match_from(p, parts, idx - 1)) return true;
+    return negate_all ? true : false;
+}
+
+bool has_descendant_match(const Node* n, const std::string& arg) {
+    std::string sel = trim(arg);
+    bool child_only = false;
+    if (!sel.empty() && sel[0] == '>') {
+        child_only = true;
+        sel = trim(sel.substr(1));
+    }
+    const Parts& parts = nested_parts(sel);
+    if (parts.empty()) return false;
+    std::vector<const Node*> stack;
+    if (child_only) {
+        for (const auto& c : n->children)
+            if (c->type == NodeType::Element) stack.push_back(c.get());
+    } else {
+        for (const auto& c : n->children) stack.push_back(c.get());
+    }
+    while (!stack.empty()) {
+        const Node* cur = stack.back();
+        stack.pop_back();
+        if (cur->type == NodeType::Element && match_compound(cur, parts.back().c)) return true;
+        if (!child_only)
+            for (const auto& c : cur->children) stack.push_back(c.get());
     }
     return false;
 }
 
-const char* const kInherited[] = {"color", "font-size", "font-weight", "text-align",
-                                  "line-height", "font-family", "font-style"};
+bool match_pseudo(const Node* n, const Pseudo& p) {
+    const std::string& name = p.name;
+    if (p.element) return true;  // ::before/::after/... approximated on the element
+    if (name == "root") return n->parent == nullptr || n->parent->type != NodeType::Element;
+    if (name == "host" || name == "host-context") return true;
+    if (name == "first-child" || name == "last-child" || name == "only-child" ||
+        name == "first-of-type" || name == "last-of-type" || name == "only-of-type") {
+        const std::vector<const Node*> sibs = element_siblings(n);
+        auto same_type = [&](const Node* x) { return x->tag == n->tag; };
+        if (name == "first-child") return !sibs.empty() && sibs.front() == n;
+        if (name == "last-child") return !sibs.empty() && sibs.back() == n;
+        if (name == "only-child") return sibs.size() == 1;
+        std::vector<const Node*> typed;
+        for (const Node* s : sibs)
+            if (same_type(s)) typed.push_back(s);
+        if (name == "first-of-type") return !typed.empty() && typed.front() == n;
+        if (name == "last-of-type") return !typed.empty() && typed.back() == n;
+        return typed.size() == 1;
+    }
+    if (name == "nth-child" || name == "nth-last-child" || name == "nth-of-type" ||
+        name == "nth-last-of-type") {
+        std::vector<const Node*> sibs = element_siblings(n);
+        if (name.find("of-type") != std::string::npos) {
+            std::vector<const Node*> typed;
+            for (const Node* s : sibs)
+                if (s->tag == n->tag) typed.push_back(s);
+            sibs = typed;
+        }
+        if (name.find("last") != std::string::npos) std::reverse(sibs.begin(), sibs.end());
+        int index = 0;
+        for (size_t k = 0; k < sibs.size(); ++k)
+            if (sibs[k] == n) index = static_cast<int>(k) + 1;
+        if (index == 0) return false;
+        return match_nth(index, p.arg);
+    }
+    if (name == "not") return match_simple_list(n, p.arg, true);
+    if (name == "is" || name == "where" || name == "matches" || name == "-webkit-any" || name == "-moz-any")
+        return match_simple_list(n, p.arg, false);
+    if (name == "has") return has_descendant_match(n, p.arg);
+    if (name == "disabled") return n->get_attr("disabled") != "" || n->get_attr("aria-disabled") == "true";
+    if (name == "enabled") return n->get_attr("disabled").empty();
+    if (name == "checked")
+        return n->get_attr("checked") != "" || n->get_attr("selected") != "";
+    if (name == "required") return n->get_attr("required") != "";
+    if (name == "optional") return n->get_attr("required").empty();
+    if (name == "read-only") return n->get_attr("readonly") != "";
+    if (name == "link" || name == "any-link") return n->tag == "a" && n->get_attr("href") != "";
+    if (name == "empty") {
+        for (const auto& c : n->children) {
+            if (c->type == NodeType::Element) return false;
+            if (c->type == NodeType::Text && !trim(c->text).empty()) return false;
+        }
+        return true;
+    }
+    if (name == "open") return n->get_attr("open") != "";
+    if (name == "placeholder-shown") return true;
+    if (name == "target" || name == "focus" || name == "focus-visible" || name == "focus-within" ||
+        name == "hover" || name == "active" || name == "visited" || name == "user-invalid" ||
+        name == "invalid" || name == "valid" || name == "indeterminate" || name == "autofill" ||
+        name == "default" || name == "fullscreen" || name == "modal" || name == "popover-open" ||
+        name == "playing" || name == "paused" ||
+        name == "defined" || name == "scope" || name == "selected") {
+        // Interactive states that a static render never enters.
+        return false;
+    }
+    if (name == "lang" || name == "dir" || name == "state" || name == "current") return false;
+    return false;
+}
 
-// The HTML user-agent stylesheet, trimmed to what a static document needs. It
-// is applied as the lowest-priority author sheet, so page CSS overrides it and
-// unstyled documents look like they do in a browser.
-const char* const kUaCss = R"CSS(
-html, body { display: block; }
-html { margin: 0; padding: 0; }
-body { margin: 8px; }
-p { margin: 1em 0; }
-h1 { display: block; font-size: 2em; margin: 0.67em 0; font-weight: bold; }
-h2 { display: block; font-size: 1.5em; margin: 0.83em 0; font-weight: bold; }
-h3 { display: block; font-size: 1.17em; margin: 1em 0; font-weight: bold; }
-h4 { display: block; font-size: 1em; margin: 1.33em 0; font-weight: bold; }
-h5 { display: block; font-size: 0.83em; margin: 1.67em 0; font-weight: bold; }
-h6 { display: block; font-size: 0.67em; margin: 2.33em 0; font-weight: bold; }
-ul, ol { display: block; margin: 1em 0; padding-left: 40px; }
-li { display: list-item; }
-dl { display: block; margin: 1em 0; }
-dd { display: block; margin-left: 40px; }
-blockquote { display: block; margin: 1em 40px; }
-figure { display: block; margin: 1em 40px; }
-hr { display: block; margin: 0.5em auto; border: 1px solid #808080; height: 0; }
-pre { display: block; font-family: monospace; white-space: pre; margin: 1em 0; }
-address { display: block; font-style: italic; }
-header, footer, nav, section, article, aside, main, div, form, fieldset, details,
-summary, table, thead, tbody, tfoot, tr, center { display: block; }
-table { border-collapse: separate; }
-strong, b { font-weight: bold; }
-em, i, cite, dfn, var { font-style: italic; }
-small { font-size: 0.83em; }
-big { font-size: 1.17em; }
-sub, sup { font-size: 0.83em; }
-code, kbd, samp, tt { font-family: monospace; }
-a { color: #0000ee; text-decoration: underline; }
-mark { background: #ffff00; color: black; }
-head, title, meta, link, style, script, base, template, noscript { display: none; }
-)CSS";
+bool match_attr(const Node* n, const AttrSel& a) {
+    std::string actual = n->get_attr(a.name);
+    bool has = false;
+    for (const auto& kv : n->attrs)
+        if (kv.first == a.name) has = true;
+    if (!has && actual.empty()) return false;
+    if (a.op.empty()) return true;
+    std::string expected = a.value;
+    if (a.ci) {
+        actual = lower(actual);
+        expected = lower(expected);
+    }
+    if (a.op == "=") return actual == expected;
+    if (a.op == "~=") {
+        for (const std::string& tok : [&] {
+                 std::vector<std::string> out;
+                 std::string cur;
+                 for (char c : actual) {
+                     if (std::isspace(static_cast<unsigned char>(c))) {
+                         if (!cur.empty()) out.push_back(cur);
+                         cur.clear();
+                     } else {
+                         cur.push_back(c);
+                     }
+                 }
+                 if (!cur.empty()) out.push_back(cur);
+                 return out;
+             }())
+            if (tok == expected) return true;
+        return false;
+    }
+    if (a.op == "|=") return actual == expected || actual.rfind(expected + "-", 0) == 0;
+    if (a.op == "^=") return !expected.empty() && actual.rfind(expected, 0) == 0;
+    if (a.op == "$=")
+        return !expected.empty() && actual.size() >= expected.size() &&
+               actual.compare(actual.size() - expected.size(), expected.size(), expected) == 0;
+    if (a.op == "*=") return !expected.empty() && actual.find(expected) != std::string::npos;
+    return false;
+}
 
-float to_number(const std::string& s, bool* ok) {
+bool match_compound(const Node* n, const Compound& c) {
+    if (!n || n->type != NodeType::Element) return false;
+    if (!c.tag.empty() && c.tag != "*" && lower(n->tag) != c.tag) return false;
+    if (!c.id.empty() && n->get_attr("id") != c.id) return false;
+    for (const std::string& cls : c.classes)
+        if (!n->has_class(cls)) return false;
+    for (const AttrSel& a : c.attrs)
+        if (!match_attr(n, a)) return false;
+    for (const Pseudo& p : c.pseudos)
+        if (!match_pseudo(n, p)) return false;
+    return true;
+}
+
+const Node* prev_element_sibling(const Node* n) {
+    const Node* parent = n->parent;
+    if (!parent) return nullptr;
+    const Node* prev = nullptr;
+    for (const auto& c : parent->children) {
+        if (c.get() == n) return prev;
+        if (c->type == NodeType::Element) prev = c.get();
+    }
+    return nullptr;
+}
+
+bool match_parts(const Node* n, const Parts& parts, size_t idx) {
+    if (!match_compound(n, parts[idx].c)) return false;
+    if (idx == 0) return true;
+    const char comb = parts[idx].comb;
+    if (comb == '>') {
+        const Node* p = n->parent;
+        return p && p->type == NodeType::Element && match_parts(p, parts, idx - 1);
+    }
+    if (comb == '+') {
+        const Node* s = prev_element_sibling(n);
+        return s && match_parts(s, parts, idx - 1);
+    }
+    if (comb == '~') {
+        for (const Node* s = prev_element_sibling(n); s; s = prev_element_sibling(s))
+            if (match_parts(s, parts, idx - 1)) return true;
+        return false;
+    }
+    for (const Node* p = n->parent; p && p->type == NodeType::Element; p = p->parent)
+        if (match_parts(p, parts, idx - 1)) return true;
+    return false;
+}
+
+int spec_of_parts(const Parts& parts);
+
+int spec_of_compound(const Compound& c) {
+    int spec = 0;
+    if (!c.id.empty()) spec += 10000;
+    spec += 100 * static_cast<int>(c.classes.size() + c.attrs.size());
+    if (!c.tag.empty() && c.tag != "*") spec += 1;
+    for (const Pseudo& p : c.pseudos) {
+        if (p.element) {
+            spec += 1;
+        } else if (p.name == "where") {
+            // zero
+        } else if (p.name == "is" || p.name == "not" || p.name == "has" || p.name == "matches") {
+            int best = 0;
+            for (const std::string& piece : split_top_commas(p.arg)) best = std::max(best, spec_of_parts(nested_parts(piece)));
+            spec += best;
+        } else {
+            spec += 100;
+        }
+    }
+    return spec;
+}
+
+int spec_of_parts(const Parts& parts) {
+    int spec = 0;
+    for (const Part& p : parts) spec += spec_of_compound(p.c);
+    return spec;
+}
+
+// ---- shorthand expansion --------------------------------------------------
+
+bool is_length_token(const std::string& t) {
+    return !parse_length(t, 16, 16).is_auto ? parse_length(t, 16, 16).valid
+                                            : true;
+}
+
+void expand_box_values(const std::string& prefix, const std::string& value,
+                       std::vector<std::pair<std::string, std::string>>& out) {
+    std::vector<std::string> v;
+    std::string cur;
+    int depth = 0;
+    for (char c : value) {
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        if (std::isspace(static_cast<unsigned char>(c)) && depth == 0) {
+            if (!cur.empty()) v.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!cur.empty()) v.push_back(cur);
+    if (v.empty()) return;
+    std::string top = v[0], right = v[0], bottom = v[0], left = v[0];
+    if (v.size() == 2) {
+        right = left = v[1];
+    } else if (v.size() == 3) {
+        right = left = v[1];
+        bottom = v[2];
+    } else if (v.size() >= 4) {
+        right = v[1];
+        bottom = v[2];
+        left = v[3];
+    }
+    out.push_back({prefix + "-top", top});
+    out.push_back({prefix + "-right", right});
+    out.push_back({prefix + "-bottom", bottom});
+    out.push_back({prefix + "-left", left});
+}
+
+void expand_border_side(const std::string& side, const std::string& value,
+                        std::vector<std::pair<std::string, std::string>>& out) {
+    std::vector<std::string> v;
+    std::string cur;
+    for (char c : value) {
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!cur.empty()) v.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!cur.empty()) v.push_back(cur);
+    std::string width = "medium", style = "solid", color = "currentColor";
+    for (const std::string& t : v) {
+        const std::string lt = lower(t);
+        if (lt == "none" || lt == "hidden" || lt == "solid" || lt == "dashed" || lt == "dotted" ||
+            lt == "double" || lt == "groove" || lt == "ridge" || lt == "inset" || lt == "outset") {
+            style = lt;
+        } else if (parse_length(t, 16, 16).valid || lt == "thin" || lt == "medium" || lt == "thick") {
+            width = (lt == "thin") ? "1px" : (lt == "medium") ? "3px" : (lt == "thick") ? "5px" : t;
+        } else if (lt != "!important") {
+            color = t;
+        }
+    }
+    out.push_back({"border-" + side + "-width", width});
+    out.push_back({"border-" + side + "-color", color});
+    out.push_back({"border-style", style});
+    if (style == "none" || style == "hidden") out.push_back({"border-" + side + "-width", "0"});
+}
+
+bool looks_like_color(const std::string& t) {
+    const std::string lt = lower(t);
+    if (lt == "transparent" || lt == "currentcolor" || lt == "inherit" || lt == "initial" ||
+        lt == "unset" || lt == "revert")
+        return true;
+    if (lt.rfind("var(", 0) == 0) return true;
+    if (lt[0] == '#') return true;
+    if (lt.rfind("rgb", 0) == 0 || lt.rfind("hsl", 0) == 0 || lt.rfind("oklch", 0) == 0 ||
+        lt.rfind("oklab", 0) == 0 || lt.rfind("lab(", 0) == 0 || lt.rfind("lch(", 0) == 0 ||
+        lt.rfind("color(", 0) == 0 || lt.rfind("color-mix", 0) == 0 || lt.rfind("light-dark", 0) == 0)
+        return true;
+    static const char* names[] = {"white",   "black",  "red",    "green",  "blue",    "gray",   "grey",
+                                  "silver",  "orange", "yellow", "purple", "teal",    "navy",   "maroon",
+                                  "olive",   "lime",   "aqua",   "fuchsia","pink",   "brown",  "cyan",
+                                  "magenta", "violet",  "indigo", "gold",   "beige",   "ivory",  "khaki",
+                                  "coral",   "salmon",  "crimson","transparent"};
+    for (const char* n : names)
+        if (lt == n) return true;
+    return false;
+}
+
+void expand_declaration(const std::string& name, const std::string& value,
+                        std::vector<std::pair<std::string, std::string>>& out) {
+    // Logical properties, LTR-only mapping (Bootstrap 6 writes padding-block /
+    // margin-inline everywhere instead of the physical sides).
+    {
+        struct Logical { const char* logical; const char* physical; bool two_sides; };
+        static const Logical kLogical[] = {
+            {"padding-block-start", "padding-top", false},
+            {"padding-block-end", "padding-bottom", false},
+            {"padding-inline-start", "padding-left", false},
+            {"padding-inline-end", "padding-right", false},
+            {"margin-block-start", "margin-top", false},
+            {"margin-block-end", "margin-bottom", false},
+            {"margin-inline-start", "margin-left", false},
+            {"margin-inline-end", "margin-right", false},
+            {"inset-block-start", "top", false},
+            {"inset-block-end", "bottom", false},
+            {"inset-inline-start", "left", false},
+            {"inset-inline-end", "right", false},
+        };
+        for (const Logical& l : kLogical) {
+            if (name == l.logical) {
+                out.push_back({l.physical, value});
+                return;
+            }
+        }
+        struct LogicalPair { const char* logical; const char* first; const char* second; bool box; };
+        static const LogicalPair kPairs[] = {
+            {"padding-block", "padding-top", "padding-bottom", true},
+            {"padding-inline", "padding-left", "padding-right", true},
+            {"margin-block", "margin-top", "margin-bottom", true},
+            {"margin-inline", "margin-left", "margin-right", true},
+            {"inset-block", "top", "bottom", false},
+            {"inset-inline", "left", "right", false},
+        };
+        for (const LogicalPair& p : kPairs) {
+            if (name != p.logical) continue;
+            if (p.box) {
+                std::vector<std::pair<std::string, std::string>> tmp;
+                expand_box_values("", value, tmp);  // yields -top/-right/-bottom/-left
+                auto pick = [&](const char* side) {
+                    const std::string key = std::string("-") + side;
+                    for (auto& kv : tmp)
+                        if (kv.first == key) return kv.second;
+                    return std::string(value);
+                };
+                const std::string base = name.substr(0, name.find('-'));  // padding / margin
+                out.push_back({base + "-top", pick("top")});
+                out.push_back({base + "-bottom", pick("bottom")});
+                out.push_back({base + "-left", pick("left")});
+                out.push_back({base + "-right", pick("right")});
+            } else {
+                out.push_back({p.first, value});
+                out.push_back({p.second, value});
+            }
+            return;
+        }
+    }
+    if (name == "margin" || name == "padding" || name == "inset") {
+        expand_box_values(name, value, out);
+        return;
+    }
+    if (name == "border") {
+        std::vector<std::pair<std::string, std::string>> sides;
+        expand_border_side("top", value, sides);
+        std::string w = "0", col = "currentColor", st = "solid";
+        for (auto& kv : sides) {
+            if (kv.first == "border-top-width") w = kv.second;
+            else if (kv.first == "border-top-color") col = kv.second;
+            else if (kv.first == "border-style") st = kv.second;
+        }
+        out.push_back({"border-width", w});
+        out.push_back({"border-color", col});
+        out.push_back({"border-style", st});
+        for (const char* s : {"top", "right", "bottom", "left"}) {
+            out.push_back({std::string("border-") + s + "-width", w});
+            out.push_back({std::string("border-") + s + "-color", col});
+        }
+        return;
+    }
+    if (name == "border-top" || name == "border-right" || name == "border-bottom" || name == "border-left") {
+        expand_border_side(name.substr(7), value, out);
+        return;
+    }
+    if (name == "border-width" || name == "border-color") {
+        std::vector<std::pair<std::string, std::string>> sides;
+        expand_box_values("", value, sides);
+        // expand_box_values yields "-top" keys; rewrite against the property.
+        const std::string suffix = name == "border-width" ? "-width" : "-color";
+        const std::string base = name == "border-width" ? "border" : "border";
+        out.push_back({name, value});
+        for (auto& kv : sides) out.push_back({base + kv.first + suffix, kv.second});
+        return;
+    }
+    if (name == "background") {
+        // Split into a colour and an image layer.
+        std::vector<std::string> tokens;
+        std::string cur;
+        int depth = 0;
+        for (char c : value) {
+            if (c == '(') ++depth;
+            if (c == ')') --depth;
+            if (std::isspace(static_cast<unsigned char>(c)) && depth == 0) {
+                if (!cur.empty()) tokens.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) tokens.push_back(cur);
+        std::string color = "transparent", image;
+        // Commas separate layers ("url(a), linear-gradient(...)"); only the
+        // first layer may also carry the background colour.
+        std::vector<std::string> layers;
+        std::string layer;
+        int d2 = 0;
+        for (char c : value) {
+            if (c == '(') ++d2;
+            if (c == ')') --d2;
+            if (c == ',' && d2 == 0) {
+                layers.push_back(layer);
+                layer.clear();
+                continue;
+            }
+            layer.push_back(c);
+        }
+        if (!trim(layer).empty()) layers.push_back(layer);
+        std::string images;
+        for (const std::string& l : layers) {
+            std::string cur2, img;
+            int d3 = 0;
+            auto flush = [&]() {
+                const std::string lt = lower(cur2);
+                if (lt.find("gradient(") != std::string::npos || lt.rfind("url(", 0) == 0 ||
+                    lt.rfind("image-set(", 0) == 0) {
+                    img = cur2;
+                } else if (looks_like_color(cur2)) {
+                    color = cur2;
+                }
+                cur2.clear();
+            };
+            for (char c : l) {
+                if (c == '(') ++d3;
+                if (c == ')') --d3;
+                if (std::isspace(static_cast<unsigned char>(c)) && d3 == 0) { flush(); continue; }
+                cur2.push_back(c);
+            }
+            flush();
+            if (!img.empty()) {
+                if (!images.empty()) images += ", ";
+                images += img;
+            }
+        }
+        out.push_back({"background-color", color});
+        if (!images.empty()) out.push_back({"background-image", images});
+        return;
+    }
+    if (name == "flex") {
+        std::vector<std::string> v;
+        std::string cur;
+        for (char c : value) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) v.push_back(cur);
+        const std::string lv = lower(value);
+        if (lv == "none") {
+            out.push_back({"flex-grow", "0"});
+            out.push_back({"flex-shrink", "0"});
+            out.push_back({"flex-basis", "auto"});
+            return;
+        }
+        if (lv == "auto") {
+            out.push_back({"flex-grow", "1"});
+            out.push_back({"flex-shrink", "1"});
+            out.push_back({"flex-basis", "auto"});
+            return;
+        }
+        if (lv == "initial") {
+            out.push_back({"flex-grow", "0"});
+            out.push_back({"flex-shrink", "1"});
+            out.push_back({"flex-basis", "auto"});
+            return;
+        }
+        size_t idx = 0;
+        auto t = [&](size_t k) { return k < v.size() ? v[k] : std::string(); };
+        if (!t(0).empty() && std::isdigit(static_cast<unsigned char>(t(0)[0]))) {
+            out.push_back({"flex-grow", t(0)});
+            ++idx;
+        }
+        if (!t(idx).empty() && std::isdigit(static_cast<unsigned char>(t(idx)[0]))) {
+            out.push_back({"flex-shrink", t(idx)});
+            ++idx;
+        }
+        if (!t(idx).empty()) out.push_back({"flex-basis", t(idx)});
+        return;
+    }
+    if (name == "gap" || name == "grid-gap") {
+        const size_t sp = value.find(' ');
+        out.push_back({"row-gap", sp == std::string::npos ? value : trim(value.substr(0, sp))});
+        out.push_back({"column-gap", sp == std::string::npos ? value : trim(value.substr(sp + 1))});
+        return;
+    }
+    if (name == "grid-template" || name == "grid-template-columns") {
+        out.push_back({"grid-template-columns", value});
+        return;
+    }
+    if (name == "background-color") {
+        out.push_back({"background-color", value});
+        return;
+    }
+    if (name == "background-image") {
+        out.push_back({"background-image", value});
+        return;
+    }
+    if (name == "font") {
+        std::vector<std::string> v;
+        std::string cur;
+        for (char c : value) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) v.push_back(cur);
+        size_t size_idx = v.size();
+        for (size_t k = 0; k < v.size(); ++k) {
+            std::string tok = v[k];
+            const size_t slash = tok.find('/');
+            if (slash != std::string::npos) tok = tok.substr(0, slash);
+            const Length l = parse_length(tok, 16, 16);
+            if (l.valid && !l.is_auto) {
+                size_idx = k;
+                break;
+            }
+            const std::string lt = lower(tok);
+            if (lt == "small" || lt == "medium" || lt == "large" || lt == "x-large") {
+                size_idx = k;
+                break;
+            }
+        }
+        if (size_idx < v.size()) {
+            std::string size = v[size_idx];
+            const size_t slash = size.find('/');
+            if (slash != std::string::npos) {
+                out.push_back({"line-height", size.substr(slash + 1)});
+                size = size.substr(0, slash);
+            }
+            out.push_back({"font-size", size});
+            if (size_idx > 0) {
+                const std::string w = lower(v[size_idx - 1]);
+                if (w == "bold" || w == "bolder" || w == "lighter" || w == "normal" ||
+                    std::isdigit(static_cast<unsigned char>(w[0])))
+                    out.push_back({"font-weight", v[size_idx - 1]});
+                else if (w == "italic" || w == "oblique")
+                    out.push_back({"font-style", w});
+            }
+            std::string family;
+            for (size_t k = size_idx + 1; k < v.size(); ++k) family += (family.empty() ? "" : " ") + v[k];
+            if (!family.empty()) out.push_back({"font-family", family});
+        }
+        return;
+    }
+    if (name == "border-radius" || name == "overflow" || name == "text-decoration" ||
+        name == "place-items" || name == "align-content") {
+        if (name == "place-items") {
+            const size_t sp = value.find(' ');
+            out.push_back({"align-items", sp == std::string::npos ? value : trim(value.substr(0, sp))});
+            return;
+        }
+        if (name == "text-decoration") {
+            out.push_back({"text-decoration", value});
+            return;
+        }
+        out.push_back({name, value});
+        return;
+    }
+    if (name == "flex-flow") {
+        std::vector<std::string> v;
+        std::string cur;
+        for (char c : value) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) v.push_back(cur);
+        for (const std::string& t : v) {
+            const std::string lt = lower(t);
+            if (lt == "wrap" || lt == "nowrap" || lt == "wrap-reverse")
+                out.push_back({"flex-wrap", lt});
+            else if (lt == "row" || lt == "column" || lt == "row-reverse" || lt == "column-reverse")
+                out.push_back({"flex-direction", lt});
+        }
+        return;
+    }
+    if (name == "text-wrap") {
+        out.push_back({"white-space", value});
+        return;
+    }
+    out.push_back({name, value});
+}
+
+// Font-size keywords -> px, plus em/% resolution against the parent.
+std::string resolve_font_size(const std::string& value, float parent_size, float root_font) {
+    const std::string v = lower(trim(value));
+    static const struct {
+        const char* name;
+        float factor;
+    } keywords[] = {{"xx-small", 0.6f}, {"x-small", 0.75f}, {"small", 0.83f},
+                    {"medium", 1.0f},   {"large", 1.12f},   {"x-large", 1.5f},
+                    {"xx-large", 2.0f}, {"smaller", 0.83f}, {"larger", 1.2f}};
+    for (const auto& k : keywords)
+        if (v == k.name) return std::to_string(static_cast<int>(std::lround(parent_size * k.factor))) + "px";
+    if (v == "inherit") return std::string();
+    const Length l = parse_length(v, parent_size, root_font);
+    if (!l.valid || l.is_auto) return value;
+    float px = l.px + (l.has_percent ? l.percent * parent_size / 100.0f : 0.0f);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%gpx", px);
+    return buf;
+}
+
+std::string resolve_line_height(const std::string& value, const std::string& font_size) {
+    const std::string v = lower(trim(value));
+    if (v == "normal" || v.empty()) return "normal";
+    Length l = parse_length(v, 16, 16);
+    if (l.valid && !l.is_auto) return value;
+    // A bare multiplier stays a multiplier: layout multiplies by font-size.
+    return value;
+}
+
+// ---- cascade --------------------------------------------------------------
+
+struct Candidate {
+    int spec = 0;
+    size_t order = 0;
+    bool important = false;
+    const Declaration* decl = nullptr;
+    const Rule* owner = nullptr;
+    const char* sel = "";
+};
+
+const std::vector<std::string>& inherited_props() {
+    static const std::vector<std::string> props = {
+        "color",          "font-size",     "font-family",   "font-weight",   "font-style",
+        "line-height",    "text-align",    "text-transform","text-decoration","letter-spacing",
+        "word-spacing",   "white-space",   "visibility",    "list-style-type","list-style",
+        "cursor",         "direction",     "-webkit-text-size-adjust"};
+    return props;
+}
+
+bool is_inherited(const std::string& name) {
+    for (const std::string& p : inherited_props())
+        if (p == name) return true;
+    return false;
+}
+
+struct Index {
+    std::unordered_map<std::string, std::vector<uint32_t>> by_tag, by_id, by_class;
+    std::vector<uint32_t> universal;
+    std::vector<const Rule*> rules;
+};
+
+void index_rule(Index& index, size_t rule_no, const Rule& rule) {
+    for (const ComplexSelector& cs : rule.selectors) {
+        const Parts& parts = cached_complex(cs.text);
+        if (parts.empty()) continue;
+        const Compound& right = parts.back().c;
+        if (!right.id.empty()) {
+            index.by_id[right.id].push_back(static_cast<uint32_t>(rule_no));
+        } else if (!right.classes.empty()) {
+            for (const std::string& cls : right.classes) index.by_class[cls].push_back(static_cast<uint32_t>(rule_no));
+        } else if (!right.tag.empty() && right.tag != "*") {
+            index.by_tag[right.tag].push_back(static_cast<uint32_t>(rule_no));
+        } else {
+            index.universal.push_back(static_cast<uint32_t>(rule_no));
+        }
+    }
+}
+
+struct CascadeCtx {
+    const Index* index = nullptr;
+    float root_font = 16.0f;
+    bool has_custom_scope = false;
+};
+
+using PropScope = std::map<std::string, std::string>;
+
+bool lookup_prop(std::vector<const PropScope*>& stack, const std::string& name, std::string& out) {
+    for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+        auto found = (*it)->find(name);
+        if (found != (*it)->end()) {
+            out = found->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+void collect_candidates(const Node* n, const Index& index, std::vector<const Rule*>& out) {
+    out.clear();
+    std::vector<uint32_t> ids;
+    auto push = [&ids](const std::vector<uint32_t>& v) { ids.insert(ids.end(), v.begin(), v.end()); };
+    const std::string tag = lower(n->tag);
+    auto it = index.by_tag.find(tag);
+    if (it != index.by_tag.end()) push(it->second);
+    const std::string id = n->get_attr("id");
+    if (!id.empty()) {
+        auto f = index.by_id.find(id);
+        if (f != index.by_id.end()) push(f->second);
+    }
+    const std::string classes = n->get_attr("class");
+    if (!classes.empty()) {
+        std::string cur;
+        for (size_t i = 0; i <= classes.size(); ++i) {
+            if (i == classes.size() || std::isspace(static_cast<unsigned char>(classes[i]))) {
+                if (!cur.empty()) {
+                    auto f = index.by_class.find(cur);
+                    if (f != index.by_class.end()) push(f->second);
+                    cur.clear();
+                }
+            } else {
+                cur.push_back(classes[i]);
+            }
+        }
+    }
+    push(index.universal);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    for (uint32_t i : ids) out.push_back(index.rules[i]);
+}
+
+std::string get_default(const ComputedStyle& s, const std::string& prop) {
+    if (prop == "color") return s.color;
+    if (prop == "font-size") return s.font_size;
+    if (prop == "font-family") return s.font_family;
+    if (prop == "font-weight") return s.font_weight;
+    if (prop == "font-style") return s.font_style;
+    if (prop == "line-height") return s.line_height;
+    if (prop == "text-align") return s.text_align;
+    if (prop == "text-transform") return s.text_transform;
+    if (prop == "text-decoration") return s.text_decoration;
+    if (prop == "letter-spacing") return s.letter_spacing;
+    if (prop == "white-space") return s.white_space;
+    if (prop == "visibility") return s.visibility;
+    if (prop == "cursor") return s.cursor;
+    return std::string();
+}
+
+// Length in px for the UA sheet's own values ("32px", "1.5em", "0.83rem").
+float css_len_px_local(const std::string& v, float base) {
     char* end = nullptr;
-    const double v = std::strtod(s.c_str(), &end);
-    *ok = end && end != s.c_str();
-    return static_cast<float>(v);
+    const double num = std::strtod(v.c_str(), &end);
+    if (end == v.c_str()) return 0;
+    std::string unit = v.substr(static_cast<size_t>(end - v.c_str()));
+    while (!unit.empty() && (unit.front() == ' ' || unit.front() == '\t')) unit.erase(unit.begin());
+    if (unit == "em") return static_cast<float>(num) * base;
+    if (unit == "rem") return static_cast<float>(num) * 16.0f;
+    if (unit == "%") return static_cast<float>(num) * base / 100.0f;
+    return static_cast<float>(num);
 }
 
-// Resolves one CSS length to px. `percent_base` is the containing block width
-// for percentages; `root_px` backs `rem`.
-float resolve_length(const std::string& raw, float font_px, float percent_base, float root_px,
-                     float fallback) {
-    std::string v = raw;
-    while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.erase(v.begin());
-    while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
-    if (v.empty()) return fallback;
-    bool ok = false;
-    const float n = to_number(v, &ok);
-    if (!ok) return fallback;
-    if (v.size() >= 2 && v.compare(v.size() - 2, 2, "px") == 0) return n;
-    if (v.size() >= 3 && v.compare(v.size() - 3, 3, "rem") == 0) return n * root_px;
-    if (v.size() >= 2 && v.compare(v.size() - 2, 2, "em") == 0) return n * font_px;
-    if (v.size() >= 2 && v.compare(v.size() - 2, 2, "pt") == 0) return n * 96.0f / 72.0f;
-    if (!v.empty() && v.back() == '%') return n * percent_base / 100.0f;
-    return n;  // unitless: px for lengths, a multiplier where handled below
+// The handful of UA defaults that make unstyled HTML readable and give layout
+// a sane starting point. Lowest priority: any author rule overrides them.
+void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float parent_size,
+                       float root_font) {
+    static const char* block_tags[] = {
+        "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl",
+        "dt", "dd", "section", "article", "aside", "header", "footer", "nav", "main", "figure",
+        "figcaption", "blockquote", "pre", "form", "fieldset", "hr", "table", "thead", "tbody",
+        "tfoot", "tr", "td", "th", "caption", "details", "summary", "address", "center", "iframe",
+        "canvas", "video", "hgroup", "dialog", "legend", "noscript", "search", "menu", "dir"};
+    static const char* inline_block_tags[] = {"button", "input", "select", "textarea", "img", "svg",
+                                              "progress", "meter", "output", "marquee"};
+    const std::string tag = lower(n->tag);
+    // Document metadata never generates a box.
+    static const char* none_tags[] = {"head", "script", "style", "title", "meta", "link", "base",
+                                      "template", "noscript", "param", "source", "track"};
+    for (const char* t : none_tags) {
+        if (tag == t) {
+            style["display"] = "none";
+            return;
+        }
+    }
+    if (n->attrs.end() != std::find_if(n->attrs.begin(), n->attrs.end(), [](const auto& kv) {
+            return kv.first == "hidden";
+        })) {
+        style["display"] = "none";
+        return;
+    }
+    if (tag == "dialog" &&
+        n->attrs.end() == std::find_if(n->attrs.begin(), n->attrs.end(), [](const auto& kv) {
+            return kv.first == "open";
+        })) {
+        // A closed <dialog> is display:none in the UA sheet; treating it as a
+        // block floated the search dialog into the masthead on bootstrap.com.
+        style["display"] = "none";
+        return;
+    }
+    bool block = false;
+    for (const char* t : block_tags)
+        if (tag == t) block = true;
+    for (const char* t : inline_block_tags)
+        if (tag == t) {
+            style["display"] = "inline-block";
+            block = false;
+            return;
+        }
+    if (block) style["display"] = "block";
+    else if (tag == "span" || tag == "a" || tag == "b" || tag == "i" || tag == "em" ||
+             tag == "strong" || tag == "code" || tag == "small" || tag == "sub" || tag == "sup" ||
+             tag == "label" || tag == "u" || tag == "s" || tag == "mark" || tag == "abbr" ||
+             tag == "cite" || tag == "q" || tag == "var" || tag == "kbd" || tag == "samp" ||
+             tag == "time" || tag == "bdi" || tag == "bdo" || tag == "ruby" || tag == "rt" ||
+             tag == "rp" || tag == "big" || tag == "tt" || tag == "font" || tag == "picture" ||
+             tag == "wbr" || tag == "br" || tag == "img")
+        style["display"] = "inline";
+    if (tag == "html") style["font-size"] = "16px";
+    // Heading sizes are relative to the parent, like the UA sheet's 2em/1.5em.
+    auto heading = [&](float factor) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%gpx", static_cast<double>(parent_size * factor));
+        style["font-size"] = buf;
+        style["font-weight"] = "bold";
+    };
+    if (tag == "h1") heading(2.0f);
+    else if (tag == "h2") heading(1.5f);
+    else if (tag == "h3") heading(1.17f);
+    else if (tag == "h4") heading(1.0f);
+    else if (tag == "h5") heading(0.83f);
+    else if (tag == "h6") heading(0.67f);
+    // UA margins. Chrome's html.css uses em against the element's own font
+    // size, so these have to be computed after the heading sizes above.
+    auto own_em_px = [&](const char* prop) {
+        float size = parent_size;
+        auto it = style.find("font-size");
+        if (it != style.end()) size = css_len_px_local(it->second, size);
+        return size;
+    };
+    auto set_margin = [&](const char* which, float em) {
+        const float size = own_em_px(which);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%gpx", static_cast<double>(em * size));
+        style[std::string("margin-") + which] = buf;
+    };
+    if (tag == "body") {
+        style["margin-top"] = style["margin-right"] = style["margin-bottom"] = style["margin-left"] = "8px";
+    }
+    if (tag == "h1") { set_margin("top", 0.67f); set_margin("bottom", 0.67f); style["margin-left"] = style["margin-right"] = "0"; }
+    else if (tag == "h2") { set_margin("top", 0.83f); set_margin("bottom", 0.83f); style["margin-left"] = style["margin-right"] = "0"; }
+    else if (tag == "h3") { set_margin("top", 1.0f); set_margin("bottom", 1.0f); style["margin-left"] = style["margin-right"] = "0"; }
+    else if (tag == "h4") { set_margin("top", 1.33f); set_margin("bottom", 1.33f); style["margin-left"] = style["margin-right"] = "0"; }
+    else if (tag == "h5") { set_margin("top", 1.67f); set_margin("bottom", 1.67f); style["margin-left"] = style["margin-right"] = "0"; }
+    else if (tag == "h6") { set_margin("top", 2.33f); set_margin("bottom", 2.33f); style["margin-left"] = style["margin-right"] = "0"; }
+    else if (tag == "p" || tag == "dl" || tag == "pre" || tag == "figure" || tag == "details" ||
+             tag == "ul" || tag == "ol" || tag == "menu" || tag == "dir") {
+        set_margin("top", 1.0f);
+        set_margin("bottom", 1.0f);
+        if (tag == "ul" || tag == "ol" || tag == "menu" || tag == "dir") {
+            const float size = own_em_px("left");
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%gpx", static_cast<double>(size * 2.5));
+            style["padding-left"] = buf;  // 40px at 16px, like the UA sheet
+        }
+        if (tag == "figure") { style["margin-left"] = style["margin-right"] = "40px"; }
+    } else if (tag == "blockquote") {
+        set_margin("top", 1.0f);
+        set_margin("bottom", 1.0f);
+        style["margin-left"] = style["margin-right"] = "40px";
+    } else if (tag == "hr") {
+        set_margin("top", 0.5f);
+        set_margin("bottom", 0.5f);
+        style["margin-left"] = style["margin-right"] = "auto";
+    } else if (tag == "dd") {
+        style["margin-left"] = "40px";
+    }
+    if (tag == "b" || tag == "strong" || tag == "th") style["font-weight"] = "bold";
+    if (tag == "i" || tag == "em" || tag == "cite" || tag == "dfn" || tag == "var" || tag == "address")
+        style["font-style"] = "italic";
+    if (tag == "a") style["color"] = "#0000ee";
+    if (tag == "pre" || tag == "code" || tag == "kbd" || tag == "samp") style["font-family"] = "monospace";
+    (void)root_font;
 }
 
-const char* const kFontKeywords[] = {"xx-small", "x-small", "small",   "medium",
-                                     "large",    "x-large", "xx-large"};
-const float kFontKeywordPx[] = {9, 10, 13, 16, 18, 24, 32};
+void walk(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
+          CascadeCtx& ctx);
+
+void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
+                     CascadeCtx& ctx) {
+    std::vector<const Rule*> rules;
+    collect_candidates(n, *ctx.index, rules);
+
+    std::vector<Candidate> matched;
+    matched.reserve(rules.size());
+    for (const Rule* rule : rules) {
+        int best = -1;
+        for (const ComplexSelector& cs : rule->selectors) {
+            const Parts& parts = cached_complex(cs.text);
+            if (parts.empty()) continue;
+            if (!match_parts(n, parts, parts.size() - 1)) continue;
+            best = std::max(best, parts.empty() ? cs.specificity : std::max(cs.specificity, spec_of_parts(parts)));
+        }
+        if (best < 0) continue;
+        const char* seltext = rule->selectors.empty() ? "" : rule->selectors.front().text.c_str();
+        for (const Declaration& d : rule->decls) matched.push_back({best, rule->order, d.important, &d, rule, seltext});
+    }
+    std::stable_sort(matched.begin(), matched.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.important != b.important) return !a.important;
+        if (a.spec != b.spec) return a.spec < b.spec;
+        return a.order < b.order;
+    });
+
+    // Pass 1: custom properties (they are visible to every declaration on the
+    // element and to its descendants).
+    PropScope local;
+    bool pushed = false;
+    for (const Candidate& c : matched) {
+        const std::string& name = c.decl->name;
+        if (name.rfind("--", 0) != 0) continue;
+        if (!pushed) {
+            props.push_back(&local);
+            pushed = true;
+        }
+        std::string raw = c.decl->value;
+        VarLookup lookup = [&](const std::string& key, std::string& out) { return lookup_prop(props, key, out); };
+        local[name] = resolve_vars(raw, lookup);
+    }
+
+    if (const char* dbg = std::getenv("NW_DEBUG_CSS")) {
+        if (!n->tag.empty() && n->tag == dbg) {
+            for (const Candidate& c : matched)
+                std::fprintf(stderr, "[css] '%s' { %s: %s } spec=%d order=%zu media=%.30s\n", c.sel,
+                             c.decl->name.c_str(), c.decl->value.c_str(), c.spec, c.order,
+                             c.owner ? c.owner->media.c_str() : "");
+        }
+    }
+    std::map<std::string, std::string>& style = n->computed_style;
+    // Computed style is recomputed from scratch on every cascade run. Keeping
+    // stale entries made a second apply_cascade() skip inheritance (the old
+    // value was still present, so `style.count(prop)` short-circuited).
+    style.clear();
+    n->custom_props.clear();
+    apply_ua_defaults(n, style, parse_length(parent_style.font_size, 16, ctx.root_font).px, ctx.root_font);
+    n->custom_props = local;
+
+    VarLookup lookup = [&](const std::string& key, std::string& out) { return lookup_prop(props, key, out); };
+
+    // Pass 2: declarations in cascade order.
+    for (const Candidate& c : matched) {
+        const std::string& name = c.decl->name;
+        if (name.rfind("--", 0) == 0) continue;
+        std::string value = resolve_vars(c.decl->value, lookup);
+        if (value.empty()) continue;
+        const std::string lv = lower(value);
+        std::vector<std::pair<std::string, std::string>> expanded;
+        expand_declaration(name, value, expanded);
+        for (auto& kv : expanded) {
+            std::string prop = kv.first;
+            std::string val = kv.second;
+            const std::string lval = lower(val);
+            if (lval == "inherit" || lval == "unset") {
+                std::string inherited = get_default(parent_style, prop);
+                if (!inherited.empty()) style[prop] = inherited;
+                else style.erase(prop);
+                continue;
+            }
+            if (lval == "initial" || lval == "revert" || lval == "revert-layer") {
+                style.erase(prop);
+                continue;
+            }
+            if (prop == "font-size") {
+                const float parent_px = parse_length(parent_style.font_size, 16, ctx.root_font).px;
+                val = resolve_font_size(val, parent_px > 0 ? parent_px : 16.0f, ctx.root_font);
+                if (val.empty()) {
+                    style[prop] = parent_style.font_size;
+                    continue;
+                }
+            } else if (prop == "line-height") {
+                const std::string fs = style.count("font-size") ? style["font-size"] : parent_style.font_size;
+                val = resolve_line_height(val, fs);
+            } else if (prop == "color" && lval == "currentcolor") {
+                val = style.count("color") ? style["color"] : parent_style.color;
+            }
+            style[prop] = val;
+        }
+    }
+
+    // Inheritance for properties the element did not set itself.
+    for (const std::string& prop : inherited_props()) {
+        if (style.count(prop)) continue;
+        const std::string inherited = get_default(parent_style, prop);
+        if (!inherited.empty()) style[prop] = inherited;
+    }
+    if (!style.count("font-size")) style["font-size"] = parent_style.font_size;
+
+    // Inline style attribute, then script overrides: highest priority.
+    std::string inline_css = n->get_attr("style");
+    if (!inline_css.empty()) {
+        std::vector<std::pair<std::string, std::string>> decls;
+        std::string cur;
+        int depth = 0;
+        for (size_t i = 0; i <= inline_css.size(); ++i) {
+            const char c = i < inline_css.size() ? inline_css[i] : ';';
+            if (c == '(') ++depth;
+            if (c == ')') --depth;
+            if (c == ';' && depth == 0) {
+                const size_t colon = cur.find(':');
+                if (colon != std::string::npos) {
+                    std::string prop = lower(trim(cur.substr(0, colon)));
+                    std::string val = trim(cur.substr(colon + 1));
+                    if (!prop.empty() && !val.empty()) {
+                        std::vector<std::pair<std::string, std::string>> expanded;
+                        expand_declaration(prop, resolve_vars(val, lookup), expanded);
+                        for (auto& kv : expanded) decls.push_back(kv);
+                    }
+                }
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        for (auto& kv : decls) style[kv.first] = kv.second;
+    }
+    for (auto& kv : n->style_override) {
+        std::vector<std::pair<std::string, std::string>> expanded;
+        expand_declaration(kv.first, kv.second, expanded);
+        for (auto& e : expanded) style[e.first] = e.second;
+    }
+
+    const ComputedStyle self = style_of(n);
+    for (auto& child : n->children) walk(child.get(), self, props, ctx);
+    if (pushed) props.pop_back();
+}
+
+void walk(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
+          CascadeCtx& ctx) {
+    if (n->type != NodeType::Element) {
+        for (auto& child : n->children) walk(child.get(), parent_style, props, ctx);
+        return;
+    }
+    cascade_element(n, parent_style, props, ctx);
+}
+
+float root_font_size(const Node* doc) {
+    const Node* html = nullptr;
+    std::vector<const Node*> stack{doc};
+    while (!stack.empty()) {
+        const Node* n = stack.back();
+        stack.pop_back();
+        if (n->type == NodeType::Element && lower(n->tag) == "html") {
+            html = n;
+            break;
+        }
+        for (const auto& c : n->children) stack.push_back(c.get());
+    }
+    if (!html) return 16.0f;
+    auto it = html->computed_style.find("font-size");
+    if (it == html->computed_style.end()) return 16.0f;
+    const Length l = parse_length(it->second, 16, 16);
+    if (!l.valid || l.px <= 0) return 16.0f;
+    return l.px;
+}
 
 }  // namespace
 
 bool ComplexSelector::matches(const Node* n) const {
-    std::vector<Part> parts = parse_selector(text);
+    const Parts& parts = cached_complex(text);
     if (parts.empty()) return false;
-    return match_from(n, parts, parts.size() - 1);
+    return match_parts(n, parts, parts.size() - 1);
 }
 
-void apply_cascade(Node* doc, const StyleSheet& sheet) {
-    std::vector<Node*> elements;
-    std::vector<Node*> todo{doc};
-    while (!todo.empty()) {
-        Node* n = todo.back();
-        todo.pop_back();
-        if (n->type == NodeType::Element) elements.push_back(n);
-        for (auto& c : n->children) todo.push_back(c.get());
+int selector_specificity(const std::string& selector) {
+    for (const std::string& piece : split_top_commas(selector)) {
+        const Parts& parts = nested_parts(piece);
+        if (!parts.empty()) return spec_of_parts(parts);
     }
+    return 0;
+}
 
-    // 1. style="..." attributes become author-level inline declarations, stored
-    //    in the override map that style_of() consults last.
-    for (Node* el : elements) {
-        const std::string inline_style = el->get_attr("style");
-        if (inline_style.empty()) continue;
-        std::string cur;
-        int depth = 0;
-        std::vector<std::string> decls;
-        for (size_t i = 0; i <= inline_style.size(); ++i) {
-            const char c = i < inline_style.size() ? inline_style[i] : ';';
-            if (c == '(') ++depth;
-            if (c == ')') --depth;
-            if (c == ';' && depth == 0) {
-                decls.push_back(cur);
-                cur.clear();
-            } else {
-                cur.push_back(c);
-            }
-        }
-        for (const std::string& d : decls) {
-            const size_t colon = d.find(':');
-            if (colon == std::string::npos) continue;
-            std::string name = d.substr(0, colon);
-            std::string value = d.substr(colon + 1);
-            while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) {
-                name.pop_back();
-            }
-            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
-                value.erase(value.begin());
-            }
-            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
-                value.pop_back();
-            }
-            if (!name.empty() && !value.empty()) el->style_override[name] = value;
-        }
+void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
+    MediaEnv env;
+    env.width = viewport_width;
+    env.height = viewport_width * 9.0f / 16.0f;
+
+    Index index;
+    index.rules.reserve(sheet.rules.size());
+    for (const Rule& rule : sheet.rules) {
+        if (!rule.media.empty() && !media_matches(rule.media, env)) continue;
+        if (!rule.supports.empty() && !supports_matches(rule.supports)) continue;
+        index.rules.push_back(&rule);
     }
+    for (size_t i = 0; i < index.rules.size(); ++i) index_rule(index, i, *index.rules[i]);
 
-    // 2. Apply sheets in priority order: user agent first, then the page.
-    auto apply_sheet = [&](const StyleSheet& s) {
-        for (Node* el : elements) {
-            struct Applied {
-                int spec;
-                size_t order;
-                const Rule* rule;
-            };
-            std::vector<Applied> applied;
-            for (size_t ri = 0; ri < s.rules.size(); ++ri) {
-                const Rule& rule = s.rules[ri];
-                for (const ComplexSelector& sel : rule.selectors) {
-                    if (sel.matches(el)) applied.push_back({sel.specificity, ri, &rule});
-                }
-            }
-            std::stable_sort(applied.begin(), applied.end(),
-                             [](const Applied& a, const Applied& b) {
-                                 if (a.spec != b.spec) return a.spec < b.spec;
-                                 return a.order < b.order;
-                             });
-            for (const Applied& a : applied) {
-                for (const Declaration& d : a.rule->decls) el->computed_style[d.name] = d.value;
-            }
-        }
+    ComputedStyle root_style;
+    root_style.font_size = "16px";
+
+    auto pass = [&](float root_font) {
+        CascadeCtx ctx;
+        ctx.index = &index;
+        ctx.root_font = root_font;
+        std::vector<const PropScope*> props;
+        walk(doc, root_style, props, ctx);
     };
 
-    static const StyleSheet ua = StyleSheet::parse(kUaCss);
-    if (std::getenv("NW_CSS_DEBUG")) {
-        std::fprintf(stderr, "nordwind: UA rules=%zu, author rules=%zu\n", ua.rules.size(),
-                     sheet.rules.size());
-    }
-    apply_sheet(ua);
-    apply_sheet(sheet);
-
-    // 3. Inheritance for inherited properties.
-    std::function<void(Node*, const std::map<std::string, std::string>*)> inherit =
-        [&](Node* n, const std::map<std::string, std::string>* from) {
-            for (const char* prop : kInherited) {
-                auto it = n->computed_style.find(prop);
-                if (it == n->computed_style.end() && from) {
-                    auto pit = from->find(prop);
-                    if (pit != from->end()) n->computed_style[prop] = pit->second;
-                }
-            }
-            for (auto& c : n->children) inherit(c.get(), &n->computed_style);
-        };
-    inherit(doc, nullptr);
-
-    // 4. Resolve relative lengths to px once, so layout never has to know about
-    //    em/%/keywords. Percentages use the parent's content width.
-    std::function<void(Node*, float, float, float)> resolve = [&](Node* n, float parent_font,
-                                                                  float parent_width, float root_px) {
-        float font_px = parent_font;
-        if (n->type != NodeType::Element) {
-            // Text nodes copied their parent's *unresolved* font-size during the
-            // inheritance pass; rewrite them with the resolved px value.
-            auto it = n->computed_style.find("font-size");
-            if (it != n->computed_style.end()) {
-                it->second = std::to_string(static_cast<int>(parent_font + 0.5f)) + "px";
-            }
-        }
-        if (n->type == NodeType::Element) {
-            auto it = n->computed_style.find("font-size");
-            if (it != n->computed_style.end()) {
-                const std::string& raw = it->second;
-                bool keyword = false;
-                for (size_t k = 0; k < sizeof(kFontKeywords) / sizeof(kFontKeywords[0]); ++k) {
-                    if (raw == kFontKeywords[k]) {
-                        font_px = kFontKeywordPx[k];
-                        keyword = true;
-                        break;
-                    }
-                }
-                if (!keyword) {
-                    font_px = resolve_length(raw, parent_font, parent_font * 100.0f / 100.0f,
-                                             root_px, parent_font);
-                    if (!raw.empty() && raw.back() == '%') {
-                        bool ok = false;
-                        const float pct = to_number(raw, &ok);
-                        if (ok) font_px = parent_font * pct / 100.0f;
-                    }
-                }
-                if (font_px < 1.0f) font_px = 1.0f;
-                it->second = std::to_string(static_cast<int>(font_px + 0.5f)) + "px";
-                if (std::getenv("NW_CSS_DEBUG")) {
-                    std::fprintf(stderr, "nordwind: <%s> font-size -> %s\n", n->tag.c_str(),
-                                 it->second.c_str());
-                }
-            }
-            auto lh = n->computed_style.find("line-height");
-            if (lh != n->computed_style.end() && lh->second != "normal") {
-                lh->second = std::to_string(resolve_length(lh->second, font_px, font_px, root_px,
-                                                           font_px * 1.164f)) +
-                             "px";
-            }
-            // Box shorthands (`margin: 1em 0`) are expanded to px here so the
-            // layout never sees `em`, and percentages resolve against the
-            // containing block width, as CSS requires.
-            for (const char* shorthand : {"margin", "padding"}) {
-                auto sh = n->computed_style.find(shorthand);
-                if (sh == n->computed_style.end()) continue;
-                std::vector<std::string> parts;
-                std::string cur;
-                for (char c : sh->second) {
-                    if (std::isspace(static_cast<unsigned char>(c))) {
-                        if (!cur.empty()) {
-                            parts.push_back(cur);
-                            cur.clear();
-                        }
-                    } else {
-                        cur.push_back(c);
-                    }
-                }
-                if (!cur.empty()) parts.push_back(cur);
-                if (parts.empty() || parts.size() > 4) continue;
-                // 1..4 values clockwise from the top.
-                std::string t = parts[0];
-                std::string r = parts.size() > 1 ? parts[1] : t;
-                std::string b = parts.size() > 2 ? parts[2] : t;
-                std::string l = parts.size() > 3 ? parts[3] : r;
-                auto px = [&](const std::string& v) {
-                    if (v == "auto") return std::string("auto");
-                    return std::to_string(resolve_length(v, font_px, parent_width, root_px, 0)) + "px";
-                };
-                sh->second = px(t) + " " + px(r) + " " + px(b) + " " + px(l);
-            }
-            for (const char* prop : {"margin-top", "margin-bottom", "margin-left", "margin-right",
-                                     "padding-top", "padding-bottom", "padding-left",
-                                     "padding-right"}) {
-                auto p = n->computed_style.find(prop);
-                if (p == n->computed_style.end()) continue;
-                const bool horizontal = std::string(prop).find("left") != std::string::npos ||
-                                        std::string(prop).find("right") != std::string::npos;
-                const float base = horizontal ? parent_width : parent_width;
-                p->second = std::to_string(resolve_length(p->second, parent_font, base, root_px, 0)) +
-                            "px";
-            }
-        }
-        float width = parent_width;
-        auto w = n->computed_style.find("width");
-        if (w != n->computed_style.end()) {
-            width = resolve_length(w->second, font_px, parent_width, root_px, parent_width);
-        }
-        for (auto& c : n->children) resolve(c.get(), font_px, width, root_px);
-    };
-    resolve(doc, 16.0f, 800.0f, 16.0f);
+    pass(16.0f);
+    const float detected = root_font_size(doc);
+    if (std::fabs(detected - 16.0f) > 0.01f && detected > 4.0f && detected < 64.0f) pass(detected);
 }
 
 ComputedStyle style_of(const Node* n) {
-    // CSS box shorthands: 1..4 values, applied clockwise from the top.
-    auto apply_box_shorthand = [](const Node* node, const char* prop, std::string& top,
-                                  std::string& right, std::string& bottom, std::string& left) {
-        std::map<std::string, std::string>::const_iterator it;
-        auto ov = node->style_override.find(prop);
-        if (ov != node->style_override.end()) {
-            it = ov;
-        } else {
-            it = node->computed_style.find(prop);
-            if (it == node->computed_style.end()) return;
-        }
-        std::vector<std::string> parts;
-        std::string cur;
-        for (char c : it->second) {
-            if (c == ' ' || c == '\t') {
-                if (!cur.empty()) {
-                    parts.push_back(cur);
-                    cur.clear();
-                }
-            } else {
-                cur.push_back(c);
-            }
-        }
-        if (!cur.empty()) parts.push_back(cur);
-        if (parts.empty()) return;
-        top = parts[0];
-        right = parts.size() > 1 ? parts[1] : parts[0];
-        bottom = parts.size() > 2 ? parts[2] : top;
-        left = parts.size() > 3 ? parts[3] : right;
+    ComputedStyle s;
+    if (!n) return s;
+    const std::map<std::string, std::string>& m = n->computed_style;
+    auto get = [&m](const char* k, const std::string& def) {
+        auto it = m.find(k);
+        return it == m.end() || it->second.empty() ? def : it->second;
     };
-    ComputedStyle cs;
-    if (!n) return cs;
-    auto get = [&](const char* key, std::string& dst) {
-        auto ov = n->style_override.find(key);
-        if (ov != n->style_override.end()) {
-            dst = ov->second;
-            return;
-        }
-        auto it = n->computed_style.find(key);
-        if (it != n->computed_style.end()) dst = it->second;
-    };
-    get("color", cs.color);
-    get("background", cs.background);
-    get("background-color", cs.background);
-    get("font-size", cs.font_size);
-    get("font-weight", cs.font_weight);
-    get("margin-top", cs.margin_top);
-    get("margin-right", cs.margin_right);
-    get("margin-bottom", cs.margin_bottom);
-    get("margin-left", cs.margin_left);
-    get("padding-top", cs.padding_top);
-    get("padding-right", cs.padding_right);
-    get("padding-bottom", cs.padding_bottom);
-    get("padding-left", cs.padding_left);
-    apply_box_shorthand(n, "margin", cs.margin_top, cs.margin_right, cs.margin_bottom,
-                        cs.margin_left);
-    apply_box_shorthand(n, "padding", cs.padding_top, cs.padding_right, cs.padding_bottom,
-                        cs.padding_left);
-
-    get("text-align", cs.text_align);
-    get("border-width", cs.border_width);
-    get("border-color", cs.border_color);
-    get("flex-direction", cs.flex_direction);
-    get("width", cs.width);
-    get("height", cs.height);
-    get("font-family", cs.font_family);
-    get("line-height", cs.line_height);
-    get("font-style", cs.font_style);
-
-    // `border: 1px solid #ddd` shorthand.
-    std::string border;
-    get("border", border);
-    if (!border.empty()) {
-        std::string cur;
-        std::vector<std::string> parts;
-        for (size_t i = 0; i <= border.size(); ++i) {
-            const char c = i < border.size() ? border[i] : ' ';
-            if (std::isspace(static_cast<unsigned char>(c))) {
-                if (!cur.empty()) parts.push_back(cur);
-                cur.clear();
-            } else {
-                cur.push_back(c);
-            }
-        }
-        for (const std::string& p : parts) {
-            if (std::isdigit(static_cast<unsigned char>(p[0]))) cs.border_width = p;
-            else if (p[0] == '#' || is_color_keyword(p)) cs.border_color = p;
-        }
+    s.color = get("color", s.color);
+    s.background = get("background-color", get("background", s.background));
+    s.background_image = get("background-image", "");
+    s.font_size = get("font-size", s.font_size);
+    s.font_family = get("font-family", s.font_family);
+    s.font_weight = get("font-weight", s.font_weight);
+    s.font_style = get("font-style", s.font_style);
+    s.line_height = get("line-height", s.line_height);
+    s.display = get("display", s.display);
+    s.text_align = get("text-align", s.text_align);
+    s.text_decoration = get("text-decoration", s.text_decoration);
+    s.text_transform = get("text-transform", s.text_transform);
+    s.white_space = get("white-space", s.white_space);
+    s.letter_spacing = get("letter-spacing", s.letter_spacing);
+    s.flex_direction = get("flex-direction", s.flex_direction);
+    s.flex_wrap = get("flex-wrap", s.flex_wrap);
+    s.justify_content = get("justify-content", s.justify_content);
+    s.align_items = get("align-items", s.align_items);
+    s.align_self = get("align-self", s.align_self);
+    s.flex_grow = get("flex-grow", s.flex_grow);
+    s.flex_shrink = get("flex-shrink", s.flex_shrink);
+    s.flex_basis = get("flex-basis", s.flex_basis);
+    s.row_gap = get("row-gap", s.row_gap);
+    s.column_gap = get("column-gap", s.column_gap);
+    s.grid_template_columns = get("grid-template-columns", s.grid_template_columns);
+    s.grid_template_rows = get("grid-template-rows", s.grid_template_rows);
+    s.grid_auto_flow = get("grid-auto-flow", s.grid_auto_flow);
+    s.grid_column = get("grid-column", s.grid_column);
+    s.order = get("order", s.order);
+    s.box_sizing = get("box-sizing", s.box_sizing);
+    s.width = get("width", s.width);
+    s.height = get("height", s.height);
+    s.min_width = get("min-width", s.min_width);
+    s.max_width = get("max-width", s.max_width);
+    s.min_height = get("min-height", s.min_height);
+    s.max_height = get("max-height", s.max_height);
+    s.position = get("position", s.position);
+    s.top = get("top", s.top);
+    s.right = get("right", s.right);
+    s.bottom = get("bottom", s.bottom);
+    s.left = get("left", s.left);
+    s.z_index = get("z-index", s.z_index);
+    s.opacity = get("opacity", s.opacity);
+    s.overflow = get("overflow", s.overflow);
+    s.border_style = get("border-style", s.border_style);
+    s.border_width = get("border-width", s.border_width);
+    s.border_color = get("border-color", s.border_color);
+    s.border_top_width = get("border-top-width", s.border_top_width);
+    s.border_right_width = get("border-right-width", s.border_right_width);
+    s.border_bottom_width = get("border-bottom-width", s.border_bottom_width);
+    s.border_left_width = get("border-left-width", s.border_left_width);
+    s.border_top_color = get("border-top-color", s.border_top_color);
+    s.border_right_color = get("border-right-color", s.border_right_color);
+    s.border_bottom_color = get("border-bottom-color", s.border_bottom_color);
+    s.border_left_color = get("border-left-color", s.border_left_color);
+    s.border_radius = get("border-radius", s.border_radius);
+    s.margin_top = get("margin-top", s.margin_top);
+    s.margin_bottom = get("margin-bottom", s.margin_bottom);
+    s.margin_left = get("margin-left", s.margin_left);
+    s.margin_right = get("margin-right", s.margin_right);
+    s.padding_top = get("padding-top", s.padding_top);
+    s.padding_bottom = get("padding-bottom", s.padding_bottom);
+    s.padding_left = get("padding-left", s.padding_left);
+    s.padding_right = get("padding-right", s.padding_right);
+    s.vertical_align = get("vertical-align", s.vertical_align);
+    s.visibility = get("visibility", s.visibility);
+    s.cursor = get("cursor", s.cursor);
+    if (s.border_width == "0" || s.border_width.empty()) {
+        // derive the summary width from the per-side values
+        const Length tw = parse_length(s.border_top_width, 16, 16);
+        if (tw.valid && tw.px > 0) s.border_width = s.border_top_width;
     }
-
-    // User-agent display defaults per element, so unstyled <span>/<a>/<div>
-    // behave like a browser instead of everything being a block.
-    if (n->type == NodeType::Element) {
-        cs.display = ua_display(n->tag);
-    }
-    get("display", cs.display);
-    return cs;
+    return s;
 }
 
 }  // namespace nordwind

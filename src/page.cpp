@@ -174,7 +174,10 @@ std::string url_join(const std::string& base, const std::string& ref) {
     std::vector<std::string> parts;
     std::string cur;
     const std::string combined = dir + rel;
-    for (size_t i = 0; i <= combined.size(); ++i) {
+    // Start after the origin: its "http:" and host segments must not become
+    // path components.
+    const std::string origin = origin_of(combined);
+    for (size_t i = origin.size(); i <= combined.size(); ++i) {
         if (i == combined.size() || combined[i] == '/') {
             if (cur == "..") {
                 if (!parts.empty()) parts.pop_back();
@@ -186,9 +189,9 @@ std::string url_join(const std::string& base, const std::string& ref) {
             cur.push_back(combined[i]);
         }
     }
-    std::string out = origin_of(combined);
+    std::string out = origin;
     for (const std::string& p : parts) out += "/" + p;
-    if (out == origin_of(combined)) out += "/";
+    if (out.empty() || out == origin) out += "/";
     return out + query;
 }
 

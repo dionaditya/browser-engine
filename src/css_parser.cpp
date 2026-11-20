@@ -1,7 +1,8 @@
 #include "css.h"
-#include "css_tokenizer.h"
 
 #include <cctype>
+#include <string>
+#include <vector>
 
 namespace nordwind {
 namespace {
@@ -11,6 +12,11 @@ std::string trim(const std::string& s) {
     while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
     while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
     return s.substr(b, e - b);
+}
+
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
 
 std::string collapse_ws(const std::string& s) {
@@ -31,8 +37,15 @@ std::string collapse_ws(const std::string& s) {
 std::vector<std::string> split_selector_list(const std::string& text) {
     std::vector<std::string> out;
     int depth = 0;
+    char quote = 0;
     std::string cur;
     for (char c : text) {
+        if (quote) {
+            cur.push_back(c);
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') quote = c;
         if (c == '(' || c == '[') ++depth;
         if (c == ')' || c == ']') --depth;
         if (c == ',' && depth == 0) {
@@ -46,117 +59,206 @@ std::vector<std::string> split_selector_list(const std::string& text) {
     return out;
 }
 
-}  // namespace
-
-int selector_specificity(const std::string& selector) {
-    int spec = 0;
-    char prev_significant = 0;
-    for (size_t i = 0; i < selector.size();) {
-        const char c = selector[i];
-        if (c == '#') {
-            spec += 10000;
-            prev_significant = c;
-            ++i;
-            while (i < selector.size() &&
-                   (std::isalnum(static_cast<unsigned char>(selector[i])) || selector[i] == '-' ||
-                    selector[i] == '_')) {
-                ++i;
-            }
-        } else if (c == '.' || c == '[' || c == ':') {
-            spec += 100;
-            prev_significant = c;
-            ++i;
-        } else if (c == '*' || c == '>' || c == '+' || c == '~' || std::isspace(static_cast<unsigned char>(c))) {
-            prev_significant = c;
-            ++i;
-        } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') {
-            size_t j = i;
-            while (j < selector.size() &&
-                   (std::isalnum(static_cast<unsigned char>(selector[j])) || selector[j] == '-' ||
-                    selector[j] == '_')) {
-                ++j;
-            }
-            const bool is_after_qualifier = prev_significant == '.' || prev_significant == '#' ||
-                                            prev_significant == ':' || prev_significant == '[';
-            if (!is_after_qualifier) spec += 1;
-            prev_significant = 'a';
-            i = j;
-        } else {
-            ++i;
+// Splits a declaration block on top-level semicolons.
+std::vector<std::string> split_decls(const std::string& body) {
+    std::vector<std::string> out;
+    int depth = 0;
+    char quote = 0;
+    std::string cur;
+    for (char c : body) {
+        if (quote) {
+            cur.push_back(c);
+            if (c == quote) quote = 0;
+            continue;
         }
+        if (c == '"' || c == '\'') quote = c;
+        if (c == '(' || c == '[') ++depth;
+        if (c == ')' || c == ']') --depth;
+        if (c == ';' && depth == 0) {
+            if (!trim(cur).empty()) out.push_back(trim(cur));
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
     }
-    return spec;
+    if (!trim(cur).empty()) out.push_back(trim(cur));
+    return out;
 }
 
-StyleSheet StyleSheet::parse(const std::string& css) {
-    StyleSheet sheet;
-    std::vector<CssToken> toks = tokenize_css(css);
+// Strips /* ... */ comments.
+std::string strip_comments(const std::string& s) {
+    if (s.find("/*") == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+            const size_t end = s.find("*/", i + 2);
+            i = end == std::string::npos ? s.size() : end + 2;
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(s[i]);
+        ++i;
+    }
+    return out;
+}
 
-    size_t i = 0;
-    while (i < toks.size() && toks[i].type != CssTokenType::Eof) {
-        if (toks[i].type == CssTokenType::RBrace || toks[i].type == CssTokenType::Semicolon) {
+size_t skip_ws(const std::string& s, size_t i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    return i;
+}
+
+// Finds the next `stop` char at paren/bracket depth 0, honouring quotes.
+size_t find_top(const std::string& s, size_t i, char stop) {
+    int depth = 0;
+    char quote = 0;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '(' || c == '[') ++depth;
+        if (c == ')' || c == ']') --depth;
+        if (depth == 0 && c == stop) return i;
+    }
+    return std::string::npos;
+}
+
+// Finds the '}' matching the '{' at `open`.
+size_t find_block_end(const std::string& s, size_t open) {
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = open; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '{') ++depth;
+        if (c == '}') {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
+void parse_declarations(const std::string& body, Rule& rule) {
+    for (const std::string& piece : split_decls(body)) {
+        const size_t colon = find_top(piece, 0, ':');
+        if (colon == std::string::npos) continue;
+        std::string name = lower(trim(piece.substr(0, colon)));
+        std::string value = trim(piece.substr(colon + 1));
+        if (name.empty() || value.empty()) continue;
+        // vendor prefixes we cannot honour
+        if (name[0] == '-' && name.rfind("--", 0) != 0) continue;
+        bool important = false;
+        const size_t bang = lower(value).rfind("!important");
+        if (bang != std::string::npos) {
+            value = trim(value.substr(0, bang));
+            important = true;
+        } else {
+            const size_t ib = lower(value).rfind("! important");
+            if (ib != std::string::npos) {
+                value = trim(value.substr(0, ib));
+                important = true;
+            }
+        }
+        // Drop !important that a minifier glued to the last token.
+        if (!value.empty() && value.back() == '!') value.pop_back();
+        if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') ||
+                                  (value.front() == '\'' && value.back() == '\''))) {
+            const bool is_content = name == "content" || name == "font-family";
+            if (!is_content) value = value.substr(1, value.size() - 2);
+        }
+        if (value.empty()) continue;
+        Declaration d;
+        d.name = name;
+        d.value = collapse_ws(value);
+        d.important = important;
+        rule.decls.push_back(std::move(d));
+    }
+}
+
+struct Ctx {
+    const std::string& css;
+    StyleSheet& sheet;
+    size_t order = 0;
+};
+
+std::string join_media(const std::string& outer, const std::string& inner) {
+    if (outer.empty()) return inner;
+    if (inner.empty()) return outer;
+    return outer + " and " + inner;
+}
+
+std::string join_supports(const std::string& outer, const std::string& inner) {
+    if (outer.empty()) return inner;
+    if (inner.empty()) return outer;
+    return "(" + outer + ") and (" + inner + ")";
+}
+
+void parse_rules(Ctx& ctx, size_t begin, size_t end, const std::string& media,
+                 const std::string& supports) {
+    const std::string& css = ctx.css;
+    size_t i = begin;
+    while (true) {
+        i = skip_ws(css, i);
+        if (i >= end) break;
+        if (css[i] == '}') {
             ++i;
             continue;
         }
-
-        const size_t sel_first = i;
-        size_t brace = i;
-        while (brace < toks.size() && toks[brace].type != CssTokenType::LBrace &&
-               toks[brace].type != CssTokenType::Eof) {
-            ++brace;
+        if (css[i] == '@') {
+            // at-rule: name up to whitespace / '{' / ';'
+            size_t j = i + 1;
+            while (j < end && (std::isalpha(static_cast<unsigned char>(css[j])) || css[j] == '-')) ++j;
+            const std::string name = lower(css.substr(i + 1, j - i - 1));
+            const size_t stop = find_top(css, j, ';');
+            const size_t brace = find_top(css, j, '{');
+            if (brace == std::string::npos || (stop != std::string::npos && stop < brace)) {
+                i = stop == std::string::npos ? end : stop + 1;
+                continue;
+            }
+            const std::string prelude = trim(css.substr(j, brace - j));
+            const size_t close = find_block_end(css, brace);
+            const size_t body_end = close == std::string::npos ? end : close;
+            if (name == "media") {
+                parse_rules(ctx, brace + 1, body_end, join_media(media, prelude), supports);
+            } else if (name == "supports") {
+                parse_rules(ctx, brace + 1, body_end, media, join_supports(supports, prelude));
+            } else if (name == "layer") {
+                parse_rules(ctx, brace + 1, body_end, media, supports);
+            } else if (name == "scope") {
+                parse_rules(ctx, brace + 1, body_end, media, supports);
+            }
+            // @container, @font-face, @keyframes, @page, @property: unsupported.
+            i = close == std::string::npos ? end : close + 1;
+            continue;
         }
-        if (brace >= toks.size() || toks[brace].type == CssTokenType::Eof) break;
 
-        const CssToken& first = toks[sel_first];
-        const CssToken& last = toks[brace - 1 >= sel_first ? brace - 1 : sel_first];
-        std::string selector_text =
-            trim(css.substr(first.pos, (last.pos + last.len) - first.pos));
+        const size_t brace = find_top(css, i, '{');
+        if (brace == std::string::npos || brace >= end) break;
+        const std::string selector_text = collapse_ws(trim(css.substr(i, brace - i)));
+        const size_t close = find_block_end(css, brace);
+        const size_t body_end = close == std::string::npos ? end : close;
+        const std::string body = css.substr(brace + 1, body_end - brace - 1);
 
         Rule rule;
-        bool is_at_rule = !selector_text.empty() && selector_text[0] == '@';
-
-        // Declarations until the matching RBrace.
-        size_t k = brace + 1;
-        while (k < toks.size() && toks[k].type != CssTokenType::RBrace &&
-               toks[k].type != CssTokenType::Eof) {
-            if (toks[k].type != CssTokenType::Ident) {
-                ++k;
-                continue;
-            }
-            std::string name = toks[k].text;
-            size_t colon = k + 1;
-            while (colon < toks.size() && toks[colon].type != CssTokenType::Colon &&
-                   toks[colon].type != CssTokenType::Semicolon &&
-                   toks[colon].type != CssTokenType::RBrace) {
-                ++colon;
-            }
-            if (colon >= toks.size() || toks[colon].type != CssTokenType::Colon) {
-                k = colon;
-                continue;
-            }
-            size_t v = colon + 1;
-            size_t v_end = v;
-            while (v_end < toks.size() && toks[v_end].type != CssTokenType::Semicolon &&
-                   toks[v_end].type != CssTokenType::RBrace && toks[v_end].type != CssTokenType::Eof) {
-                ++v_end;
-            }
-            std::string value;
-            if (v_end > v) {
-                const CssToken& vf = toks[v];
-                const CssToken& vl = toks[v_end - 1];
-                value = collapse_ws(trim(css.substr(vf.pos, (vl.pos + vl.len) - vf.pos)));
-            }
-            // Strip quotes from quoted values we kept verbatim.
-            if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') ||
-                                      (value.front() == '\'' && value.back() == '\''))) {
-                value = value.substr(1, value.size() - 2);
-            }
-            if (!value.empty()) rule.decls.push_back({name, value});
-            k = v_end;
-            if (k < toks.size() && toks[k].type == CssTokenType::Semicolon) ++k;
-        }
-
-        if (!is_at_rule && !rule.decls.empty()) {
+        rule.media = media;
+        rule.supports = supports;
+        rule.order = ctx.order++;
+        parse_declarations(body, rule);
+        if (!rule.decls.empty() && !selector_text.empty()) {
             for (const std::string& sel : split_selector_list(selector_text)) {
                 if (sel.empty()) continue;
                 ComplexSelector cs;
@@ -164,14 +266,19 @@ StyleSheet StyleSheet::parse(const std::string& css) {
                 cs.specificity = selector_specificity(sel);
                 rule.selectors.push_back(std::move(cs));
             }
-            if (!rule.selectors.empty()) sheet.rules.push_back(std::move(rule));
+            if (!rule.selectors.empty()) ctx.sheet.rules.push_back(std::move(rule));
         }
-
-        // Skip past this block's closing brace.
-        i = k;
-        if (i < toks.size() && toks[i].type == CssTokenType::RBrace) ++i;
+        i = close == std::string::npos ? end : close + 1;
     }
+}
 
+}  // namespace
+
+StyleSheet StyleSheet::parse(const std::string& raw_css) {
+    StyleSheet sheet;
+    const std::string css = strip_comments(raw_css);
+    Ctx ctx{css, sheet};
+    parse_rules(ctx, 0, css.size(), std::string(), std::string());
     return sheet;
 }
 

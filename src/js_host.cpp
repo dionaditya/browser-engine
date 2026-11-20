@@ -1,5 +1,6 @@
 #include "js.h"
 
+#include "css.h"
 #include "page.h"
 #include "wasm.h"
 
@@ -11,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #include "wasm_export.h"
@@ -22,14 +24,40 @@ extern const char* const kDomShim;
 
 namespace {
 
-void collect_scripts(Node* n, std::vector<Node*>& out) {
-    if (n->tag == "script") out.push_back(n);
-    for (auto& c : n->children) collect_scripts(c.get(), out);
+// ---- host state -----------------------------------------------------------
+
+// Everything the sandboxed script can reach, funneled through one state pointer:
+// WAMR natives only get an exec_env, not our document.
+struct Host {
+    Node* doc = nullptr;
+    std::string base_url;
+    std::string logs;
+    // Count of error lines in `logs`. Console output also lands in `logs`, so
+    // size growth alone cannot tell "script threw" from "script printed".
+    int errors = 0;
+    WasmInstance* inst = nullptr;
+    // Nodes addressed by integer handles. Detached nodes (created but not yet
+    // inserted, or removed) stay alive here so their handles never dangle.
+    std::vector<Node*> handles{nullptr};
+    std::vector<std::unique_ptr<Node>> detached;
+    std::unordered_map<const Node*, int> handle_of;
+};
+
+Host* g_host = nullptr;
+
+int intern(Node* n) {
+    if (!n) return 0;
+    auto it = g_host->handle_of.find(n);
+    if (it != g_host->handle_of.end()) return it->second;
+    g_host->handles.push_back(n);
+    const int h = static_cast<int>(g_host->handles.size()) - 1;
+    g_host->handle_of[n] = h;
+    return h;
 }
 
-void collect_styles(Node* n, std::vector<Node*>& out) {
-    if (n->tag == "style") out.push_back(n);
-    for (auto& c : n->children) collect_styles(c.get(), out);
+Node* node_for(int h) {
+    if (!g_host || h < 0 || static_cast<size_t>(h) >= g_host->handles.size()) return nullptr;
+    return g_host->handles[static_cast<size_t>(h)];
 }
 
 std::string text_of(const Node* n) {
@@ -41,13 +69,14 @@ std::string text_of(const Node* n) {
     return out;
 }
 
-void set_text(Node* n, const std::string& value) {
-    n->children.clear();
-    auto t = std::make_unique<Node>();
-    t->type = NodeType::Text;
-    t->text = value;
-    t->parent = n;
-    n->children.push_back(std::move(t));
+void collect_scripts(Node* n, std::vector<Node*>& out) {
+    if (n->type == NodeType::Element && n->tag == "script") out.push_back(n);
+    for (auto& c : n->children) collect_scripts(c.get(), out);
+}
+
+void collect_styles(Node* n, std::vector<Node*>& out) {
+    if (n->type == NodeType::Element && n->tag == "style") out.push_back(n);
+    for (auto& c : n->children) collect_styles(c.get(), out);
 }
 
 // A parsed fragment always comes back wrapped in html > body; hand back its body.
@@ -63,66 +92,66 @@ Node* body_of(Node* parsed) {
     return html;
 }
 
-bool has_class(const Node* n, const std::string& cls) {
-    const std::string classes = n->get_attr("class");
-    size_t i = 0;
-    while (i < classes.size()) {
-        while (i < classes.size() && std::isspace(static_cast<unsigned char>(classes[i]))) ++i;
-        const size_t start = i;
-        while (i < classes.size() && !std::isspace(static_cast<unsigned char>(classes[i]))) ++i;
-        if (classes.compare(start, i - start, cls) == 0) return true;
-    }
-    return false;
+void content_only_append(Node* parent, std::unique_ptr<Node> child) {
+    if (child->type == NodeType::Text && child->text.empty()) return;
+    child->parent = parent;
+    parent->children.push_back(std::move(child));
 }
 
-Node* find_tag(Node* n, const std::string& tag) {
-    if (n->type == NodeType::Element && n->tag == tag) return n;
-    for (auto& c : n->children) {
-        if (Node* hit = find_tag(c.get(), tag)) return hit;
+// ---- selector queries -----------------------------------------------------
+
+std::vector<Node*> query_all(Node* root, const std::string& selector) {
+    std::vector<Node*> out;
+    if (!root || selector.empty()) return out;
+    ComplexSelector sel;
+    sel.text = selector;
+    std::vector<Node*> stack{root};
+    // Pre-order so results come back in document order.
+    std::vector<Node*> order;
+    while (!stack.empty()) {
+        Node* n = stack.back();
+        stack.pop_back();
+        if (n->type == NodeType::Element) order.push_back(n);
+        for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) stack.push_back(it->get());
     }
-    return nullptr;
+    for (Node* n : order) {
+        if (sel.matches(n)) out.push_back(n);
+    }
+    return out;
 }
 
-// Supports "#id", ".class" (first match) and bare tag names.
-Node* find_sel(Node* root, const std::string& sel) {
-    if (!root || sel.empty()) return nullptr;
-    if (sel[0] == '#') return root->find_by_id(sel.substr(1));
-    if (sel[0] == '.') {
-        Node* found = nullptr;
-        std::function<void(Node*)> walk = [&](Node* n) {
-            if (found) return;
-            if (n->type == NodeType::Element && has_class(n, sel.substr(1))) {
-                found = n;
-                return;
+// Puts `node` back under `parent`, moving it out of wherever it lives now.
+void attach(Node* parent, Node* node) {
+    if (!parent || !node || parent == node) return;
+    if (node->parent == parent) return;
+    // Already in the tree: move it out of its old parent.
+    std::function<std::unique_ptr<Node>(Node*)> extract = [&](Node* p) -> std::unique_ptr<Node> {
+        for (auto it = p->children.begin(); it != p->children.end(); ++it) {
+            if (it->get() == node) {
+                std::unique_ptr<Node> owned = std::move(*it);
+                p->children.erase(it);
+                return owned;
             }
-            for (auto& c : n->children) walk(c.get());
-        };
-        walk(root);
-        return found;
+            if (auto deep = extract(it->get())) return deep;
+        }
+        return nullptr;
+    };
+    if (node->parent) {
+        if (auto owned = extract(node->parent)) {
+            owned->parent = parent;
+            parent->children.push_back(std::move(owned));
+            return;
+        }
     }
-    return find_tag(root, sel);
-}
-
-bool js_type_is_classic(const std::string& type) {
-    if (type.empty()) return true;
-    return type.find("javascript") != std::string::npos ||
-           type.find("ecmascript") != std::string::npos ||
-           type.find("module") != std::string::npos;  // modules handled loosely
-}
-
-// Everything the sandboxed script can reach, funneled through one state pointer:
-// WAMR natives only get an exec_env, not our document.
-struct Host {
-    Node* doc = nullptr;
-    std::string base_url;
-    std::string logs;
-};
-
-Host* g_host = nullptr;
-
-Node* lookup(const char* sel) {
-    if (!g_host || !g_host->doc || !sel) return nullptr;
-    return find_sel(g_host->doc, sel);
+    for (auto it = g_host->detached.begin(); it != g_host->detached.end(); ++it) {
+        if (it->get() == node) {
+            std::unique_ptr<Node> owned = std::move(*it);
+            g_host->detached.erase(it);
+            owned->parent = parent;
+            parent->children.push_back(std::move(owned));
+            return;
+        }
+    }
 }
 
 int copy_out(const std::string& s, char* buf, int32_t max) {
@@ -147,17 +176,146 @@ int32_t nat_base_url(wasm_exec_env_t, char* buf, int32_t max) {
     return copy_out(g_host ? g_host->base_url : std::string(), buf, max);
 }
 
-void nat_set_text(wasm_exec_env_t, char* sel, char* val) {
-    if (Node* n = lookup(sel)) set_text(n, val ? val : "");
+int32_t nat_fetch(wasm_exec_env_t, char* url, char* buf, int32_t max) {
+    if (!url || !buf || max <= 1) return -1;
+    std::string body;
+    std::string err;
+    if (!fetch_url(url, body, err)) {
+        if (g_host) g_host->logs += std::string("fetch failed ") + url + ": " + err + "\n";
+        return -1;
+    }
+    return copy_out(body, buf, max);
 }
 
-int32_t nat_get_text(wasm_exec_env_t, char* sel, char* buf, int32_t max) {
-    Node* n = lookup(sel);
+int32_t nat_query_count(wasm_exec_env_t, char* sel) {
+    if (!g_host || !sel) return 0;
+    return static_cast<int32_t>(query_all(g_host->doc, sel).size());
+}
+
+int32_t nat_query_at(wasm_exec_env_t, char* sel, int32_t index) {
+    if (!g_host || !sel || index < 0) return 0;
+    const std::vector<Node*> all = query_all(g_host->doc, sel);
+    if (static_cast<size_t>(index) >= all.size()) return 0;
+    return intern(all[static_cast<size_t>(index)]);
+}
+
+int32_t nat_tag(wasm_exec_env_t, int32_t h, char* buf, int32_t max) {
+    Node* n = node_for(h);
+    if (!n) return copy_out("#document", buf, max);
+    return copy_out(n->tag, buf, max);
+}
+
+int32_t nat_parent(wasm_exec_env_t, int32_t h) {
+    Node* n = node_for(h);
+    if (!n || !n->parent) return 0;
+    Node* p = n->parent;
+    while (p && p->type != NodeType::Element && p->parent) p = p->parent;
+    return intern(p);
+}
+
+int32_t nat_child_count(wasm_exec_env_t, int32_t h) {
+    Node* n = node_for(h);
+    if (!n) return 0;
+    int count = 0;
+    for (const auto& c : n->children)
+        if (c->type == NodeType::Element) ++count;
+    return count;
+}
+
+int32_t nat_child(wasm_exec_env_t, int32_t h, int32_t index) {
+    Node* n = node_for(h);
+    if (!n || index < 0) return 0;
+    int seen = 0;
+    for (const auto& c : n->children) {
+        if (c->type != NodeType::Element) continue;
+        if (seen++ == index) return intern(c.get());
+    }
+    return 0;
+}
+
+int32_t nat_create(wasm_exec_env_t, int32_t parent_h, char* tag) {
+    if (!g_host || !tag) return 0;
+    auto node = std::make_unique<Node>();
+    node->type = NodeType::Element;
+    node->tag = tag;
+    Node* raw = node.get();
+    g_host->detached.push_back(std::move(node));
+    (void)parent_h;
+    return intern(raw);
+}
+
+int32_t nat_append(wasm_exec_env_t, int32_t parent_h, int32_t child_h) {
+    Node* p = node_for(parent_h);
+    Node* c = node_for(child_h);
+    if (!p || !c || p == c) return 0;
+    attach(p, c);
+    return 1;
+}
+
+void nat_remove(wasm_exec_env_t, int32_t h) {
+    Node* n = node_for(h);
+    if (!n || !n->parent) return;
+    std::function<void(Node*)> detach_from = [&](Node* p) {
+        for (auto it = p->children.begin(); it != p->children.end(); ++it) {
+            if (it->get() == n) {
+                std::unique_ptr<Node> owned = std::move(*it);
+                p->children.erase(it);
+                owned->parent = nullptr;
+                g_host->detached.push_back(std::move(owned));
+                return;
+            }
+            detach_from(it->get());
+        }
+    };
+    detach_from(n->parent);
+}
+
+int32_t nat_has_attr(wasm_exec_env_t, int32_t h, char* key) {
+    Node* n = node_for(h);
+    if (!n || !key) return 0;
+    for (const auto& a : n->attrs)
+        if (a.first == key) return 1;
+    return 0;
+}
+
+int32_t nat_get_attr(wasm_exec_env_t, int32_t h, char* key, char* buf, int32_t max) {
+    Node* n = node_for(h);
+    return copy_out(n && key ? n->get_attr(key) : std::string(), buf, max);
+}
+
+void nat_set_attr(wasm_exec_env_t, int32_t h, char* key, char* val) {
+    Node* n = node_for(h);
+    if (!n || !key) return;
+    const char* value = val ? val : "";
+    if (std::strcmp(key, "class") == 0 || true) {
+        for (auto& a : n->attrs) {
+            if (a.first == key) {
+                a.second = value;
+                return;
+            }
+        }
+        n->attrs.emplace_back(key, value);
+    }
+}
+
+int32_t nat_get_text(wasm_exec_env_t, int32_t h, char* buf, int32_t max) {
+    Node* n = node_for(h);
     return copy_out(n ? text_of(n) : std::string(), buf, max);
 }
 
-void nat_set_html(wasm_exec_env_t, char* sel, char* html) {
-    Node* n = lookup(sel);
+void nat_set_text(wasm_exec_env_t, int32_t h, char* val) {
+    Node* n = node_for(h);
+    if (!n) return;
+    n->children.clear();
+    auto t = std::make_unique<Node>();
+    t->type = NodeType::Text;
+    t->text = val ? val : "";
+    t->parent = n;
+    n->children.push_back(std::move(t));
+}
+
+void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
+    Node* n = node_for(h);
     if (!n || !html) return;
     auto parsed = parse_html(html);
     Node* frag = body_of(parsed.get());
@@ -165,32 +323,92 @@ void nat_set_html(wasm_exec_env_t, char* sel, char* html) {
     moved.swap(frag->children);
     n->children.clear();
     for (auto& child : moved) {
-        if (child->type == NodeType::Text && child->text.empty()) continue;
-        child->parent = n;
-        n->children.push_back(std::move(child));
-    }
-}
-
-void nat_set_attr(wasm_exec_env_t, char* sel, char* key, char* val) {
-    Node* n = lookup(sel);
-    if (!n || !key || !val) return;
-    for (auto& a : n->attrs) {
-        if (a.first == key) {
-            a.second = val;
-            return;
+        if (child->type == NodeType::Element) {
+            child->parent = n;
+            n->children.push_back(std::move(child));
+        } else if (child->type == NodeType::Text && !child->text.empty()) {
+            child->parent = n;
+            n->children.push_back(std::move(child));
         }
     }
-    n->attrs.emplace_back(key, val);
 }
 
-int32_t nat_get_attr(wasm_exec_env_t, char* sel, char* key, char* buf, int32_t max) {
-    Node* n = lookup(sel);
-    return copy_out(n && key ? n->get_attr(key) : std::string(), buf, max);
-}
-
-void nat_set_style(wasm_exec_env_t, char* sel, char* prop, char* val) {
-    Node* n = lookup(sel);
+void nat_set_style(wasm_exec_env_t, int32_t h, char* prop, char* val) {
+    Node* n = node_for(h);
     if (n && prop && val) n->style_override[prop] = val;
+}
+
+int32_t nat_get_style(wasm_exec_env_t, int32_t h, char* prop, char* buf, int32_t max) {
+    Node* n = node_for(h);
+    if (!n || !prop) return copy_out("", buf, max);
+    auto it = n->computed_style.find(prop);
+    if (it != n->computed_style.end()) return copy_out(it->second, buf, max);
+    auto ov = n->style_override.find(prop);
+    if (ov != n->style_override.end()) return copy_out(ov->second, buf, max);
+    return copy_out("", buf, max);
+}
+
+std::string guest_error() {
+    if (!g_host || !g_host->inst) return "no js engine";
+    uint32_t addr = 0;
+    uint32_t len = 0;
+    std::string e;
+    if (!g_host->inst->call("malloc", {4096}, addr, e) || !addr) return "js error";
+    std::string out;
+    if (g_host->inst->call("nw_js_last_error", {addr, 4096}, len, e) && len < 4096) {
+        if (const char* p = static_cast<const char*>(g_host->inst->mem_ptr(addr))) out.assign(p, len);
+    }
+    uint32_t ignored = 0;
+    g_host->inst->call("free", {addr}, ignored, e);
+    return out;
+}
+
+bool eval_classic(const std::string& code, const std::string& label) {
+    if (!g_host || !g_host->inst) return false;
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_host->inst->call_with_strings("nw_js_eval", code, label, rc, err)) {
+        g_host->logs += "eval failed: " + err + "\n";
+        ++g_host->errors;
+        return false;
+    }
+    if (rc == 0) return true;
+    g_host->logs += "script error (" + label + "): " + guest_error() + "\n";
+    ++g_host->errors;
+    return false;
+}
+
+bool eval_module(const std::string& code, const std::string& label) {
+    if (!g_host || !g_host->inst) return false;
+    if (!g_host->inst->has_function("nw_js_eval_module")) {
+        g_host->logs += "module support missing from js engine build\n";
+        ++g_host->errors;
+        return false;
+    }
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_host->inst->call_with_strings("nw_js_eval_module", code, label, rc, err)) {
+        g_host->logs += "module eval failed: " + err + "\n";
+        ++g_host->errors;
+        return false;
+    }
+    if (rc == 0) return true;
+    g_host->logs += "module error (" + label + "): " + guest_error() + "\n";
+    ++g_host->errors;
+    return false;
+}
+
+// Script element inserted by page code (webpack chunk loading, analytics, ...).
+int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module) {
+    if (!g_host || !url) return -1;
+    std::string body;
+    std::string err;
+    if (!fetch_url(url, body, err)) {
+        g_host->logs += std::string("fetch failed ") + url + ": " + err + "\n";
+        return -1;
+    }
+    const bool ok = is_module ? eval_module(body, url) : eval_classic(body, url);
+    return ok ? 0 : 1;
 }
 
 // Signature chars: '$' = NUL-terminated string arg, '*' = buffer, '~' = its
@@ -198,12 +416,25 @@ void nat_set_style(wasm_exec_env_t, char* sel, char* prop, char* val) {
 NativeSymbol kSymbols[] = {
     {"nw_log", reinterpret_cast<void*>(nat_log), "($)", nullptr},
     {"nw_base_url", reinterpret_cast<void*>(nat_base_url), "(*~)i", nullptr},
-    {"nw_set_text", reinterpret_cast<void*>(nat_set_text), "($$)", nullptr},
-    {"nw_get_text", reinterpret_cast<void*>(nat_get_text), "($*~)i", nullptr},
-    {"nw_set_html", reinterpret_cast<void*>(nat_set_html), "($$)", nullptr},
-    {"nw_set_attr", reinterpret_cast<void*>(nat_set_attr), "($$$)", nullptr},
-    {"nw_get_attr", reinterpret_cast<void*>(nat_get_attr), "($$*~)i", nullptr},
-    {"nw_set_style", reinterpret_cast<void*>(nat_set_style), "($$$)", nullptr},
+    {"nw_fetch", reinterpret_cast<void*>(nat_fetch), "($*~)i", nullptr},
+    {"nw_query_count", reinterpret_cast<void*>(nat_query_count), "($)i", nullptr},
+    {"nw_query_at", reinterpret_cast<void*>(nat_query_at), "($i)i", nullptr},
+    {"nw_tag", reinterpret_cast<void*>(nat_tag), "(i*~)i", nullptr},
+    {"nw_parent", reinterpret_cast<void*>(nat_parent), "(i)i", nullptr},
+    {"nw_child_count", reinterpret_cast<void*>(nat_child_count), "(i)i", nullptr},
+    {"nw_child", reinterpret_cast<void*>(nat_child), "(ii)i", nullptr},
+    {"nw_create", reinterpret_cast<void*>(nat_create), "(i$)i", nullptr},
+    {"nw_append", reinterpret_cast<void*>(nat_append), "(ii)i", nullptr},
+    {"nw_remove", reinterpret_cast<void*>(nat_remove), "(i)", nullptr},
+    {"nw_has_attr", reinterpret_cast<void*>(nat_has_attr), "(i$)i", nullptr},
+    {"nw_attr", reinterpret_cast<void*>(nat_get_attr), "(i$*~)i", nullptr},
+    {"nw_attr_set", reinterpret_cast<void*>(nat_set_attr), "(i$$)", nullptr},
+    {"nw_text", reinterpret_cast<void*>(nat_get_text), "(i*~)i", nullptr},
+    {"nw_text_set", reinterpret_cast<void*>(nat_set_text), "(i$)", nullptr},
+    {"nw_html_set", reinterpret_cast<void*>(nat_set_html), "(i$)", nullptr},
+    {"nw_style_set", reinterpret_cast<void*>(nat_set_style), "(i$$)", nullptr},
+    {"nw_style_get", reinterpret_cast<void*>(nat_get_style), "(i$*~)i", nullptr},
+    {"nw_run_script", reinterpret_cast<void*>(nat_run_script), "($i)i", nullptr},
 };
 
 bool register_natives(std::string& err) {
@@ -275,6 +506,20 @@ void trace(const char* what) {
     if (on) std::fprintf(stderr, "[js-trace] %s\n", what);
 }
 
+// type="" / text/javascript is classic; "module" is ESM; anything else
+// (speculationrules, application/json, ...) is data, not code.
+enum class ScriptKind { Classic, Module, Data };
+
+ScriptKind script_kind(const std::string& type_raw) {
+    std::string type;
+    for (char c : type_raw) type.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (type.empty()) return ScriptKind::Classic;
+    if (type.find("module") != std::string::npos) return ScriptKind::Module;
+    if (type.find("javascript") != std::string::npos || type.find("ecmascript") != std::string::npos)
+        return ScriptKind::Classic;
+    return ScriptKind::Data;
+}
+
 }  // namespace
 
 bool run_js_file(const std::string& path, const std::string& engine_wasm, std::string& out,
@@ -305,6 +550,7 @@ bool run_js_file(const std::string& path, const std::string& engine_wasm, std::s
     }
 
     Host host;
+    host.inst = inst.get();
     g_host = &host;
     std::string label = path;
     const size_t slash = label.find_last_of('/');
@@ -363,51 +609,69 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     Host host;
     host.doc = doc;
     host.base_url = base_url;
+    host.inst = inst.get();
     g_host = &host;
+    intern(doc);
 
     eval_in_guest(inst.get(), kDomShim, "<nordwind-shim>", err);
 
-    for (Node* script : scripts) {
-        const std::string type = script->get_attr("type");
-        if (!js_type_is_classic(type)) continue;
+    std::vector<Node*> initial = scripts;
+    for (Node* script : initial) {
+        const ScriptKind kind = script_kind(script->get_attr("type"));
+        if (kind == ScriptKind::Data) continue;
 
         std::string code = text_of(script);
         const std::string src = script->get_attr("src");
+        std::string label = "<inline>";
         if (!src.empty()) {
             const std::string url = url_join(base_url, src);
+            label = src;
             std::string body;
             std::string fetch_err;
             if (!url.empty() && url.rfind("http", 0) == 0 && fetch_url(url, body, fetch_err)) {
                 code = body;
-            } else if (!code.empty()) {
-                // keep inline fallback
-            } else {
+            } else if (code.empty()) {
                 ++report.scripts_failed;
-                if (report.first_error.empty()) {
-                    report.first_error = "fetch " + url + ": " + fetch_err;
-                }
+                if (report.first_error.empty()) report.first_error = "fetch " + url + ": " + fetch_err;
+                std::fprintf(stderr, "nordwind: script fetch failed (%s): %s\n", url.c_str(),
+                             fetch_err.c_str());
                 continue;
             }
+            label = url;
         }
         if (code.empty()) continue;
 
-        err.clear();
-        if (eval_in_guest(inst.get(), code, src.empty() ? "<inline>" : src, err)) {
+        const size_t before = host.logs.size();
+        const int before_err = host.errors;
+        const bool ok = kind == ScriptKind::Module ? eval_module(code, label) : eval_classic(code, label);
+        // Only an error counter counts as a failure: console.log output grows
+        // `logs` too, and a script that merely prints is not a failed script.
+        const bool threw = host.errors != before_err;
+        if (ok && !threw) {
             ++report.scripts_run;
         } else {
             ++report.scripts_failed;
-            if (report.first_error.empty()) report.first_error = err;
-            std::fprintf(stderr, "nordwind: script error (%s): %s\n",
-                         src.empty() ? "inline" : src.c_str(), err.c_str());
+            if (report.first_error.empty()) report.first_error = host.logs.substr(before);
+            std::string detail = host.logs.substr(before);
+            if (detail.size() > 1200) detail = detail.substr(detail.size() - 1200);
+            std::fprintf(stderr, "nordwind: script error (%s): %s\n", label.c_str(), detail.c_str());
         }
+    }
+
+    // Page code schedules work from timers and promise jobs; drain them so the
+    // DOM it builds is present when layout runs.
+    for (int i = 0; i < 4; ++i) {
+        uint32_t rc = 0;
+        std::string terr;
+        if (!inst->call_with_strings("nw_js_eval", "typeof __nw_run_timers === 'function' && __nw_run_timers()",
+                                     "<timers>", rc, terr))
+            break;
+        if (!host.logs.empty() && host.logs.size() > 4000000) break;
     }
 
     std::vector<Node*> styles;
     collect_styles(doc, styles);
-    if (!styles.empty()) {
-        std::fprintf(stderr, "nordwind: %zu <style> element(s) present after scripts\n",
-                     styles.size());
-    }
+    (void)styles;
 
     g_host = nullptr;
     return report;

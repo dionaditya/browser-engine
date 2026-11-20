@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>float</title>
+<style>
+  body { margin: 0; font-family: serif; font-size: 16px; color: #111; padding: 24px; }
+  .thumb { float: left; width: 180px; height: 140px; background: #9ab; margin: 0 16px 8px 0; }
+  p { margin: 0 0 12px 0; }
+  .clear { clear: both; background: #eee; padding: 8px; }
+</style></head>
+<body>
+  <div class="thumb"></div>
+  <p>Text beside a left float should wrap into the narrow column to the right
+     of the box, then return to full width once the paragraph passes the float's
+     bottom edge.</p>
+  <p>A second paragraph also wraps while the float is still in flow.</p>
+  <div class="clear">Cleared block below everything.</div>
+</body></html>

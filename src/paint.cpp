@@ -1,5 +1,7 @@
 #include "paint.h"
 
+#include "css_color.h"
+
 #include "text.h"
 
 #include "image.h"
@@ -10,6 +12,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -18,16 +23,9 @@ namespace nordwind {
 namespace {
 
 struct Rgb {
-    double r = 0, g = 0, b = 0;
+    double r = 0, g = 0, b = 0, a = 1;
     bool ok = false;
 };
-
-int hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
 
 std::string lowered(const std::string& s) {
     std::string out;
@@ -43,62 +41,320 @@ std::string trimmed(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// Supports #rgb, #rrggbb and a small set of keywords. Enough for the samples;
-// a full CSS colour parser is not part of P6.
+// Every CSS colour syntax goes through the shared parser: hex, rgb()/hsl(),
+// lab()/lch(), oklab()/oklch(), color(), color-mix(), light-dark() and the full
+// named-colour table. Bootstrap 6's palette is built on oklch() and
+// light-dark(), so a hex-only parser would paint the whole site wrong.
 Rgb parse_color(const std::string& raw) {
     Rgb c;
+    double r = 0, g = 0, b = 0, a = 1;
     const std::string s = lowered(trimmed(raw));
-    if (s.empty() || s == "transparent") return c;
-
-    if (s[0] == '#') {
-        const std::string hex = s.substr(1);
-        if (hex.size() == 3) {
-            int v[3];
-            for (int i = 0; i < 3; ++i) {
-                const int h = hexval(hex[i]);
-                if (h < 0) return c;
-                v[i] = h * 17;
-            }
-            c.r = v[0] / 255.0;
-            c.g = v[1] / 255.0;
-            c.b = v[2] / 255.0;
-            c.ok = true;
-            return c;
-        }
-        if (hex.size() == 6) {
-            const int r0 = hexval(hex[0]), r1 = hexval(hex[1]);
-            const int g0 = hexval(hex[2]), g1 = hexval(hex[3]);
-            const int b0 = hexval(hex[4]), b1 = hexval(hex[5]);
-            if (r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0) return c;
-            c.r = (r0 * 16 + r1) / 255.0;
-            c.g = (g0 * 16 + g1) / 255.0;
-            c.b = (b0 * 16 + b1) / 255.0;
-            c.ok = true;
-            return c;
-        }
-        return c;
-    }
-
-    static const std::map<std::string, Rgb> kNames = {
-        {"black", {0.0, 0.0, 0.0, true}},
-        {"white", {1.0, 1.0, 1.0, true}},
-        {"red", {1.0, 0.0, 0.0, true}},
-        {"green", {0.0, 0.5, 0.0, true}},
-        {"blue", {0.0, 0.0, 1.0, true}},
-        {"gray", {0.5, 0.5, 0.5, true}},
-        {"grey", {0.5, 0.5, 0.5, true}},
-        {"silver", {0.75, 0.75, 0.75, true}},
-        {"navy", {0.0, 0.0, 0.5, true}},
-        {"teal", {0.0, 0.5, 0.5, true}},
-        {"orange", {1.0, 0.65, 0.0, true}},
-    };
-    auto it = kNames.find(s);
-    if (it != kNames.end()) return it->second;
+    if (s.empty()) return c;
+    if (s == "currentcolor") return c;  // caller substitutes the inherited colour
+    if (!css_color(s, r, g, b, a)) return c;
+    c.r = r;
+    c.g = g;
+    c.b = b;
+    c.a = a;
+    c.ok = true;
     return c;
 }
 
 void set_source_color(cairo_t* cr, const Rgb& c) {
-    cairo_set_source_rgb(cr, c.r, c.g, c.b);
+    cairo_set_source_rgba(cr, c.r, c.g, c.b, c.a);
+}
+
+
+double num(const std::string& s) {
+    if (s.empty()) return 0.0;
+    return std::strtod(s.c_str(), nullptr);
+}
+
+// A colour string where "currentColor" (and an empty value) means the box's own
+// computed `color`, which is what CSS resolves it against.
+Rgb resolve_color(const std::string& value, const Box* box) {
+    const std::string v = trimmed(value);
+    if (v.empty() || lowered(v) == "currentcolor") {
+        return box ? parse_color(box->style.color) : Rgb{};
+    }
+    return parse_color(v);
+}
+
+// CSS border-radius: mitered rounded rectangle. Only the first (all-corner)
+// value is honoured; that covers the pills, cards and inputs on real sites.
+double corner_radius(const Box* box) {
+    if (box->style.border_radius.empty() || box->style.border_radius == "0") return 0.0;
+    const double pct_hint = box->style.border_radius.find('%') != std::string::npos;
+    double r = num(box->style.border_radius);
+    if (pct_hint) r = r / 100.0 * std::min(box->width, box->height);
+    return std::max(0.0, std::min(r, std::min(box->width, box->height) / 2.0));
+}
+
+void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
+    if (r <= 0.5) {
+        cairo_rectangle(cr, x, y, w, h);
+        return;
+    }
+    const double deg = M_PI / 180.0;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -90 * deg, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, 90 * deg);
+    cairo_arc(cr, x + r, y + h - r, r, 90 * deg, 180 * deg);
+    cairo_arc(cr, x + r, y + r, r, 180 * deg, 270 * deg);
+    cairo_close_path(cr);
+}
+
+// ---- gradients ------------------------------------------------------------
+
+std::vector<std::string> split_top_commas(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    int depth = 0;
+    for (char c : s) {
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        if (c == ',' && depth == 0) {
+            out.push_back(trimmed(cur));
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!trimmed(cur).empty()) out.push_back(trimmed(cur));
+    return out;
+}
+
+struct Stop {
+    double offset = -1;
+    Rgb color;
+};
+
+// Splits "color 30%" into a colour and an optional position. Colour functions
+// like color-mix() carry their own commas and percentages, so the position is
+// only taken when the value ends with a bare `<number>%` or `<number>px` token.
+Stop parse_stop(const std::string& text, double basis = 1.0) {
+    Stop s;
+    std::string color_text = trimmed(text);
+    const size_t space = color_text.find_last_of(" \t");
+    if (space != std::string::npos) {
+        std::string tail = color_text.substr(space + 1);
+        double scale = 0.0;
+        size_t unit_len = 0;
+        if (!tail.empty() && tail.back() == '%') { scale = 0.01; unit_len = 1; }
+        else if (tail.size() > 2 && tail.compare(tail.size() - 2, 2, "px") == 0) { scale = 1.0 / basis; unit_len = 2; }
+        if (scale > 0.0) {
+            tail.resize(tail.size() - unit_len);
+            char* end = nullptr;
+            const double v = std::strtod(tail.c_str(), &end);
+            if (end && end != tail.c_str() && *end == '\0') {
+                s.offset = std::min(1.0, std::max(0.0, v * scale));
+                color_text = trimmed(color_text.substr(0, space));
+            }
+        }
+    }
+    s.color = parse_color(color_text);
+    return s;
+}
+
+// CSS angles: 0deg points up, 90deg right. Returns the gradient line's
+// endpoints across the box.
+void gradient_line(const Box* box, double deg, double& x0, double& y0, double& x1, double& y1) {
+    const double rad = (deg - 90.0) * M_PI / 180.0;
+    const double cx = box->x + box->width / 2.0;
+    const double cy = box->y + box->height / 2.0;
+    const double half = std::fabs(box->width * std::cos(rad)) + std::fabs(box->height * std::sin(rad));
+    const double dx = std::cos(rad) * half / 2.0;
+    const double dy = std::sin(rad) * half / 2.0;
+    x0 = cx - dx;
+    y0 = cy - dy;
+    x1 = cx + dx;
+    y1 = cy + dy;
+}
+
+// `<position>` for radial gradients: `at left top`, `at 20% 30%`, `at center`.
+// Returns fractional coordinates relative to the box (0 = left/top).
+void parse_position(const std::string& text, double w, double h, double& fx, double& fy) {
+    fx = 0.5;
+    fy = 0.5;
+    std::vector<std::string> toks;
+    std::string cur;
+    for (char c : text) {
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!cur.empty()) toks.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!cur.empty()) toks.push_back(cur);
+
+    // Resolve one position token to a fraction of w/h. `ok` is false for
+    // keywords that do not belong to the requested axis.
+    auto resolve = [&](const std::string& t, bool horizontal, double& out) -> bool {
+        if (t == "left" || t == "top") { out = 0.0; return true; }
+        if (t == "right" || t == "bottom") { out = 1.0; return true; }
+        if (t == "center") { out = 0.5; return true; }
+        const double dim = horizontal ? w : h;
+        if (dim <= 0) return false;
+        if (!t.empty() && t.back() == '%') {
+            char* end = nullptr;
+            const double v = std::strtod(t.c_str(), &end);
+            if (end && *end == '%') { out = v / 100.0; return true; }
+            return false;
+        }
+        // A bare number is a length in px: "at 0 0", "at 20px 30%".
+        std::string num = t;
+        if (num.size() > 2 && num.compare(num.size() - 2, 2, "px") == 0) num.resize(num.size() - 2);
+        char* end = nullptr;
+        const double v = std::strtod(num.c_str(), &end);
+        if (end && end != num.c_str() && *end == '\0') { out = v / dim; return true; }
+        return false;
+    };
+
+    if (toks.empty()) return;
+    auto y_keyword = [](const std::string& t) { return t == "top" || t == "bottom"; };
+    if (toks.size() == 1) {
+        double v = 0;
+        if (y_keyword(toks[0])) { if (resolve(toks[0], false, v)) fy = v; }
+        else if (resolve(toks[0], true, v)) fx = v;
+        return;
+    }
+    // Two values. CSS allows the vertical keyword first ("top center").
+    std::string a = toks[0], b = toks[1];
+    if (y_keyword(a) && (b == "left" || b == "right" || b == "center")) std::swap(a, b);
+    double v = 0;
+    if (resolve(a, true, v)) fx = v;
+    if (resolve(b, false, v)) fy = v;
+}
+
+bool is_color_token(const std::string& t) {
+    return parse_color(t).ok;
+}
+
+bool paint_gradient(cairo_t* cr, const Box* box, const std::string& raw) {
+    if (box->width <= 0 || box->height <= 0) return false;
+    const std::string css = lowered(raw);
+    const size_t open = css.find('(');
+    if (open == std::string::npos) return false;
+    const std::string fn = trimmed(css.substr(0, open));
+    const size_t close = css.rfind(')');
+    const std::string body = css.substr(open + 1, close == std::string::npos ? std::string::npos : close - open - 1);
+    std::vector<std::string> parts = split_top_commas(body);
+    if (getenv("NW_DEBUG_BG")) fprintf(stderr, "    fn=%s parts=%zu bodylen=%zu lastchar=%c\n", fn.c_str(), parts.size(), body.size(), body.empty()?'?':body.back());
+    if (parts.size() < 2) return false;
+
+    const bool repeating = fn.rfind("repeating-", 0) == 0;
+    const bool radial = fn.find("radial") != std::string::npos;
+    const bool conic = fn.find("conic") != std::string::npos;
+
+    double deg = 180.0;  // default `to bottom`
+    size_t first_stop = 0;
+    const std::string head = lowered(trimmed(parts[0]));
+    double fx = 0.5, fy = 0.5;      // radial centre
+    double rx = -1, ry = -1;        // radial radii in px (-1 = farthest-corner)
+    if (head.rfind("to ", 0) == 0) {
+        const std::string dir = head.substr(3);
+        if (dir.find("right") != std::string::npos) deg = 90.0;
+        else if (dir.find("left") != std::string::npos) deg = 270.0;
+        else if (dir.find("top") != std::string::npos) deg = dir.find("left") != std::string::npos ? 225.0 : (dir.find("right") != std::string::npos ? 315.0 : 0.0);
+        else deg = dir.find("left") != std::string::npos ? 135.0 : (dir.find("right") != std::string::npos ? 45.0 : 180.0);
+        first_stop = 1;
+    } else if (!head.empty() && head.find("deg") != std::string::npos) {
+        char* end = nullptr;
+        deg = std::strtod(head.c_str(), &end);
+        first_stop = 1;
+    } else if (!head.empty() && head.find("turn") != std::string::npos) {
+        deg = std::strtod(head.c_str(), nullptr) * 360.0;
+        first_stop = 1;
+    } else if (!head.empty() && head.find("grad") != std::string::npos) {
+        deg = std::strtod(head.c_str(), nullptr) * 0.9;
+        first_stop = 1;
+    } else if (!head.empty() && head.find("rad") != std::string::npos) {
+        deg = std::strtod(head.c_str(), nullptr) * 180.0 / M_PI;
+        first_stop = 1;
+    } else if (radial && !is_color_token(head)) {
+        // `ellipse at top left`, `circle closest-side at 20% 30%`, `at 10% 40%`
+        first_stop = 1;
+        const size_t at = head.find(" at ");
+        const std::string shape = at == std::string::npos ? head : trimmed(head.substr(0, at));
+        if (at != std::string::npos) parse_position(trimmed(head.substr(at + 4)), box->width, box->height, fx, fy);
+        const bool circle = shape.find("circle") != std::string::npos;
+        if (shape.find("closest-side") != std::string::npos) {
+            rx = std::min(fx, 1.0 - fx) * box->width;
+            ry = std::min(fy, 1.0 - fy) * box->height;
+        } else if (shape.find("farthest-side") != std::string::npos) {
+            rx = std::max(fx, 1.0 - fx) * box->width;
+            ry = std::max(fy, 1.0 - fy) * box->height;
+        }
+        if (circle) {
+            const double r = std::max(rx > 0 ? rx : std::max(fx, 1.0 - fx) * box->width,
+                                      ry > 0 ? ry : std::max(fy, 1.0 - fy) * box->height);
+            rx = ry = r;
+        }
+    } else if (!head.empty() && is_color_token(head) == false && head.back() == ')') {
+        first_stop = 1;
+    }
+    if (conic) return false;  // not implemented; the layer is skipped, not fatal
+
+    std::vector<Stop> stops;
+    for (size_t i = first_stop; i < parts.size(); ++i) {
+        Stop s = parse_stop(parts[i]);
+        if (getenv("NW_DEBUG_BG"))
+            fprintf(stderr, "  stop[%zu] ok=%d off=%.2f rgba=%.3f,%.3f,%.3f,%.3f '%s'\n", i, s.color.ok, s.offset,
+                s.color.r, s.color.g, s.color.b, s.color.a, parts[i].substr(0, 60).c_str());
+        if (s.color.ok) stops.push_back(s);
+    }
+    if (stops.empty()) { if (getenv("NW_DEBUG_BG")) fprintf(stderr, "  -> no stops\n"); return false; }
+
+    // Fill in missing offsets: first 0, last 1, the rest evenly spaced.
+    if (stops.front().offset < 0) stops.front().offset = 0.0;
+    if (stops.back().offset < 0) stops.back().offset = 1.0;
+    for (size_t i = 0; i < stops.size(); ++i) {
+        if (stops[i].offset >= 0) continue;
+        size_t next = i + 1;
+        while (next < stops.size() && stops[next].offset < 0) ++next;
+        const double lo = stops[i - 1].offset;
+        const double hi = next < stops.size() ? stops[next].offset : 1.0;
+        const double step = (hi - lo) / static_cast<double>(next - i + 1);
+        for (size_t k = i; k < next; ++k) stops[k].offset = lo + step * static_cast<double>(k - i + 1);
+    }
+
+    cairo_pattern_t* pattern = nullptr;
+    if (radial) {
+        const double cx = box->x + fx * box->width;
+        const double cy = box->y + fy * box->height;
+        // CSS default is `farthest-corner`; an ellipse spanning the box is the
+        // closest cheap approximation and matches how gradients are authored.
+        if (rx <= 0) rx = std::max(fx, 1.0 - fx) * box->width;
+        if (ry <= 0) ry = std::max(fy, 1.0 - fy) * box->height;
+        rx = std::max(1.0, rx);
+        ry = std::max(1.0, ry);
+        if (getenv("NW_DEBUG_BG"))
+            fprintf(stderr, "  radial fx=%.3f fy=%.3f rx=%.1f ry=%.1f c=%.1f,%.1f\n", fx, fy, rx, ry, cx, cy);
+        pattern = cairo_pattern_create_radial(0, 0, 0, 0, 0, 1);
+        cairo_matrix_t m;
+        cairo_matrix_init(&m, 1.0 / rx, 0, 0, 1.0 / ry, -cx / rx, -cy / ry);
+        cairo_pattern_set_matrix(pattern, &m);
+    } else {
+        double x0, y0, x1, y1;
+        gradient_line(box, deg, x0, y0, x1, y1);
+        pattern = cairo_pattern_create_linear(x0, y0, x1, y1);
+    }
+    if (repeating) cairo_pattern_set_extend(pattern, CAIRO_EXTEND_REPEAT);
+    for (const Stop& s : stops) {
+        cairo_pattern_add_color_stop_rgba(pattern, s.offset, s.color.r, s.color.g, s.color.b, s.color.a);
+    }
+    if (getenv("NW_DEBUG_BG"))
+        fprintf(stderr, "  paint %s box=%.0f,%.0f %.0fx%.0f stops=%zu radial=%d deg=%.0f\n",
+                fn.c_str(), box->x, box->y, box->width, box->height, stops.size(), (int)radial, deg);
+    cairo_save(cr);
+    rounded_rect(cr, box->x, box->y, box->width, box->height, corner_radius(box));
+    cairo_clip(cr);
+    cairo_set_source(cr, pattern);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_pattern_destroy(pattern);
+    return true;
 }
 
 // One cairo font face per FreeType face; caches the wrapper, not the FT data.
@@ -173,35 +429,304 @@ void paint_image(cairo_t* cr, const Box* box) {
     cairo_surface_destroy(surf);
 }
 
+// --- inline <svg> -------------------------------------------------------
+// Path data is replayed into cairo's path, scaled from the element's viewBox
+// into the box, so the Bootstrap logo and the navbar/chevron icons render as
+// vectors instead of vanishing (they used to paint nothing at all).
+struct PathParser {
+    const char* s;
+    const char* end;
+    double cur[2] = {0, 0};
+    double start[2] = {0, 0};
+    double last_ctrl[2] = {0, 0};
+    char last_cmd = 0;
+};
+
+static bool num_at(PathParser& p, double* out) {
+    while (p.s < p.end && (std::isspace((unsigned char)*p.s) || *p.s == ',')) ++p.s;
+    if (p.s >= p.end) return false;
+    char* e = nullptr;
+    const double v = std::strtod(p.s, &e);
+    if (e == p.s) return false;
+    p.s = e;
+    *out = v;
+    return true;
+}
+
+static void svg_path_to_cairo(cairo_t* cr, const std::string& d) {
+    PathParser p{d.c_str(), d.c_str() + d.size()};
+    cairo_new_path(cr);
+    bool open = false;
+    while (p.s < p.end) {
+        while (p.s < p.end && (std::isspace((unsigned char)*p.s) || *p.s == ',')) ++p.s;
+        if (p.s >= p.end) break;
+        char cmd = *p.s;
+        if (std::isalpha((unsigned char)cmd)) {
+            ++p.s;
+            if (cmd == 'Z' || cmd == 'z') {
+                if (open) cairo_close_path(cr);
+                p.cur[0] = p.start[0];
+                p.cur[1] = p.start[1];
+                p.last_cmd = cmd;
+                continue;
+            }
+        } else {
+            cmd = p.last_cmd;
+            if (cmd == 'M') cmd = 'L';
+            else if (cmd == 'm') cmd = 'l';
+        }
+        const bool rel = std::islower((unsigned char)cmd) != 0;
+        const char up = (char)std::toupper((unsigned char)cmd);
+        double a[8];
+        auto take = [&](int n) {
+            for (int i = 0; i < n; ++i)
+                if (!num_at(p, &a[i])) return false;
+            return true;
+        };
+        auto abs_x = [&](double v) { return rel ? p.cur[0] + v : v; };
+        auto abs_y = [&](double v) { return rel ? p.cur[1] + v : v; };
+        if (up == 'M' || up == 'L' || up == 'T') {
+            if (!take(up == 'T' ? 0 : 2)) break;
+            double x = p.cur[0], y = p.cur[1];
+            if (up != 'T') { x = abs_x(a[0]); y = abs_y(a[1]); }
+            if (up == 'M' && !open) { cairo_move_to(cr, x, y); open = true; p.start[0] = x; p.start[1] = y; }
+            else if (up == 'T') { cairo_line_to(cr, x, y); }
+            else cairo_line_to(cr, x, y);
+            if (up == 'M') { p.start[0] = x; p.start[1] = y; }
+            p.cur[0] = x; p.cur[1] = y;
+        } else if (up == 'H') {
+            if (!take(1)) break;
+            const double x = abs_x(a[0]);
+            cairo_line_to(cr, x, p.cur[1]);
+            p.cur[0] = x;
+        } else if (up == 'V') {
+            if (!take(1)) break;
+            const double y = abs_y(a[0]);
+            cairo_line_to(cr, p.cur[0], y);
+            p.cur[1] = y;
+        } else if (up == 'C') {
+            if (!take(6)) break;
+            const double x1 = abs_x(a[0]), y1 = abs_y(a[1]);
+            const double x2 = abs_x(a[2]), y2 = abs_y(a[3]);
+            const double x = abs_x(a[4]), y = abs_y(a[5]);
+            cairo_curve_to(cr, x1, y1, x2, y2, x, y);
+            p.last_ctrl[0] = x2; p.last_ctrl[1] = y2;
+            p.cur[0] = x; p.cur[1] = y;
+        } else if (up == 'S') {
+            if (!take(4)) break;
+            const double x2 = abs_x(a[0]), y2 = abs_y(a[1]);
+            const double x = abs_x(a[2]), y = abs_y(a[3]);
+            const bool prev_c = p.last_cmd == 'C' || p.last_cmd == 'c' || p.last_cmd == 'S' || p.last_cmd == 's';
+            const double x1 = prev_c ? 2 * p.cur[0] - p.last_ctrl[0] : p.cur[0];
+            const double y1 = prev_c ? 2 * p.cur[1] - p.last_ctrl[1] : p.cur[1];
+            cairo_curve_to(cr, x1, y1, x2, y2, x, y);
+            p.last_ctrl[0] = x2; p.last_ctrl[1] = y2;
+            p.cur[0] = x; p.cur[1] = y;
+        } else if (up == 'Q') {
+            if (!take(4)) break;
+            const double x1 = abs_x(a[0]), y1 = abs_y(a[1]);
+            const double x = abs_x(a[2]), y = abs_y(a[3]);
+            // Quadratic -> cubic, so cairo never has to special-case it.
+            const double cx1 = p.cur[0] + 2.0 / 3.0 * (x1 - p.cur[0]);
+            const double cy1 = p.cur[1] + 2.0 / 3.0 * (y1 - p.cur[1]);
+            const double cx2 = x + 2.0 / 3.0 * (x1 - x);
+            const double cy2 = y + 2.0 / 3.0 * (y1 - y);
+            cairo_curve_to(cr, cx1, cy1, cx2, cy2, x, y);
+            p.last_ctrl[0] = x1; p.last_ctrl[1] = y1;
+            p.cur[0] = x; p.cur[1] = y;
+        } else if (up == 'A') {
+            if (!take(7)) break;
+            // Arcs are extremely rare in icon path data; a straight segment to
+            // the endpoint keeps the shape closed and recognisable.
+            const double x = abs_x(a[5]), y = abs_y(a[6]);
+            cairo_line_to(cr, x, y);
+            p.cur[0] = x; p.cur[1] = y;
+        } else {
+            break;   // unknown command: stop rather than loop forever
+        }
+        p.last_cmd = cmd;
+    }
+}
+
+static bool svg_viewbox(const Node* n, float* box_xywh) {
+    std::string vb = n->get_attr("viewBox");
+    if (vb.empty()) vb = n->get_attr("viewbox");
+    if (vb.empty()) return false;
+    float v[4] = {0, 0, 0, 0};
+    if (std::sscanf(vb.c_str(), "%f%*[ ,]%f%*[ ,]%f%*[ ,]%f", &v[0], &v[1], &v[2], &v[3]) != 4) return false;
+    if (v[2] <= 0 || v[3] <= 0) return false;
+    for (int i = 0; i < 4; ++i) box_xywh[i] = v[i];
+    return true;
+}
+
+// Draws the <path> elements under `parent` with the CTM already set up by the
+// caller, mapping (ox,oy)+scale(sx,sy) of the local user space onto the page.
+static void paint_svg_subtree(cairo_t* cr, const Node* parent, const Box* box,
+                              double ox, double oy, double sx, double sy, double vx, double vy,
+                              int depth);
+
+static void paint_svg_path(cairo_t* cr, const Node* path, const Box* box,
+                           double ox, double oy, double sx, double sy, double vx, double vy) {
+    const std::string d = path->get_attr("d");
+    if (d.empty()) return;
+    std::string fill = path->get_attr("fill");
+    if (fill.empty() || fill == "currentColor") fill = box->style.color;
+    const Rgb col = resolve_color(fill, box);
+    if (!col.ok || col.a <= 0) return;
+    cairo_save(cr);
+    cairo_translate(cr, ox, oy);
+    cairo_scale(cr, sx, sy);
+    cairo_translate(cr, -vx, -vy);
+    svg_path_to_cairo(cr, d);
+    cairo_set_fill_rule(cr, path->get_attr("fill-rule") == "evenodd" ? CAIRO_FILL_RULE_EVEN_ODD
+                                                                     : CAIRO_FILL_RULE_WINDING);
+    set_source_color(cr, col);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+static void paint_svg_subtree(cairo_t* cr, const Node* parent, const Box* box,
+                              double ox, double oy, double sx, double sy, double vx, double vy,
+                              int depth) {
+    if (depth > 6) return;
+    for (auto& c : parent->children) {
+        if (c->type != NodeType::Element) continue;
+        if (c->tag == "path") {
+            paint_svg_path(cr, c.get(), box, ox, oy, sx, sy, vx, vy);
+        } else if (c->tag == "g" || c->tag == "svg" || c->tag == "symbol") {
+            paint_svg_subtree(cr, c.get(), box, ox, oy, sx, sy, vx, vy, depth + 1);
+        }
+    }
+}
+
+void paint_svg(cairo_t* cr, const Box* box) {
+    if (!box->node || box->width <= 0 || box->height <= 0) return;
+    float vb[4] = {0, 0, 0, 0};
+    double vx = 0, vy = 0, vw = box->width, vh = box->height;
+    if (svg_viewbox(box->node, vb)) {
+        vx = vb[0]; vy = vb[1]; vw = vb[2]; vh = vb[3];
+    }
+    paint_svg_subtree(cr, box->node, box, box->x, box->y, box->width / vw, box->height / vh,
+                      vx, vy, 0);
+}
+
 void paint_box(cairo_t* cr, const Box* box) {
     if (!box) return;
 
-    if (!box->background.empty()) {
-        const Rgb bg = parse_color(box->background);
-        if (bg.ok) {
+    // `opacity` composites the whole element as one group, so overlapping
+    // children never double-darken. 1 is the overwhelmingly common case, so it
+    // stays on the fast path.
+    double opacity = 1.0;
+    if (!box->style.opacity.empty()) {
+        opacity = std::min(1.0, std::max(0.0, num(box->style.opacity)));
+    }
+    const bool grouped = opacity < 0.999;
+    cairo_save(cr);
+    if (grouped) cairo_push_group(cr);
+
+    const double radius = corner_radius(box);
+
+    if (!box->background.empty() || !box->background_image.empty() || radius > 0.5) {
+        // An empty background is transparent, NOT the element's text colour:
+        // resolve_color()'s currentColor fallback would otherwise flood every
+        // box that only has a background-image with opaque black text colour,
+        // hiding the gradient behind it.
+        const Rgb bg = box->background.empty() ? Rgb{} : resolve_color(box->background, box);
+        if (bg.ok && bg.a > 0) {
             set_source_color(cr, bg);
-            cairo_rectangle(cr, box->x, box->y, box->width, box->height);
+            rounded_rect(cr, box->x, box->y, box->width, box->height, radius);
             cairo_fill(cr);
         }
     }
 
-    if (!box->border_color.empty() && box->border_width > 0) {
-        const Rgb bc = parse_color(box->border_color == "currentColor" ? box->style.color
-                                                                      : box->border_color);
-        if (bc.ok) {
-            set_source_color(cr, bc);
-            cairo_set_line_width(cr, box->border_width);
-            const double inset = box->border_width / 2.0;
-            cairo_rectangle(cr, box->x + inset, box->y + inset,
-                            std::max(0.0f, box->width - box->border_width),
-                            std::max(0.0f, box->height - box->border_width));
-            cairo_stroke(cr);
+    // Background images stack: the FIRST layer is painted last (on top), so the
+    // list is walked backwards. Multiple layers are how hero sections compose
+    // several translucent radial glows over a base linear gradient.
+    if (!box->background_image.empty()) {
+        if (getenv("NW_DEBUG_BG"))
+            fprintf(stderr, "BG <%s> %s | %s\n", box->node ? box->node->tag.c_str() : "?",
+                    box->node ? box->node->get_attr("class").c_str() : "",
+                    box->background_image.substr(0, 140).c_str());
+        const std::string img = lowered(box->background_image);
+        if (img.find("gradient(") != std::string::npos) {
+            std::vector<std::string> layers = split_top_commas(box->background_image);
+            for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+                if (getenv("NW_DEBUG_BG")) fprintf(stderr, "  layer n=%zu '%s'\n", layers.size(), it->substr(0,90).c_str());
+                if (lowered(*it).find("gradient(") == std::string::npos) continue;
+                paint_gradient(cr, box, *it);
+            }
         }
     }
 
+    // Borders. Each side is painted as its own trapezoid so asymmetric widths
+    // and colours (tabs, arrows, table rules) come out right; with all sides
+    // equal and a radius this is indistinguishable from a stroked rounded rect.
+    const double bt = std::max(0.0, num(box->style.border_top_width));
+    const double br = std::max(0.0, num(box->style.border_right_width));
+    const double bb = std::max(0.0, num(box->style.border_bottom_width));
+    const double bl = std::max(0.0, num(box->style.border_left_width));
+    const bool any_border = bt > 0 || br > 0 || bb > 0 || bl > 0;
+    if (any_border) {
+        const double x = box->x, y = box->y, w = box->width, h = box->height;
+        auto side = [&](const std::string& color, const std::string& style,
+                        const std::vector<std::pair<double, double>>& pts) {
+            if (style == "none" || style == "hidden") return;
+            const Rgb c = resolve_color(color, box);
+            if (!c.ok || c.a <= 0) return;
+            set_source_color(cr, c);
+            cairo_new_path(cr);
+            cairo_move_to(cr, pts[0].first, pts[0].second);
+            for (size_t i = 1; i < pts.size(); ++i) cairo_line_to(cr, pts[i].first, pts[i].second);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+        };
+        if (bt > 0) side(box->style.border_top_color, box->style.border_style,
+                         {{x, y}, {x + w, y}, {x + w - br, y + bt}, {x + bl, y + bt}});
+        if (br > 0) side(box->style.border_right_color, box->style.border_style,
+                         {{x + w, y}, {x + w, y + h}, {x + w - br, y + h - bb}, {x + w - br, y + bt}});
+        if (bb > 0) side(box->style.border_bottom_color, box->style.border_style,
+                         {{x, y + h}, {x + bl, y + h - bb}, {x + w - br, y + h - bb}, {x + w, y + h}});
+        if (bl > 0) side(box->style.border_left_color, box->style.border_style,
+                         {{x, y}, {x + bl, y + bt}, {x + bl, y + h - bb}, {x, y + h}});
+    }
+
     if (!box->image_url.empty()) paint_image(cr, box);
+    if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") paint_svg(cr, box);
     for (const TextBox& tb : box->textboxes) draw_text(cr, tb);
+
+    // text-decoration paints with the text's own colour, just under the baseline.
+    const std::string deco = lowered(box->style.text_decoration);
+    if (deco.find("underline") != std::string::npos) {
+        for (const TextBox& tb : box->textboxes) {
+            if (tb.text.empty()) continue;
+            const Rgb c = resolve_color(tb.color, box);
+            if (!c.ok) continue;
+            set_source_color(cr, c);
+            const double thickness = std::max(1.0, tb.font_size / 16.0);
+            const double y = tb.y + tb.line_height - thickness * 2.0;
+            cairo_rectangle(cr, tb.x, y, tb.advance > 0 ? tb.advance : tb.max_x - tb.x, thickness);
+            cairo_fill(cr);
+        }
+    } else if (deco.find("line-through") != std::string::npos) {
+        for (const TextBox& tb : box->textboxes) {
+            if (tb.text.empty()) continue;
+            const Rgb c = resolve_color(tb.color, box);
+            if (!c.ok) continue;
+            set_source_color(cr, c);
+            const double thickness = std::max(1.0, tb.font_size / 16.0);
+            const double y = tb.y + tb.line_height * 0.55;
+            cairo_rectangle(cr, tb.x, y, tb.advance > 0 ? tb.advance : tb.max_x - tb.x, thickness);
+            cairo_fill(cr);
+        }
+    }
+
     for (const Box* child : box->children) paint_box(cr, child);
+
+    if (grouped) {
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, opacity);
+    }
+    cairo_restore(cr);
 }
 
 }  // namespace

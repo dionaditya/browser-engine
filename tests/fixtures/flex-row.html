@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>flex row</title>
+<style>
+  body { margin: 0; font-family: serif; font-size: 16px; color: #111; }
+  .bar { display: flex; flex-direction: row; background: #eef1f5; padding: 12px 20px; }
+  .item { padding: 8px 12px; border: 1px solid #8899aa; margin-right: 10px; }
+  .grow { flex: 1; }
+  .main { display: flex; gap: 24px; padding: 16px 20px; }
+  .left { flex: 0 0 220px; background: #dfe7f0; padding: 12px; }
+  .right { flex: 1; padding: 12px; }
+</style></head>
+<body>
+  <div class="bar">
+    <div class="item">Home</div>
+    <div class="item">Documentation</div>
+    <div class="item">Examples</div>
+    <div class="grow"></div>
+    <div class="item">Sign in</div>
+  </div>
+  <div class="main">
+    <div class="left">
+      <h2>Sidebar</h2>
+      <p>Fixed 220px rail.</p>
+    </div>
+    <div class="right">
+      <h1>Flexible main column</h1>
+      <p>This column takes the remaining space. Text should wrap at the
+         container width and stay inside the content box.</p>
+      <p>Second paragraph for vertical rhythm.</p>
+    </div>
+  </div>
+</body></html>
