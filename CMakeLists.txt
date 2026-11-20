@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Graphics/text/network dependencies come from the local micromamba env (no
 # system dev packages). cairo's .pc drags in the whole X11 stack, so libs are
 # linked directly by absolute path.
-set(NW_ENV "/home/hermes/browser_engine/env")
+set(NW_ENV "/home/hermes/browser_engine/env" CACHE PATH "prefix with cairo/freetype/harfbuzz/curl")
 set(NW_INCLUDES ${NW_ENV}/include ${NW_ENV}/include/cairo ${NW_ENV}/include/freetype2
                ${NW_ENV}/include/harfbuzz)
 set(NW_LIBS ${NW_ENV}/lib/libcairo.so ${NW_ENV}/lib/libfreetype.so

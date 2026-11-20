@@ -7,6 +7,10 @@ cmake-build-*/
 out/
 cmp/
 
+# Python bytecode from the tooling
+__pycache__/
+*.pyc
+
 # Objects, libs, crash dumps
 *.o
 *.a

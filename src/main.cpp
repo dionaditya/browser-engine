@@ -203,6 +203,15 @@ int main(int argc, char** argv) {
             if (!b->style.margin_bottom.empty() && b->style.margin_bottom != "0")
                 std::printf("%*s   mb=%s mt=%s gap=%s/%s\n", depth * 2, "", b->style.margin_bottom.c_str(),
                             b->style.margin_top.c_str(), b->style.row_gap.c_str(), b->style.column_gap.c_str());
+            if ((!b->style.margin_left.empty() && b->style.margin_left != "0") ||
+                (!b->style.margin_right.empty() && b->style.margin_right != "0"))
+                std::printf("%*s   ml=%s mr=%s (%.1f/%.1f px)\n", depth * 2, "",
+                            b->style.margin_left.c_str(), b->style.margin_right.c_str(), b->margin_left,
+                            b->margin_right);
+            if (!b->style.padding_top.empty() && b->style.padding_top != "0")
+                std::printf("%*s   pad=t%s r%s b%s l%s\n", depth * 2, "", b->style.padding_top.c_str(),
+                            b->style.padding_right.c_str(), b->style.padding_bottom.c_str(),
+                            b->style.padding_left.c_str());
             if (!b->background.empty()) std::printf("%*s   bgcolor=%s\n", depth * 2, "", b->background.c_str());
             for (const Box* c : b->children) dump(c, depth + 1);
         };

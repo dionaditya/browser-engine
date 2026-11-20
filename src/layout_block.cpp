@@ -68,6 +68,14 @@ float calc_term(const std::string& raw, float basis, float fallback) {
 }
 
 float calc_expr(const std::string& src, float basis, float fallback) {
+    // Delegate to the shared CSS length evaluator (css_value.cpp) so calc(),
+    // min/max/clamp and * / products behave exactly as they do during the
+    // cascade. Percentages carry a basis here, so resolve them afterwards.
+    if (src.find('%') == std::string::npos) {
+        const Length l = parse_length("calc(" + src + ")", 16.0f, 16.0f);
+        if (l.valid) return l.px;
+        return fallback;
+    }
     // Split on the outermost min()/max()/clamp() first.
     {
         std::string head;

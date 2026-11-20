@@ -72,6 +72,50 @@ float number(const std::string& s, float def) {
     return static_cast<float>(v);
 }
 
+// True when the whole string is a bare number (no unit), e.g. "-2" or ".5".
+// calc() only allows * and / when one side is such a scalar.
+bool unitless_number(const std::string& raw, float& out) {
+    const std::string s = trim(raw);
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str()) return false;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end) return false;
+    out = static_cast<float>(v);
+    return true;
+}
+
+// Splits a calc() body on top-level * and / (the +/- split happens first, so a
+// term reaching here has no depth-0 signs of its own).
+std::vector<std::pair<char, std::string>> split_product(const std::string& body) {
+    std::vector<std::pair<char, std::string>> out;
+    int depth = 0;
+    char op = '*';
+    std::string cur;
+    for (char c : body) {
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        if (depth == 0 && (c == '*' || c == '/')) {
+            out.push_back({op, trim(cur)});
+            op = c;
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!trim(cur).empty()) out.push_back({op, trim(cur)});
+    return out;
+}
+
+Length scaled(const Length& l, float factor) {
+    Length r = l;
+    r.px = l.px * factor;
+    if (l.has_percent) r.percent = l.percent * factor;
+    r.fr_value = l.fr_value * factor;
+    return r;
+}
+
 void accumulate(char op, const Length& l, Length& acc) {
     const float sign = op == '-' ? -1.0f : 1.0f;
     acc.px += sign * l.px;
@@ -106,10 +150,34 @@ Length parse_length(const std::string& raw, float font_size, float root_font) {
     };
 
     if (!fn_arg("calc(").empty()) {
+        // A product term: `1.5rem * 2`, `100% / 3`, `-.5 * var(--gutter)`
+        // (var() is substituted upstream). CSS only permits a unitless
+        // scalar on one side of * and /.
+        auto eval_term = [&](const std::string& term) -> Length {
+            const auto parts = split_product(term);
+            if (parts.size() == 1) return parse_length(term, font_size, root_font);
+            Length acc = parse_length(parts.front().second, font_size, root_font);
+            for (size_t k = 1; k < parts.size(); ++k) {
+                float rhs_scalar = 0.0f;
+                if (unitless_number(parts[k].second, rhs_scalar)) {
+                    acc = scaled(acc, parts[k].first == '/' ? 1.0f / rhs_scalar : rhs_scalar);
+                } else {
+                    const Length rhs = parse_length(parts[k].second, font_size, root_font);
+                    float lhs_scalar = 0.0f;
+                    if (!unitless_number(parts.front().second, lhs_scalar) || parts[k].first == '/') {
+                        acc.valid = false;  // unit * unit, or unit in the divisor
+                        return acc;
+                    }
+                    acc = scaled(rhs, lhs_scalar);
+                }
+                acc.valid = true;
+                acc.is_auto = false;
+            }
+            return acc;
+        };
         Length acc;
         for (auto& [op, term] : split_terms(fn_arg("calc("))) {
-            Length part = parse_length(term, font_size, root_font);
-            accumulate(op, part, acc);
+            accumulate(op, eval_term(term), acc);
         }
         return acc;
     }

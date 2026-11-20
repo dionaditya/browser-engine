@@ -23,6 +23,24 @@ static void check(bool cond, const char* what) {
 #endif
 
 int main() {
+    // calc(): products and quotients, which Bootstrap uses for gutters
+    // (`calc(var(--bs-gutter-x) * .5)`) and negative row margins.
+    {
+        const Length a = parse_length("calc(3rem * .5)", 16.0f, 16.0f);
+        check(a.valid && std::fabs(a.px - 24.0f) < 0.01f, "calc(3rem * .5) == 24px");
+        const Length b = parse_length("calc(-.5 * 3rem)", 16.0f, 16.0f);
+        check(b.valid && std::fabs(b.px + 24.0f) < 0.01f, "calc(-.5 * 3rem) == -24px");
+        const Length c = parse_length("calc(-1 * 0rem)", 16.0f, 16.0f);
+        check(c.valid && std::fabs(c.px) < 0.01f, "calc(-1 * 0rem) == 0px");
+        const Length d = parse_length("calc(100% / 4)", 16.0f, 16.0f);
+        check(d.valid && d.has_percent && std::fabs(d.percent - 25.0f) < 0.01f,
+              "calc(100% / 4) keeps percent");
+        const Length e = parse_length("calc(2 * 3rem + 1rem)", 16.0f, 16.0f);
+        check(e.valid && std::fabs(e.px - 112.0f) < 0.01f, "calc(2 * 3rem + 1rem) == 112px");
+        const Length f = parse_length("calc(1rem * 1rem)", 16.0f, 16.0f);
+        check(!f.valid, "calc(unit * unit) is invalid");
+    }
+
     // Specificity
     check(selector_specificity("h1") == 1, "specificity h1 == 1");
     check(selector_specificity(".note") == 100, "specificity .note == 100");

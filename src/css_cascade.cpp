@@ -583,8 +583,7 @@ bool is_length_token(const std::string& t) {
                                             : true;
 }
 
-void expand_box_values(const std::string& prefix, const std::string& value,
-                       std::vector<std::pair<std::string, std::string>>& out) {
+std::vector<std::string> split_space_values(const std::string& value) {
     std::vector<std::string> v;
     std::string cur;
     int depth = 0;
@@ -599,6 +598,12 @@ void expand_box_values(const std::string& prefix, const std::string& value,
         cur.push_back(c);
     }
     if (!cur.empty()) v.push_back(cur);
+    return v;
+}
+
+void expand_box_values(const std::string& prefix, const std::string& value,
+                       std::vector<std::pair<std::string, std::string>>& out) {
+    const std::vector<std::string> v = split_space_values(value);
     if (v.empty()) return;
     std::string top = v[0], right = v[0], bottom = v[0], left = v[0];
     if (v.size() == 2) {
@@ -707,19 +712,15 @@ void expand_declaration(const std::string& name, const std::string& value,
         for (const LogicalPair& p : kPairs) {
             if (name != p.logical) continue;
             if (p.box) {
-                std::vector<std::pair<std::string, std::string>> tmp;
-                expand_box_values("", value, tmp);  // yields -top/-right/-bottom/-left
-                auto pick = [&](const char* side) {
-                    const std::string key = std::string("-") + side;
-                    for (auto& kv : tmp)
-                        if (kv.first == key) return kv.second;
-                    return std::string(value);
-                };
-                const std::string base = name.substr(0, name.find('-'));  // padding / margin
-                out.push_back({base + "-top", pick("top")});
-                out.push_back({base + "-bottom", pick("bottom")});
-                out.push_back({base + "-left", pick("left")});
-                out.push_back({base + "-right", pick("right")});
+                // `padding-inline: a b` maps block-start/eponymous start = a,
+                // end = b. Only the two sides in the pair are set; the other
+                // axis must be left untouched (this used to write all four).
+                const std::vector<std::string> v = split_space_values(value);
+                if (v.empty()) return;
+                const std::string start = v[0];
+                const std::string end = v.size() >= 2 ? v[1] : v[0];
+                out.push_back({p.first, start});
+                out.push_back({p.second, end});
             } else {
                 out.push_back({p.first, value});
                 out.push_back({p.second, value});
