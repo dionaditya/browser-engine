@@ -121,6 +121,7 @@ struct ComputedStyle {
     std::string text_decoration = "none";
     std::string text_transform = "none";
     std::string white_space = "normal";
+    std::string text_wrap = "wrap";        // wrap | nowrap | balance | pretty
     std::string letter_spacing = "normal";
     std::string flex_direction = "row";
     std::string flex_wrap = "nowrap";

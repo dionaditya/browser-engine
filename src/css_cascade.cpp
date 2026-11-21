@@ -993,7 +993,9 @@ void expand_declaration(const std::string& name, const std::string& value,
         return;
     }
     if (name == "text-wrap") {
-        out.push_back({"white-space", value});
+        // `text-wrap` is its own property: `balance`/`pretty` steer line
+        // breaking, `nowrap`/`wrap` mirror white-space and are read as such.
+        out.push_back({"text-wrap", value});
         return;
     }
     out.push_back({name, value});
@@ -1897,6 +1899,7 @@ ComputedStyle style_of(const Node* n) {
     s.bottom = get("bottom", s.bottom);
     s.left = get("left", s.left);
     s.z_index = get("z-index", s.z_index);
+    s.text_wrap = get("text-wrap", s.text_wrap);
     s.opacity = get("opacity", s.opacity);
     s.overflow = get("overflow", s.overflow);
     s.border_style = get("border-style", s.border_style);

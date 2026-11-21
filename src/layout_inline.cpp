@@ -362,14 +362,126 @@ float layout_inline(Box& box, float x, float start_y, float width) {
     // `text-overflow: ellipsis` then truncates).
     std::string ws = box.style.white_space;
     for (char& c : ws) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const bool nowrap = ws.find("nowrap") != std::string::npos || ws == "pre";
+    std::string tw = box.style.text_wrap;
+    for (char& c : tw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool nowrap = ws.find("nowrap") != std::string::npos || ws == "pre" ||
+                        tw.find("nowrap") != std::string::npos;
+
+    // `text-wrap: balance` lays the block out on the same number of lines, but
+    // evens them out: per hard-break segment, choose the break points that
+    // minimise the *widest* line (a small DP over piece ranges). Chromium does
+    // the same thing, so a balanced heading breaks where Chromium's does.
+    std::vector<size_t> plan;   // exclusive end piece index per line
+    if (!nowrap && width > 0 &&
+        (tw.find("balance") != std::string::npos || tw.find("pretty") != std::string::npos)) {
+        auto piece_w = [&](const Piece& p) {
+            return p.atom ? p.atom_w
+                          : measure_text_width_family(p.text, p.font_size, p.bold, p.family);
+        };
+        auto space_w = [&](const Piece& p) {
+            return p.space_before
+                       ? measure_text_width_family(" ", p.font_size, p.bold, p.family)
+                       : 0.0f;
+        };
+        auto span_w = [&](size_t i, size_t j) {
+            float w = 0;
+            bool first = true;
+            for (size_t k = i; k < j; ++k) {
+                if (!first && pieces[k].space_before) w += space_w(pieces[k]);
+                w += piece_w(pieces[k]);
+                first = false;
+            }
+            return w;
+        };
+        auto greedy_ends = [&](size_t i, size_t j, std::vector<size_t>& out) {
+            size_t line_start = i;
+            float w = 0;
+            bool first = true;
+            for (size_t k = i; k < j; ++k) {
+                const float pw = piece_w(pieces[k]);
+                const float sp = first ? 0.0f : space_w(pieces[k]);
+                if (!first && w + sp + pw > width) {
+                    out.push_back(k);
+                    line_start = k;
+                    w = pw;
+                    first = false;
+                    continue;
+                }
+                if (!first) w += sp;
+                w += pw;
+                first = false;
+            }
+            (void)line_start;
+            out.push_back(j);
+        };
+        size_t seg_begin = 0;
+        for (size_t k = 0; k <= pieces.size(); ++k) {
+            if (k < pieces.size() && !pieces[k].br) continue;
+            const size_t seg_end = k;
+            const bool empty_seg = seg_end <= seg_begin;
+            std::vector<size_t> greedy;
+            if (!empty_seg) greedy_ends(seg_begin, seg_end, greedy);
+            const int n = static_cast<int>(greedy.size());
+            if (n < 2 || n > 6) {
+                for (size_t e : greedy) plan.push_back(e);
+            } else {
+                const float INF = 1e9f;
+                const size_t P = seg_end, S = seg_begin;
+                std::vector<std::vector<float>> f(static_cast<size_t>(n) + 1,
+                                                  std::vector<float>(P + 1, INF));
+                std::vector<std::vector<size_t>> nxt(static_cast<size_t>(n) + 1,
+                                                     std::vector<size_t>(P + 1, P));
+                f[0][P] = 0;
+                for (int k2 = 1; k2 <= n; ++k2) {
+                    for (size_t p2 = S; p2 < P; ++p2) {
+                        for (size_t q = p2 + 1; q <= P; ++q) {
+                            const float line = span_w(p2, q);
+                            const float rest = f[static_cast<size_t>(k2) - 1][q];
+                            if (rest >= INF) continue;
+                            const float cand = std::max(line, rest);
+                            if (cand < f[static_cast<size_t>(k2)][p2]) {
+                                f[static_cast<size_t>(k2)][p2] = cand;
+                                nxt[static_cast<size_t>(k2)][p2] = q;
+                            }
+                        }
+                    }
+                }
+                if (f[static_cast<size_t>(n)][S] < INF) {
+                    size_t p2 = S;
+                    for (int k2 = n; k2 > 0; --k2) {
+                        const size_t q = nxt[static_cast<size_t>(k2)][p2];
+                        plan.push_back(q);
+                        p2 = q;
+                    }
+                } else {
+                    for (size_t e : greedy) plan.push_back(e);
+                }
+            }
+            seg_begin = k + 1;
+        }
+    }
 
     float y = start_y;
     float total = 0;
     std::vector<Piece> line;
     float line_width = 0;
+    size_t plan_idx = 0;
+    auto forced_break_here = [&](size_t idx) {
+        return plan_idx < plan.size() && plan[plan_idx] == idx && !line.empty();
+    };
+    auto emit_break = [&] {
+        float h = 0;
+        emit_line(box, line, x + align_offset(line_width), y, h);
+        y += h;
+        total += h;
+        line.clear();
+        line_width = 0;
+        ++plan_idx;
+    };
 
-    for (const Piece& p : pieces) {
+    for (size_t idx = 0; idx < pieces.size(); ++idx) {
+        const Piece& p = pieces[idx];
+        if (forced_break_here(idx)) emit_break();
         if (p.br) {
             // `<br>` ends the line box; on an empty line it still advances one
             // line (the hero's "Learn more on the blog." link starts a new one
