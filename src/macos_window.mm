@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 using namespace nordwind;
@@ -169,7 +170,11 @@ using namespace nordwind;
 }
 
 - (void)updateTrackingAreas {
-    if (_tracking) [self removeTrackingArea:_tracking];
+    if (_tracking) {
+        [self removeTrackingArea:_tracking];
+        [_tracking release];
+        _tracking = nil;
+    }
     NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveInKeyWindow |
                                  NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited;
     _tracking = [[NSTrackingArea alloc] initWithRect:[self visibleRect]
@@ -366,6 +371,7 @@ int run_native_window(const ViewConfig& cfg) {
         [window setContentView:view];
         [window setMinSize:NSMakeSize(320, 240)];
         [window setContentMinSize:NSMakeSize(320, 240)];
+        [window setAcceptsMouseMovedEvents:YES];   // hover needs mouseMoved:
         [window center];
 
         NWWindowDelegate* delegate = [[NWWindowDelegate alloc] init];
