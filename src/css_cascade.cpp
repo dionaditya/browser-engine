@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -703,8 +704,32 @@ bool looks_like_color(const std::string& t) {
     return false;
 }
 
+// Names that `expand_declaration` can split or map. Everything else is a plain
+// property, so the caller skips the table walk entirely — on Bootstrap's sheet
+// that is ~40 string comparisons saved per declaration.
+static bool maybe_expands(const std::string& name) {
+    static const std::unordered_set<std::string> kNames = {
+        "margin", "padding", "border", "border-top", "border-right", "border-bottom",
+        "border-left", "border-color", "border-width", "border-style", "border-radius",
+        "font", "background", "flex", "flex-flow", "gap", "grid-gap", "grid-template",
+        "grid-area", "inset", "overflow", "transition", "animation", "outline", "list-style",
+        "place-items", "place-content", "place-self", "text-decoration", "columns", "column-rule",
+        "padding-block", "padding-inline", "margin-block", "margin-inline", "inset-block",
+        "inset-inline", "padding-block-start", "padding-block-end", "padding-inline-start",
+        "padding-inline-end", "margin-block-start", "margin-block-end", "margin-inline-start",
+        "margin-inline-end", "inset-block-start", "inset-block-end", "inset-inline-start",
+        "inset-inline-end", "scroll-margin", "scroll-padding", "border-inline", "border-block",
+        "border-inline-start", "border-inline-end", "border-block-start", "border-block-end",
+        "border-inline-width", "border-block-width", "border-inline-color", "border-block-color"};
+    return kNames.count(name) > 0;
+}
+
 void expand_declaration(const std::string& name, const std::string& value,
                         std::vector<std::pair<std::string, std::string>>& out) {
+    if (!maybe_expands(name)) {
+        out.push_back({name, value});
+        return;
+    }
     // Logical properties, LTR-only mapping (Bootstrap 6 writes padding-block /
     // margin-inline everywhere instead of the physical sides).
     {
@@ -1264,6 +1289,12 @@ struct CascadeCtx {
     float root_font = 16.0f;
     float viewport = 1280.0f;
     const std::vector<KeyframeBlock>* keyframes = nullptr;
+    // Which ::before/::after pseudo classes generate a box (`content` is a real
+    // value). It depends only on the stylesheet, so it is computed once per
+    // cascade instead of once per element — doing it per element meant walking
+    // every matched rule's selectors and declarations to rebuild the same map for
+    // all ~1300 nodes.
+    std::map<std::string, bool> pseudo_generates;
     bool has_custom_scope = false;
 };
 
@@ -1617,21 +1648,9 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     std::vector<const Rule*> rules;
     collect_candidates(n, *ctx.index, rules);
 
-    // Which ::before/::after layers generate a box: only those whose `content`
-    // is a real value. Everything else keeps the old paint-property
-    // approximation on the element (Carbon's ad card blurs through :after).
-    std::map<std::string, bool> generates;
-    for (const Rule* rule : rules) {
-        for (const ComplexSelector& cs : rule->selectors) {
-            const std::string pname = pseudo_name_of(cs.text);
-            if (pname.empty()) continue;
-            for (const Declaration& d : rule->decls) {
-                if (d.name != "content") continue;
-                const std::string v = lower(trim(d.value));
-                if (!v.empty() && v != "none" && v != "normal") generates[pname] = true;
-            }
-        }
-    }
+    // Which ::before/::after layers generate a box (`content` is a real value):
+    // precomputed per stylesheet in CascadeCtx, not per element.
+    const std::map<std::string, bool>& generates = ctx.pseudo_generates;
 
     std::vector<Candidate> matched;
     std::vector<Candidate> pseudo_matched;
@@ -1654,7 +1673,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         if (!rule->container.empty() && !container_matches(n, rule->container, ctx.viewport))
             continue;
         const char* seltext = rule->selectors.empty() ? "" : rule->selectors.front().text.c_str();
-        const bool generating = !pseudo.empty() && generates[pseudo];
+        const bool generating = !pseudo.empty() && generates.count(pseudo) > 0 && generates.at(pseudo);
         for (const Declaration& d : rule->decls) {
             Candidate cand{best, rule->order, d.important, &d, rule, seltext};
             if (pseudo.empty()) {
@@ -1731,7 +1750,10 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
 
     VarLookup lookup = [&](const std::string& key, std::string& out) { return lookup_prop(props, key, out); };
 
-    // Pass 2: declarations in cascade order.
+    // Pass 2: declarations in cascade order. The expansion buffer is reused
+    // across declarations — allocating a vector per declaration cost more than
+    // the expansion itself on a framework-sized sheet.
+    std::vector<std::pair<std::string, std::string>> expanded;
     for (const Candidate& c : matched) {
         const std::string& name = c.decl->name;
         if (name.rfind("--", 0) == 0) continue;
@@ -1754,7 +1776,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
             continue;
         }
         const std::string lv = lower(value);
-        std::vector<std::pair<std::string, std::string>> expanded;
+        expanded.clear();
         expand_declaration(name, value, expanded);
         for (auto& kv : expanded) {
             std::string prop = kv.first;
@@ -1945,9 +1967,24 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
     ComputedStyle root_style;
     root_style.font_size = "16px";
 
+    // One pass over the sheet: which pseudo layers generate boxes.
+    std::map<std::string, bool> pseudo_generates;
+    for (const Rule& rule : sheet.rules) {
+        for (const ComplexSelector& cs : rule.selectors) {
+            const std::string pname = pseudo_name_of(cs.text);
+            if (pname.empty()) continue;
+            for (const Declaration& d : rule.decls) {
+                if (d.name != "content") continue;
+                const std::string v = lower(trim(d.value));
+                if (!v.empty() && v != "none" && v != "normal") pseudo_generates[pname] = true;
+            }
+        }
+    }
+
     auto pass = [&](float root_font) {
         CascadeCtx ctx;
         ctx.index = &index;
+        ctx.pseudo_generates = pseudo_generates;
         ctx.root_font = root_font;
         ctx.viewport = viewport_width;
         ctx.keyframes = &sheet.keyframes;
