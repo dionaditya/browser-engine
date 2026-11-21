@@ -17,6 +17,10 @@ set(NW_ENV "${NW_ENV}" CACHE PATH "prefix with cairo/freetype/harfbuzz/curl")
 
 if(APPLE)
   set(NW_WAMR_PLATFORM darwin)
+  # The native window host is Objective-C++ and needs AppKit/CoreGraphics. The
+  # HTTP live view and the PNG path stay C++ and stay identical across platforms.
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
 else()
   set(NW_WAMR_PLATFORM linux)
 endif()
@@ -76,9 +80,17 @@ endif()
 add_executable(nordwind src/main.cpp)
 target_link_libraries(nordwind PRIVATE nw_core)
 
+if(APPLE)
+  # The native window (--window): AppKit + CoreGraphics, Objective-C++.
+  target_sources(nordwind PRIVATE src/macos_window.mm)
+  target_compile_definitions(nordwind PRIVATE NW_HAVE_COCOA=1)
+  target_link_libraries(nordwind PRIVATE "-framework Cocoa" "-framework QuartzCore"
+                                       "-framework CoreGraphics")
+endif()
+
 enable_testing()
 
-foreach(t html css layout shaping paint js)
+foreach(t html css layout shaping paint js host)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE nw_core)
   target_compile_definitions(test_${t} PRIVATE SAMPLE_DIR="${CMAKE_SOURCE_DIR}/samples")

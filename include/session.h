@@ -1,0 +1,54 @@
+#pragma once
+#include "css.h"
+#include "layout.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nordwind {
+
+// A live page session: load once, keep the JS engine and the box tree alive, and
+// re-render whenever input or a timer changed something. This is the difference
+// between "render a page to a file" and "a browser tab".
+//
+// It is shared by the HTTP live view (server.cpp) and the native macOS window
+// (macos_window.mm via host.cpp), so both hosts behave identically: a click on
+// the native window takes the same path as a click posted to /event.
+struct Session {
+    Node* doc = nullptr;
+    std::string base_url;
+    std::shared_ptr<StyleSheet> sheet;
+    std::unique_ptr<Layout> layout;
+    int width = 1024;              // CSS px (the layout viewport)
+    int height = 768;              // CSS px viewport height (vh, sticky, scroll)
+    float scroll_y = 0;
+    float clock = 0;
+    bool dirty = true;             // needs a repaint
+    std::string frame_png;         // last encoded frame (HTTP live view)
+    std::vector<unsigned char> frame_rgba;   // last raw frame (native window)
+    int frame_w = 0, frame_h = 0;  // frame size in CSS px
+    int frame_stride = 0;          // bytes per row of frame_rgba
+    float scale = 1.0f;            // device pixels per CSS px (Retina)
+    std::string title, url;
+    bool scroll_only = false;      // the last input was a scroll (no DOM change)
+
+    void read_title();
+    bool load(const std::string& url_in, int w, int h);
+    bool relayout();
+    void resize(int w, int h);
+    // One frame of page time: timers/rAF run, and the cascade/layout re-run if
+    // the DOM changed. Idle pages cost nothing.
+    bool tick(float ms);
+    // One viewport-sized PNG frame, scrolled to `scroll_y`.
+    bool render();
+    // The same frame as raw premultiplied ARGB32 (BGRA byte order on
+    // little-endian), tightly packed at `width * scale` pixels wide.
+    bool render_rgba();
+    // Anything input changed: deliver the effects, re-lay out only if needed.
+    void after_input();
+    bool scroll_moved();
+    void set_scroll(float y);
+};
+
+}  // namespace nordwind

@@ -159,7 +159,7 @@ The defaults point at a local micromamba prefix; override them:
 ```
 cmake -S . -B build -DNW_ENV=/usr/local -DNW_WAMR=/path/to/wamr
 cmake --build build -j
-ctest --test-dir build        # html, css, layout, shaping, paint, js
+ctest --test-dir build        # html, css, layout, shaping, paint, js, host
 ```
 
 If `libiwasm.a` is missing, CMake warns and compiles wasm support out instead of
@@ -193,6 +193,42 @@ page size, viewport and frame number; `GET /frame.png` is the current render.
 match it to the Chromium capture you are scoring against (the reference render
 in `out/baseline/` is 1280x1200).
 
+### Native window (macOS)
+
+```sh
+./build/nordwind https://getbootstrap.com/ -w 1280 --vh 900 --window
+```
+
+`--window` is a real `NSWindow` — native scrolling, clicks, drag selection and
+keyboard — instead of a browser tab pointing at the HTTP stream. It is built
+only on macOS (`src/macos_window.mm`, Objective-C++; CMake adds it and defines
+`NW_HAVE_COCOA`) and on other hosts the flag says so and exits 2.
+
+Both hosts drive the same `Session` through `include/host.h`
+(`src/host.cpp`), so a native click and a posted `/event` click take an
+identical path: hit test → `mousemove`/`mousedown`/`mouseup`/`click` → reflow
+only if the DOM changed → one repaint. What the window adds:
+
+| Gesture | Engine event |
+|---|---|
+| wheel / trackpad | scroll offset (`update_scroll`, no relayout) |
+| click | hit-tested click at that page point |
+| drag | selection points, then Cmd+C copies the text |
+| keys | `keydown`/`keypress`/`keyup` at the focused node |
+| typing | text input, one keystroke per character |
+| Cmd+R | reload, Cmd+Q quit |
+| window resize | re-flow at the new width (media queries fire) |
+
+Layout stays in CSS px; on Retina the frame is painted at
+`width × backingScaleFactor` device pixels, so text is sharp. Scrolling at 2x
+costs ~4x a 1x frame (measured 129 ms vs 504 ms per frame on getbootstrap.com at
+1280x900), so a wheel tick paints at 1x and the sharp frame is restored 200 ms
+after the wheel stops.
+
+`test_host` (ctest) exercises the whole host path on any platform: open → pixels,
+click, scroll + clamp + repaint, resize re-flow, device scale 2 — everything but
+AppKit itself.
+
 Interaction and diagnostics:
 
 ```
@@ -205,6 +241,7 @@ Interaction and diagnostics:
 --zoom F         # browser-style zoom: layout at width/F, paint at F
 --select X1,Y1,X2,Y2  # drag-select from one point to another, then paint it
 --serve PORT     # live view: keep the page loaded and serve it over HTTP
+--window         # native macOS window (scrolling/click/keyboard); no HTTP
 --time MS        # page time to run before the shot (timers, rAF, animation clock)
 --frames N       # same, counted in 16 ms frames (default: one)
 --dialogs M      # what alert/confirm/prompt answer: accept | dismiss

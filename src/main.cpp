@@ -9,6 +9,7 @@
 #include "paint.h"
 #include "server.h"
 #include "selection.h"
+#include "window.h"
 
 #include <algorithm>
 #include <cmath>
@@ -105,6 +106,7 @@ int main(int argc, char** argv) {
     std::string focus_sel, type_text, select_spec;
     std::vector<std::string> key_specs;
     int serve_port = 0;
+    bool windowed = false;
     float zoom = 1.0f;   // device scale: layout at width/zoom, paint scaled
 
     for (int i = 1; i < argc; ++i) {
@@ -148,6 +150,11 @@ int main(int argc, char** argv) {
             // Live view: keep the page loaded, serve it over HTTP and accept the
             // viewer's input as synthetic events (the "real browser" mode).
             serve_port = std::atoi(argv[++i]);
+        } else if (a == "--window") {
+            // Native window (macOS only): a real NSWindow with native scrolling,
+            // clicks, keyboard and text selection, driven by the same Session the
+            // HTTP live view uses.
+            windowed = true;
         } else if (a == "--select" && i + 1 < argc) {
             // x1,y1,x2,y2 in page pixels: drag from one point to the other.
             select_spec = argv[++i];
@@ -171,6 +178,23 @@ int main(int argc, char** argv) {
         } else if (!a.empty() && a[0] != '-') {
             input = a;
         }
+    }
+
+    if (windowed) {
+        // The native window owns the page: no PNG, no HTTP. macOS only — the
+        // symbol is compiled in by CMake when APPLE (src/macos_window.mm).
+#ifdef NW_HAVE_COCOA
+        ViewConfig cfg;
+        cfg.url = input;
+        cfg.width = width;
+        cfg.height = static_cast<int>(g_viewport_height);
+        return run_native_window(cfg);
+#else
+        std::fprintf(stderr,
+                     "nordwind: --window needs the macOS build (./build-macos.sh).\n"
+                     "          on this host use --serve PORT, or -o out.png\n");
+        return 2;
+#endif
     }
 
     if (serve_port > 0) {

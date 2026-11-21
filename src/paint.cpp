@@ -1637,8 +1637,9 @@ namespace {
 // a cached surface that is painted over twice would smear the previous frame.
 cairo_surface_t* render_surface(const Layout& layout, int width, int height,
                                 const std::string& background, float scroll_y,
-                                float scale = 1.0f) {
-    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+                                float scale = 1.0f, int device = 1) {
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                         width * device, height * device);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surface);
         return nullptr;
@@ -1654,7 +1655,8 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
 
     // Zoom is a device scale: layout happens at viewport/scale CSS pixels and
     // the whole tree is painted through one CTM, exactly like a browser zoom.
-    if (scale != 1.0f) cairo_scale(cr, scale, scale);
+    // `device` (Retina) multiplies that again without touching layout.
+    if (scale * device != 1.0f) cairo_scale(cr, scale * device, scale * device);
     // Scroll offset: the page is painted at absolute coordinates, so scrolling
     // is a translation of everything except `position: fixed` (which is anchored
     // to the viewport and therefore already correct for the scrolled window).
@@ -1744,6 +1746,36 @@ bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int 
     const cairo_status_t st = cairo_surface_write_to_png_stream(surface, write_png_chunk, &buf);
     cairo_surface_destroy(surface);
     return st == CAIRO_STATUS_SUCCESS;
+}
+
+// A native window needs pixels, not a PNG: decode-per-frame would spend more
+// time in zlib than in layout. cairo's ARGB32 image surface is already the
+// premultiplied BGRA layout CGImage wants on little-endian, so this is a row
+// copy (cairo pads rows to a 4-byte stride, so it is not one memcpy).
+bool paint_to_rgba_buffer(const Layout& layout, std::vector<unsigned char>& out, int& stride,
+                          int width, int height, const std::string& background, float scroll_y,
+                          float scale, int device) {
+    stride = 0;
+    if (width < 1 || height < 1 || device < 1) return false;
+    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y, scale,
+                                              device);
+    if (!surface) return false;
+    cairo_surface_flush(surface);
+    const unsigned char* data = cairo_image_surface_get_data(surface);
+    if (!data) {
+        cairo_surface_destroy(surface);
+        return false;
+    }
+    const int src_stride = cairo_image_surface_get_stride(surface);
+    const int row_bytes = width * device * 4;
+    const int rows = height * device;
+    out.resize(static_cast<size_t>(row_bytes) * static_cast<size_t>(rows));
+    for (int y = 0; y < rows; ++y)
+        std::memcpy(out.data() + static_cast<size_t>(y) * row_bytes, data + static_cast<size_t>(y) * src_stride,
+                    static_cast<size_t>(row_bytes));
+    cairo_surface_destroy(surface);
+    stride = row_bytes;
+    return true;
 }
 
 }  // namespace nordwind

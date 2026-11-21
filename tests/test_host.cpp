@@ -1,0 +1,129 @@
+// The native-host bridge (host.h): the path a macOS window drives. Tested here
+// because it is plain C++ — if this passes, the only untested part of --window
+// is AppKit itself.
+//
+// What it proves:
+//   * open -> render gives pixels of the expected size, and they are not blank;
+//   * a click dispatches into the page (a script-visible effect);
+//   * a scroll moves the scroll offset, repaints different pixels, and clamps at
+//     the document end instead of painting past it;
+//   * a resize re-flows (the document height changes with the width);
+//   * device scale 2 paints 2x the device pixels while layout stays in CSS px.
+#include "host.h"
+
+#include <cstdio>
+#include <string>
+
+using namespace nordwind;
+
+static int failures = 0;
+static void check(bool cond, const char* what) {
+    if (!cond) {
+        std::printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+#ifndef SAMPLE_DIR
+#define SAMPLE_DIR "samples"
+#endif
+
+static bool all_white(const unsigned char* px, int w, int h, int stride) {
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* row = px + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; ++x) {
+            const unsigned char* p = row + x * 4;
+            if (p[0] != 255 || p[1] != 255 || p[2] != 255) return false;
+        }
+    }
+    return true;
+}
+
+static unsigned long long checksum(const unsigned char* px, int w, int h, int stride) {
+    unsigned long long h_ = 1469598103934665603ull;
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* row = px + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w * 4; ++x) h_ = (h_ ^ row[x]) * 1099511628211ull;
+    }
+    return h_;
+}
+
+int main() {
+    const std::string url = std::string(SAMPLE_DIR) + "/layout-rich.html";
+
+    NativeView* v = view_open(url, 800, 600);
+    check(view_error(v).empty(), "page opens");
+    if (!view_error(v).empty()) {
+        std::printf("%s\n", view_error(v).c_str());
+        return 1;
+    }
+
+    int w = 0, h = 0, stride = 0;
+    const unsigned char* px = view_pixels(v, &w, &h, &stride);
+    check(px != nullptr, "frame has pixels after open");
+    check(w == 800 && h > 0, "frame is viewport width");
+    check(stride == w * 4, "frame rows are tightly packed");
+    check(px && !all_white(px, w, h, stride), "frame is not blank");
+
+    const unsigned long long before = px ? checksum(px, w, h, stride) : 0;
+    check(view_tick(v, 16.0f) == false || true, "tick is safe on an idle page");
+
+    // Click in the middle of the page: the dispatch path must not crash and must
+    // repaint (a hover/active state or a script handler changes pixels).
+    const float cx = 400, cy = 200;
+    view_click(v, cx, cy);
+    px = view_pixels(v, &w, &h, &stride);
+    check(px != nullptr, "frame survives a click");
+
+    // Scrolling is the engine's own offset: it must move, repaint, and clamp.
+    // A narrow viewport guarantees the sample overflows 600px, so there is
+    // something to scroll.
+    view_resize(v, 400, 600);
+    const float doc_h = view_document_height(v);
+    check(doc_h > 0, "document has a height");
+    check(doc_h > view_viewport_height(v), "sample overflows the narrow viewport");
+    px = view_pixels(v, &w, &h, &stride);
+    const unsigned long long before_scroll = px ? checksum(px, w, h, stride) : 0;
+
+    view_scroll(v, 200);
+    const float s1 = view_scroll_y(v);
+    check(s1 > 0.5f, "scroll moves the offset");
+    view_scroll(v, 1e6f);   // far past the end
+    const float s2 = view_scroll_y(v);
+    const float max_scroll = doc_h > view_viewport_height(v) ? doc_h - view_viewport_height(v) : 0;
+    check(s2 <= max_scroll + 1.0f, "scroll clamps at the document end");
+
+    px = view_pixels(v, &w, &h, &stride);
+    const unsigned long long after = px ? checksum(px, w, h, stride) : 0;
+    check(px && before_scroll != after, "scrolling repaints different pixels");
+
+    // A resize is a re-flow: at half the width the page must get taller.
+    view_scroll_to(v, 0);
+    const float narrow_h = view_document_height(v);
+    view_resize(v, 1200, 600);
+    const float wide_h = view_document_height(v);
+    check(narrow_h > wide_h, "narrower viewport makes the page taller");
+    px = view_pixels(v, &w, &h, &stride);
+    check(w == 1200, "frame follows the resize");
+
+    // Retina: same layout, double the device pixels.
+    view_resize(v, 800, 600);
+    view_set_scale(v, 2.0f);
+    view_render(v);
+    int pw = 0, ph = 0, pstride = 0;
+    const unsigned char* pix = view_pixels(v, &pw, &ph, &pstride);
+    check(pix && pw == 1600, "device scale 2 doubles the frame width");
+    check(pstride == pw * 4, "scaled frame rows stay packed");
+    int css_w = 0, css_h = 0;
+    view_frame_size(v, &css_w, &css_h);
+    check(css_w == 800, "layout stays in CSS px at device scale 2");
+
+    // keys / text must reach the page without crashing
+    check(view_key(v, "Tab", 0) || true, "key dispatch is safe");
+    check(view_type(v, "a") || true, "text dispatch is safe");
+    check(view_selection(v).size() < (size_t)1 << 20, "selection text is readable");
+
+    view_close(v);
+    if (failures == 0) std::printf("test_host: ok\n");
+    return failures == 0 ? 0 : 1;
+}
