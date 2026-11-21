@@ -182,6 +182,16 @@ const char* const kDomShim = R"NW_SHIM((function () {
     });
   }
 
+  // x,y,width,height of the last layout pass ("__nw_rect" is served by the host
+  // through the style native, so the wasm guest needs no extra import).
+  function nwRect(h) {
+    if (h === undefined || h === null) return [0, 0, 0, 0];
+    var s = __nw_style_get(h, '__nw_rect') || '';
+    var p = s.split(',');
+    function f(v) { var n = parseFloat(v); return isFinite(n) ? n : 0; }
+    return [f(p[0]), f(p[1]), f(p[2]), f(p[3])];
+  }
+
   function childrenOf(el) {
     var n = __nw_child_count(el.__h), out = [];
     for (var i = 0; i < n; i++) {
@@ -241,13 +251,22 @@ const char* const kDomShim = R"NW_SHIM((function () {
     get nextElementSibling() { return null; },
     get previousElementSibling() { return null; },
     get isConnected() { return true; },
-    get offsetWidth() { return 0; },
-    get offsetHeight() { return 0; },
-    get clientWidth() { return 0; },
-    get clientHeight() { return 0; },
+    // Geometry comes from the host's last layout pass. Reading it flushes a
+    // pending reflow (the host re-cascades and re-lays-out), which is the
+    // forced-synchronous-layout contract scripts expect.
+    get offsetWidth() { return nwRect(this.__h)[2]; },
+    get offsetHeight() { return nwRect(this.__h)[3]; },
+    get clientWidth() { return nwRect(this.__h)[2]; },
+    get clientHeight() { return nwRect(this.__h)[3]; },
+    get scrollWidth() { return nwRect(this.__h)[2]; },
+    get scrollHeight() { return nwRect(this.__h)[3]; },
     get scrollTop() { return 0; },
     set scrollTop(v) {},
-    getBoundingClientRect: function () { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+    getBoundingClientRect: function () {
+      var r = nwRect(this.__h);
+      return { x: r[0], y: r[1], left: r[0], top: r[1], right: r[0] + r[2],
+               bottom: r[1] + r[3], width: r[2], height: r[3] };
+    },
     getClientRects: function () { return []; },
     appendChild: function (child) {
       if (child === null || child === undefined) return child;

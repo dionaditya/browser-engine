@@ -1888,6 +1888,32 @@ static void place_absolutes(Box* b, float cbx, float cby, float cbw, float cbh) 
     }
 }
 
+void publish_geometry(const Box* b) {
+    if (!b) return;
+    if (b->node && b->node->type == NodeType::Element) {
+        Node* n = const_cast<Node*>(b->node);
+        if (!n->has_rect) {
+            n->box_x = b->x;
+            n->box_y = b->y;
+            n->box_w = b->width;
+            n->box_h = b->height;
+            n->has_rect = true;
+        } else {
+            // Inline elements produce one box per line (and wrappers around
+            // their text): the element's rect is the union of them.
+            const float x0 = std::min(n->box_x, b->x);
+            const float y0 = std::min(n->box_y, b->y);
+            const float x1 = std::max(n->box_x + n->box_w, b->x + b->width);
+            const float y1 = std::max(n->box_y + n->box_h, b->y + b->height);
+            n->box_x = x0;
+            n->box_y = y0;
+            n->box_w = x1 - x0;
+            n->box_h = y1 - y0;
+        }
+    }
+    for (const Box* c : b->children) publish_geometry(c);
+}
+
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url) {
     // Gather document styles (inline <style> content only; no network yet).
@@ -1931,6 +1957,17 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     layout_block(layout->root, 0, 0, viewport_width);
     layout->viewport_height = g_viewport_height;
     place_absolutes(layout->root, 0, 0, viewport_width, g_viewport_height);
+
+    // Clear the previous pass's rects before publishing: a node that produced no
+    // box this time (display:none after a script mutation) must read as 0x0.
+    std::vector<Node*> all{doc};
+    while (!all.empty()) {
+        Node* n = all.back();
+        all.pop_back();
+        n->has_rect = false;
+        for (auto& c : n->children) all.push_back(c.get());
+    }
+    publish_geometry(layout->root);
     return layout;
 }
 

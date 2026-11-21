@@ -27,6 +27,12 @@ struct Node {
     // Consumers inherit these down the tree while applying the cascade.
     std::map<std::string, std::string> custom_props;
 
+    // Geometry of the last layout pass (border box, viewport coordinates),
+    // published so scripts can read offsetWidth/getBoundingClientRect. Inline
+    // elements union their line boxes into the same fields.
+    float box_x = 0, box_y = 0, box_w = 0, box_h = 0;
+    bool has_rect = false;
+
     Node* find_by_id(const std::string& id);
     std::string get_attr(const std::string& name) const;
     void set_attr(const std::string& name, const std::string& value);

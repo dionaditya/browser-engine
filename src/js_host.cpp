@@ -263,12 +263,14 @@ int32_t nat_append(wasm_exec_env_t, int32_t parent_h, int32_t child_h) {
     Node* c = node_for(child_h);
     if (!p || !c || p == c) return 0;
     attach(p, c);
+    mark_layout_dirty();
     return 1;
 }
 
 void nat_remove(wasm_exec_env_t, int32_t h) {
     Node* n = node_for(h);
     if (!n || !n->parent) return;
+    mark_layout_dirty();
     std::function<void(Node*)> detach_from = [&](Node* p) {
         for (auto it = p->children.begin(); it != p->children.end(); ++it) {
             if (it->get() == n) {
@@ -300,6 +302,7 @@ int32_t nat_get_attr(wasm_exec_env_t, int32_t h, char* key, char* buf, int32_t m
 void nat_set_attr(wasm_exec_env_t, int32_t h, char* key, char* val) {
     Node* n = node_for(h);
     if (!n || !key) return;
+    mark_layout_dirty();
     const char* value = val ? val : "";
     if (std::strcmp(key, "class") == 0 || true) {
         for (auto& a : n->attrs) {
@@ -315,6 +318,7 @@ void nat_set_attr(wasm_exec_env_t, int32_t h, char* key, char* val) {
 void nat_remove_attr(wasm_exec_env_t, int32_t h, char* key) {
     Node* n = node_for(h);
     if (!n || !key) return;
+    mark_layout_dirty();
     for (auto it = n->attrs.begin(); it != n->attrs.end(); ++it) {
         if (it->first == key) {
             n->attrs.erase(it);
@@ -331,6 +335,7 @@ int32_t nat_get_text(wasm_exec_env_t, int32_t h, char* buf, int32_t max) {
 void nat_set_text(wasm_exec_env_t, int32_t h, char* val) {
     Node* n = node_for(h);
     if (!n) return;
+    mark_layout_dirty();
     n->children.clear();
     auto t = std::make_unique<Node>();
     t->type = NodeType::Text;
@@ -342,6 +347,7 @@ void nat_set_text(wasm_exec_env_t, int32_t h, char* val) {
 void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
     Node* n = node_for(h);
     if (!n || !html) return;
+    mark_layout_dirty();
     auto parsed = parse_html(html);
     // A fragment that *starts* with <style> is placed under the implied <head>
     // by the tree builder, so taking only body children dropped it. Carbon's ad
@@ -371,14 +377,44 @@ void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
     }
 }
 
+// ---- reflow plumbing -----------------------------------------------------
+// Layout is expensive and the DOM may change many times while scripts run, so a
+// mutation only marks the document dirty. The next geometry read (or the final
+// paint) asks the host to re-cascade and re-lay-out, which is the same
+// forced-synchronous-layout contract a browser gives a script.
+namespace {
+std::function<void()> g_reflow;
+bool g_layout_dirty = false;
+
+void flush_layout() {
+    if (!g_layout_dirty || !g_reflow) return;
+    g_layout_dirty = false;   // clear first: the hook must not re-enter
+    g_reflow();
+}
+}  // namespace
+
+
 void nat_set_style(wasm_exec_env_t, int32_t h, char* prop, char* val) {
     Node* n = node_for(h);
-    if (n && prop && val) n->style_override[prop] = val;
+    if (n && prop && val) {
+        n->style_override[prop] = val;
+        mark_layout_dirty();
+    }
 }
 
 int32_t nat_get_style(wasm_exec_env_t, int32_t h, char* prop, char* buf, int32_t max) {
     Node* n = node_for(h);
     if (!n || !prop) return copy_out("", buf, max);
+    // `__nw_rect` is the geometry channel: "x,y,w,h" from the last layout pass,
+    // laying out first if a mutation is pending. It rides the existing
+    // style-get native so the wasm guest needs no new import.
+    if (std::strcmp(prop, "__nw_rect") == 0) {
+        flush_layout();
+        char out[96];
+        std::snprintf(out, sizeof(out), "%.2f,%.2f,%.2f,%.2f", n->box_x, n->box_y, n->box_w,
+                      n->box_h);
+        return copy_out(out, buf, max);
+    }
     auto it = n->computed_style.find(prop);
     if (it != n->computed_style.end()) return copy_out(it->second, buf, max);
     auto ov = n->style_override.find(prop);
@@ -768,5 +804,9 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     g_host = nullptr;
     return report;
 }
+
+// Public reflow API (outside the anonymous namespace so the CLI can register it).
+void set_reflow_hook(std::function<void()> fn) { g_reflow = std::move(fn); }
+void mark_layout_dirty() { g_layout_dirty = true; }
 
 }  // namespace nordwind

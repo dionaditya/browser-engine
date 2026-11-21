@@ -72,6 +72,10 @@ struct Layout {
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url = "");
 
+// Walks a finished box tree and copies each element's border box into its Node,
+// which is what the JS shim reads for offsetWidth / getBoundingClientRect.
+void publish_geometry(const Box* root);
+
 // Length helpers shared by the layout passes.
 float css_px(const std::string& value, float fallback);
 // Percentage-aware length; `basis` is what 100% refers to.

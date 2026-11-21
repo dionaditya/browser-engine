@@ -1,6 +1,7 @@
 #pragma once
 #include "dom.h"
 
+#include <functional>
 #include <string>
 
 namespace nordwind {
@@ -20,6 +21,11 @@ struct JsReport {
 // through WAMR; scripts never execute as native code. External scripts are
 // fetched when `base_url` is an http(s) URL.
 JsReport run_scripts(Node* doc, const std::string& base_url);
+
+// Host-side reflow: the shim calls geometry reads after mutations, and they ask
+// this hook to re-cascade and re-lay-out before answering.
+void set_reflow_hook(std::function<void()> fn);
+void mark_layout_dirty();
 
 // Runs a standalone JS file inside the same wasm engine (`--run-js`).
 // `engine_wasm` may be empty to use the default search path; collected

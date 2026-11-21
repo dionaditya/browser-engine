@@ -369,62 +369,56 @@ float layout_inline(Box& box, float x, float start_y, float width) {
 
     // `text-wrap: balance` lays the block out on the same number of lines, but
     // evens them out: per hard-break segment, choose the break points that
-    // minimise the *widest* line (a small DP over piece ranges). Chromium does
-    // the same thing, so a balanced heading breaks where Chromium's does.
+    // minimise the *widest* line (a small DP over piece ranges). Words are
+    // measured once up front — shaping inside the DP made a single balanced
+    // paragraph cost seconds on a 4000-rule page.
     std::vector<size_t> plan;   // exclusive end piece index per line
-    if (!nowrap && width > 0 &&
-        (tw.find("balance") != std::string::npos || tw.find("pretty") != std::string::npos)) {
-        auto piece_w = [&](const Piece& p) {
-            return p.atom ? p.atom_w
-                          : measure_text_width_family(p.text, p.font_size, p.bold, p.family);
-        };
-        auto space_w = [&](const Piece& p) {
-            return p.space_before
-                       ? measure_text_width_family(" ", p.font_size, p.bold, p.family)
-                       : 0.0f;
-        };
+    // `balance` re-breaks the block; `pretty` only avoids a lone word on the
+    // last line, which the greedy breaker usually already does (re-breaking
+    // every paragraph is pure cost).
+    if (!nowrap && width > 0 && tw.find("balance") != std::string::npos && !pieces.empty()) {
+        const size_t P0 = pieces.size();
+        std::vector<float> pw(P0, 0.0f), sp(P0, 0.0f);
+        for (size_t i = 0; i < P0; ++i) {
+            const Piece& p = pieces[i];
+            pw[i] = p.atom ? p.atom_w
+                           : measure_text_width_family(p.text, p.font_size, p.bold, p.family);
+            sp[i] = p.space_before
+                        ? measure_text_width_family(" ", p.font_size, p.bold, p.family)
+                        : 0.0f;
+        }
         auto span_w = [&](size_t i, size_t j) {
             float w = 0;
-            bool first = true;
-            for (size_t k = i; k < j; ++k) {
-                if (!first && pieces[k].space_before) w += space_w(pieces[k]);
-                w += piece_w(pieces[k]);
-                first = false;
-            }
+            for (size_t k = i; k < j; ++k) w += pw[k] + (k > i ? sp[k] : 0.0f);
             return w;
         };
         auto greedy_ends = [&](size_t i, size_t j, std::vector<size_t>& out) {
-            size_t line_start = i;
             float w = 0;
-            bool first = true;
             for (size_t k = i; k < j; ++k) {
-                const float pw = piece_w(pieces[k]);
-                const float sp = first ? 0.0f : space_w(pieces[k]);
-                if (!first && w + sp + pw > width) {
+                const float add = pw[k] + (k > i ? sp[k] : 0.0f);
+                if (k > i && w + add > width) {
                     out.push_back(k);
-                    line_start = k;
-                    w = pw;
-                    first = false;
+                    w = pw[k];
                     continue;
                 }
-                if (!first) w += sp;
-                w += pw;
-                first = false;
+                w += add;
             }
-            (void)line_start;
             out.push_back(j);
         };
         size_t seg_begin = 0;
-        for (size_t k = 0; k <= pieces.size(); ++k) {
-            if (k < pieces.size() && !pieces[k].br) continue;
+        for (size_t k = 0; k <= P0; ++k) {
+            if (k < P0 && !pieces[k].br) continue;
             const size_t seg_end = k;
-            const bool empty_seg = seg_end <= seg_begin;
             std::vector<size_t> greedy;
-            if (!empty_seg) greedy_ends(seg_begin, seg_end, greedy);
+            if (seg_end > seg_begin) greedy_ends(seg_begin, seg_end, greedy);
             const int n = static_cast<int>(greedy.size());
             if (n < 2 || n > 6) {
                 for (size_t e : greedy) plan.push_back(e);
             } else {
+                // Minimax DP, incremental in the line width: for each start
+                // piece walk the end forward and stop as soon as the line
+                // exceeds the available width (only a single over-long word may
+                // overflow). Pure arithmetic over the pre-measured widths.
                 const float INF = 1e9f;
                 const size_t P = seg_end, S = seg_begin;
                 std::vector<std::vector<float>> f(static_cast<size_t>(n) + 1,
@@ -434,11 +428,13 @@ float layout_inline(Box& box, float x, float start_y, float width) {
                 f[0][P] = 0;
                 for (int k2 = 1; k2 <= n; ++k2) {
                     for (size_t p2 = S; p2 < P; ++p2) {
+                        float line_w = 0;
                         for (size_t q = p2 + 1; q <= P; ++q) {
-                            const float line = span_w(p2, q);
+                            line_w += pw[q - 1] + (q > p2 + 1 ? sp[q - 1] : 0.0f);
+                            if (line_w > width && q > p2 + 1) break;
                             const float rest = f[static_cast<size_t>(k2) - 1][q];
                             if (rest >= INF) continue;
-                            const float cand = std::max(line, rest);
+                            const float cand = std::max(line_w, rest);
                             if (cand < f[static_cast<size_t>(k2)][p2]) {
                                 f[static_cast<size_t>(k2)][p2] = cand;
                                 nxt[static_cast<size_t>(k2)][p2] = q;
