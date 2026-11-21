@@ -3,23 +3,31 @@
 A small browser engine written from scratch in C++20: it fetches a page over
 HTTP, tokenises and parses HTML, runs the page's JavaScript in a sandboxed
 QuickJS compiled to WebAssembly, cascades real-world CSS, lays out block,
-inline and flex boxes, shapes text with HarfBuzz/FreeType, and rasterises the
-result to a PNG with cairo.
+inline, flex and grid boxes, shapes text with HarfBuzz/FreeType, and rasterises
+the result to a PNG with cairo.
 
-No Chromium, no WebKit, no Blink. Roughly 8.1k lines of `src/` C++ plus a
+No Chromium, no WebKit, no Blink. Roughly 10.4k lines of `src/` C++ plus a
 Python fidelity harness.
 
 ## Screenshots
 
-Rendered by nordwind itself (no post-processing):
+Real sites are scored against Chromium rather than eyeballed. Same viewport
+(1280x1200), left is Chromium, right is nordwind — grid hero, custom-property
+theming, SVG `<use>` icons, gradient bands, `backdrop-filter` shadows and all:
 
-| getbootstrap.com @1280px | samples/layout-rich.html |
+![getbootstrap.com: Chromium vs nordwind](docs/screenshots/bootstrap-vs-chromium.png)
+
+Both images in the table below are nordwind renders of local samples, no
+post-processing:
+
+| getbootstrap.com @1280 (nordwind) | samples/layout-rich.html |
 |---|---|
 | ![Bootstrap docs](docs/screenshots/bootstrap.png) | ![Layout sample](docs/screenshots/layout-rich.png) |
 
-`samples/js-demo.html` — the headings and paragraphs below are produced by the
-page's own `<script>` blocks (including a webpack-style bundle with its own
-`require()`), executed as wasm bytecode:
+`samples/js-demo.html` ships only placeholders in its markup ("static title",
+"waiting for the bundle..."): every string below comes from the page's own
+`<script>` blocks — two plain scripts, a webpack-style IIFE bundle with its own
+`require()`, and an `innerHTML` write — executed as wasm bytecode in the sandbox:
 
 ![JS demo](docs/screenshots/js-demo.png)
 
@@ -28,19 +36,21 @@ page's own `<script>` blocks (including a webpack-style bundle with its own
 | Area | State |
 |---|---|
 | HTML | Tokeniser + tree builder for the practical subset: void elements, implied `tbody`, raw-text (`script`/`style`/`textarea`), character references, comments |
-| CSS parsing | Tokeniser, rule/at-rule parser, shorthand expansion (`margin`, `padding`, `border`, `font`, logical `*-inline`/`*-block` pairs), `var()` substitution |
-| Cascade | Specificity, `!important`, inline styles, inheritance, `@media` (width/height/resolution features), `@supports` |
-| Values | `px/em/rem/%/vw/vh/vmin/vmax/pt/cm/mm/in`, `calc()`/`min()`/`max()`/`clamp()` with `*` and `/` products, `fr` units parsed |
-| Colour | `#rgb`/`#rrggbbaa`, `rgb()`/`hsl()`, `oklch()`/`oklab()`, `color-mix(in oklch, …)` with premultiplied alpha, `light-dark()` |
-| Layout | Block flow, margin collapsing, floats, inline formatting with line boxes, tables, flexbox (`flex-direction`, `wrap`, `grow`/`shrink`/`basis`, intrinsic widths), `box-sizing: border-box` |
-| Text | HarfBuzz shaping + FreeType rasterisation, fontconfig family matching, bold/italic and generic-family fallbacks |
-| Paint | Backgrounds, borders, border-radius, text decoration, clipping, cairo rasterisation, PNG via stb_image_write |
-| JS | Page scripts run in QuickJS built with wasi-sdk and executed by WAMR — scripts never touch native code. DOM shim provides `getElementById`, `querySelector(All)`, `textContent`, `innerHTML`, `style.setProperty`, `addEventListener`, timers |
-| Network | libcurl fetch, redirect handling, `file://` inputs |
+| CSS parsing | Tokeniser, rule/at-rule parser, shorthand expansion (`margin`, `padding`, `border`, `font`, logical `*-inline`/`*-block` pairs), `var()` substitution, `@layer`, `@container`, `@keyframes`, `::before`/`::after`, `@font-face` |
+| Cascade | Specificity, `!important`, cascade layers, inline styles, inheritance, `@media` (width/height/resolution features, Level-4 `width>=x` syntax), `@supports`, `light-dark()`, forced states |
+| Values | `px/em/rem/%/vw/vh/vmin/vmax/pt/cm/mm/in`, `calc()`/`min()`/`max()`/`clamp()` with `*` and `/` products, `fr` units |
+| Colour | `#rgb`/`#rrggbbaa`, `rgb()`/`hsl()`, `oklch()`/`oklab()`, `color-mix(in oklch, …)` with premultiplied alpha |
+| Layout | Block flow, margin collapsing, floats, inline formatting with line boxes, tables, flexbox (`flex-direction`, `wrap`, `grow`/`shrink`/`basis`, intrinsic widths), CSS grid (`repeat()`, `minmax()`, `fr`, spans, gaps, item alignment), `position: absolute/fixed/sticky`, `box-sizing: border-box` |
+| Text | HarfBuzz shaping + FreeType rasterisation, fontconfig family matching, bold/italic and generic-family fallbacks, `@font-face` webfonts |
+| Paint | Backgrounds (solid, gradients, `url()` layers), borders, border-radius, box-shadow, `clip-path`, `transform`, stacking contexts, text decoration, `overflow` clipping, `backdrop-filter: blur()` (emulated in place), cairo rasterisation, PNG via stb_image_write |
+| JS | Page scripts run in QuickJS built with wasi-sdk and executed by WAMR — scripts never touch native code. Classic and ES module scripts, DOM shim with `getElementById`, `querySelector(All)`, `textContent`, `innerHTML`, `style.setProperty`, `addEventListener`, reflected attributes, timers, observers; page modules as large as Bootstrap's Pagefind search run to completion |
+| Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
-Not implemented yet: CSS grid layout (parsed, `fr` tracked, no layout pass),
-`position: absolute/fixed` is only partially applied, `@font-face` is parsed but
-not loaded, images are decoded but not `srcset`-aware, no ES module scripts.
+Not implemented yet: no iframe rendering (third-party ad slots stay empty),
+`overflow: scroll` clips instead of scrolling (there is no scroll offset),
+CSS animations resolve to a fixed frame rather than running on a timeline,
+`:hover`/`:focus` states only appear when forced, and there are no workers or
+service workers.
 
 ## Measuring fidelity instead of eyeballing it
 
@@ -54,20 +64,31 @@ python3 tools/fidelity.py out/baseline/bootstrap.ref.png out/bs_now.png
 which reports vertical band alignment, block-colour delta, ink ratio and a
 combined score. `tools/gt_boxes.py` extracts ground-truth geometry from
 Chromium via Playwright so layout trees can be diffed box by box, and
-`tools/run_fixtures.sh` renders the regression fixtures in `tests/fixtures/`:
+`tools/run_fixtures.sh` renders the regression fixtures in `tests/fixtures/`
+against their blessed baselines (all five at 100.0, so any drop is a regression):
 
 ```
-flex-col: score=90.7 (baseline 90.7)
-flex-row: score=78.3 (baseline 78.3)
-float:    score=42.3 (baseline 42.3)
-inline:   score=47.0 (baseline 47.0)
-table:    score=51.5 (baseline 51.5)
+flex-col: score=100.0 (baseline 100.0)
+flex-row: score=100.0 (baseline 100.0)
+float:    score=100.0 (baseline 100.0)
+inline:   score=100.0 (baseline 100.0)
+table:    score=100.0 (baseline 100.0)
 ```
 
-Bootstrap's docs homepage currently scores ~43/100 against Chromium at 1280px:
-the structure and colours are close, the vertical rhythm is not, mainly because
-`.bd-masthead` is a `display: grid; place-items: center` box and grid layout is
-the next milestone.
+Against Chromium at 1280x1200 the live pages currently score:
+
+```
+getbootstrap.com   52.4   page height 1420 vs Chromium's 1425
+en.wikipedia.org   35.8
+www.python.org     17.9
+```
+
+Bootstrap's docs homepage is the reference target and the one to look at first:
+navbar, grid hero, gradient band, SVG icons, buttons and footer land in the right
+places at the right size. What still costs points there is the type scale (the
+hero heading breaks at a different point and the paragraph is set in a narrower
+measure than Chromium's) and the centred masthead band coming out slightly short,
+which shifts every band below it.
 
 ## Build
 
@@ -95,10 +116,14 @@ failing the build.
 ## Usage
 
 ```
-./build/nordwind https://getbootstrap.com/ -w 1280 -o out/bs.png
+./build/nordwind https://getbootstrap.com/ -w 1280 --vh 1200 -o out/bs.png
 ./build/nordwind samples/layout-rich.html -w 1000 -o out/layout.png
 ./build/nordwind samples/js-demo.html -w 900            # prints js 3/3 scripts ran
 ```
+
+`--vh` sets the viewport height that `vh` units and `100vh` resolve against;
+match it to the Chromium capture you are scoring against (the reference render
+in `out/baseline/` is 1280x1200).
 
 Diagnostics:
 

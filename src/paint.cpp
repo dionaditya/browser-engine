@@ -1080,8 +1080,11 @@ void paint_box_shadow(cairo_t* cr, const Box* box, double radius) {
         const int steps = std::max(3, std::min(14, static_cast<int>(blur / 2)));
         for (int i = 0; i < steps; ++i) {
             const double t = static_cast<double>(i) / (steps - 1);  // 0 = outer
-            const double grow = blur * (1.0 - t);
-            const double a = colour.a * (1.0 - t) * (1.0 - t) / steps * 2.0;
+            const double grow = blur * (1.0 - t);              // 0 = inner
+            // Alpha must fade to zero at the outer edge: the largest rect is
+            // painted first and is completely covered by every later one, so a
+            // peak at t=0 leaves a hard-edged dark halo around the box.
+            const double a = colour.a * t * t / steps * 2.0;
             if (a <= 0.001) continue;
             cairo_save(cr);
             cairo_set_source_rgba(cr, colour.r, colour.g, colour.b, std::min(1.0, a));
