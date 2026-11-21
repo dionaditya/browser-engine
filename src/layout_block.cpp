@@ -900,6 +900,15 @@ void layout_flex_column(Box* box, float x, float y, float width) {
         if (dw >= 0) cw = dw;
         else if (self != "stretch")
             cw = std::min(content_w, intrinsic_width(*c) + ml[i] + mr[i]);  // shrink-wrap
+        // max-width clamps a declared width too, and the clamped width is what
+        // crossorigin alignment must centre. Bootstrap's ad slot is
+        // width:100%; max-width:400px inside a column flex container: laying it
+        // out 1411-wide-then-clamped left it flush against the container edge.
+        const std::string& mx = c->style.max_width;
+        if (!mx.empty() && mx != "none") {
+            const float m = css_len(mx, content_w, -1);
+            if (m > 0) cw = std::min(cw, to_border_box(c, m));
+        }
         cursor += mt[i];
         float cx = content_x + ml[i];
         if (self != "stretch") {

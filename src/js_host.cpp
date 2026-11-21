@@ -1,6 +1,7 @@
 #include "js.h"
 
 #include "css.h"
+#include "layout.h"
 #include "page.h"
 #include "wasm.h"
 
@@ -13,6 +14,7 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "wasm_export.h"
@@ -41,6 +43,18 @@ struct Host {
     std::vector<Node*> handles{nullptr};
     std::vector<std::unique_ptr<Node>> detached;
     std::unordered_map<const Node*, int> handle_of;
+    // Script nodes that already executed. A page that sets innerHTML or appends
+    // a <script> makes the shim rescan the document; without this set every
+    // scan re-ran the page's whole script list *inside* an active guest call,
+    // which invalidates the exec env and surfaces as "guest malloc failed".
+    std::unordered_set<int32_t> ran_scripts;
+    // Guest-eval nesting depth. A page script that appends a <script> asks the
+    // host to evaluate it from inside a live guest call; doing that re-enters
+    // wasm_runtime_call_wasm and invalidates the outer exec env ("guest malloc
+    // failed", "invalid exec env"). Queue instead, drain at depth 0.
+    int guest_depth = 0;
+    struct PendingScript { std::string url; int is_module; int32_t handle; };
+    std::vector<PendingScript> pending_scripts;
 };
 
 Host* g_host = nullptr;
@@ -329,9 +343,22 @@ void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
     Node* n = node_for(h);
     if (!n || !html) return;
     auto parsed = parse_html(html);
-    Node* frag = body_of(parsed.get());
+    // A fragment that *starts* with <style> is placed under the implied <head>
+    // by the tree builder, so taking only body children dropped it. Carbon's ad
+    // markup is exactly that shape (a <style> block followed by the ad) and its
+    // CSS is what makes the ad a flex row, so take head children first.
     std::vector<std::unique_ptr<Node>> moved;
-    moved.swap(frag->children);
+    std::function<void(Node*)> harvest = [&](Node* parent) {
+        for (auto& c : parent->children) {
+            if (c->type == NodeType::Element && (c->tag == "head" || c->tag == "body" || c->tag == "html")) {
+                harvest(c.get());
+            } else {
+                moved.push_back(std::move(c));
+            }
+        }
+        parent->children.clear();
+    };
+    harvest(parsed.get());
     n->children.clear();
     for (auto& child : moved) {
         if (child->type == NodeType::Element) {
@@ -378,7 +405,10 @@ bool eval_classic(const std::string& code, const std::string& label) {
     if (!g_host || !g_host->inst) return false;
     uint32_t rc = 0;
     std::string err;
-    if (!g_host->inst->call_with_strings("nw_js_eval", code, label, rc, err)) {
+    ++g_host->guest_depth;
+    const bool called = g_host->inst->call_with_strings("nw_js_eval", code, label, rc, err);
+    --g_host->guest_depth;
+    if (!called) {
         g_host->logs += "eval failed: " + err + "\n";
         ++g_host->errors;
         return false;
@@ -398,7 +428,10 @@ bool eval_module(const std::string& code, const std::string& label) {
     }
     uint32_t rc = 0;
     std::string err;
-    if (!g_host->inst->call_with_strings("nw_js_eval_module", code, label, rc, err)) {
+    ++g_host->guest_depth;
+    const bool called = g_host->inst->call_with_strings("nw_js_eval_module", code, label, rc, err);
+    --g_host->guest_depth;
+    if (!called) {
         g_host->logs += "module eval failed: " + err + "\n";
         ++g_host->errors;
         return false;
@@ -410,8 +443,20 @@ bool eval_module(const std::string& code, const std::string& label) {
 }
 
 // Script element inserted by page code (webpack chunk loading, analytics, ...).
-int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module) {
+int32_t nat_viewport(wasm_exec_env_t, int32_t which) {
+    return which == 1 ? static_cast<int32_t>(g_viewport_height)
+                      : static_cast<int32_t>(g_viewport_width);
+}
+
+int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module, int32_t handle) {
     if (!g_host || !url) return -1;
+    if (handle && g_host->ran_scripts.count(handle)) return 0;
+    if (handle) g_host->ran_scripts.insert(handle);
+    if (g_host->guest_depth > 0) {
+        // Queued, not evaluated: see Host::guest_depth.
+        g_host->pending_scripts.push_back({url, static_cast<int>(is_module), handle});
+        return 0;
+    }
     std::string body;
     std::string err;
     if (!fetch_url(url, body, err)) {
@@ -446,7 +491,8 @@ NativeSymbol kSymbols[] = {
     {"nw_html_set", reinterpret_cast<void*>(nat_set_html), "(i$)", nullptr},
     {"nw_style_set", reinterpret_cast<void*>(nat_set_style), "(i$$)", nullptr},
     {"nw_style_get", reinterpret_cast<void*>(nat_get_style), "(i$*~)i", nullptr},
-    {"nw_run_script", reinterpret_cast<void*>(nat_run_script), "($i)i", nullptr},
+    {"nw_run_script", reinterpret_cast<void*>(nat_run_script), "($ii)i", nullptr},
+    {"nw_viewport", reinterpret_cast<void*>(nat_viewport), "(i)i", nullptr},
 };
 
 bool register_natives(std::string& err) {
@@ -578,6 +624,34 @@ bool run_js_file(const std::string& path, const std::string& engine_wasm, std::s
     return ok;
 }
 
+// Runs scripts the page asked for while a guest call was still active (a
+// <script> appended from JS). Each entry is evaluated at top level, one at a
+// time, and may itself queue more.
+static void drain_pending_scripts(Host& host, JsReport& report) {
+    int guard = 0;
+    while (!host.pending_scripts.empty() && ++guard < 64) {
+        auto item = std::move(host.pending_scripts.front());
+        host.pending_scripts.erase(host.pending_scripts.begin());
+        std::string body;
+        std::string err;
+        if (!fetch_url(item.url, body, err)) {
+            host.logs += "fetch failed " + item.url + ": " + err + "\n";
+            ++report.scripts_failed;
+            continue;
+        }
+        const size_t before = host.logs.size();
+        const int before_err = host.errors;
+        ++report.scripts_seen;
+        const bool ok = item.is_module ? eval_module(body, item.url) : eval_classic(body, item.url);
+        if (ok && host.errors == before_err) {
+            ++report.scripts_run;
+        } else {
+            ++report.scripts_failed;
+            if (report.first_error.empty()) report.first_error = host.logs.substr(before, 200);
+        }
+    }
+}
+
 JsReport run_scripts(Node* doc, const std::string& base_url) {
     JsReport report;
 
@@ -653,6 +727,9 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         }
         if (code.empty()) continue;
 
+        // Mark it before evaluating: a script may itself append a <script> that
+        // makes the shim rescan, and that rescan must not run this node again.
+        host.ran_scripts.insert(intern(script));
         const size_t before = host.logs.size();
         const int before_err = host.errors;
         const bool ok = kind == ScriptKind::Module ? eval_module(code, label) : eval_classic(code, label);
@@ -670,6 +747,8 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         }
     }
 
+    drain_pending_scripts(host, report);
+
     // Page code schedules work from timers and promise jobs; drain them so the
     // DOM it builds is present when layout runs.
     for (int i = 0; i < 4; ++i) {
@@ -678,6 +757,7 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         if (!inst->call_with_strings("nw_js_eval", "typeof __nw_run_timers === 'function' && __nw_run_timers()",
                                      "<timers>", rc, terr))
             break;
+        drain_pending_scripts(host, report);
         if (!host.logs.empty() && host.logs.size() > 4000000) break;
     }
 

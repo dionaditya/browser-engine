@@ -223,9 +223,13 @@ const char* const kDomShim = R"NW_SHIM((function () {
     set innerText(v) { __nw_text_set(this.__h, String(v)); },
     get outerText() { return __nw_text(this.__h); },
     get innerHTML() { return __nw_text(this.__h); },
-    set innerHTML(v) { __nw_html_set(this.__h, String(v)); this.__scripts(); },
+    // Scripts inserted through innerHTML never execute in a browser; only a
+    // script element appended to the tree does. Rescanning here re-ran every
+    // script on the page from inside a live guest call (Carbon's ad markup is
+    // written with innerHTML), which is what broke the exec env.
+    set innerHTML(v) { __nw_html_set(this.__h, String(v)); },
     get outerHTML() { return __nw_text(this.__h); },
-    insertAdjacentHTML: function (pos, html) { __nw_html_set(this.__h, String(html)); this.__scripts(); },
+    insertAdjacentHTML: function (pos, html) { __nw_html_set(this.__h, String(html)); },
     get children() { return childrenOf(this); },
     get childElementCount() { return childrenOf(this).length; },
     get firstElementChild() { return childrenOf(this)[0] || null; },
@@ -302,18 +306,19 @@ const char* const kDomShim = R"NW_SHIM((function () {
     setSelectionRange: function () {},
     select: function () {},
     getContext: function () { return null; },
+    // Runs *this* node if it is a script. A script inserted with appendChild
+    // executes; one that arrived inside innerHTML never does (HTML spec), and
+    // scanning the whole document here re-ran every script on the page — Carbon
+    // ships a copy of its own <script> inside its ad markup, so the loader ran
+    // twice and appended the ad twice.
     __scripts: function () {
-      var n = __nw_qcount('script');
-      for (var i = 0; i < n; i++) {
-        var el = makeElement(__nw_qat('script', i));
-        if (el && !el.__ran && el.src) {
-          el.__ran = true;
-          var isModule = (el.getAttribute('type') || '').indexOf('module') >= 0;
-          var rc = __nw_run_script(resolveURL(el.src), isModule ? 1 : 0);
-          if (rc === 0) fire(el, 'load');
-          else fire(el, 'error');
-        }
-      }
+      var tag = '';
+      try { tag = __nw_tag(this.__h); } catch (e) { return; }
+      if (tag !== 'script' || !this.src) return;
+      var isModule = (this.getAttribute('type') || '').indexOf('module') >= 0;
+      var rc = __nw_run_script(resolveURL(this.src), isModule ? 1 : 0, this.__h);
+      if (rc === 0) fire(this, 'load');
+      else fire(this, 'error');
     }
   };
 
@@ -353,6 +358,13 @@ const char* const kDomShim = R"NW_SHIM((function () {
   ['hidden', 'disabled', 'checked', 'required', 'readOnly', 'multiple', 'selected',
    'open', 'autofocus', 'defer', 'async'].forEach(function (k) {
     if (methodKeys.indexOf(k) < 0) methodKeys.push(k);
+  });
+  // Reflected string attributes (src, href, width, ...) are accessors installed
+  // with defineProperty as well, so Object.keys misses them and `el.src` read as
+  // undefined. Carbon parses its serve/placement params out of el.src, so the ad
+  // request went out as `/ads/.json?segment=placement:` and never returned ads.
+  Object.keys(reflected).forEach(function (k) {
+    if (reflected[k] && methodKeys.indexOf(k) < 0) methodKeys.push(k);
   });
   methodKeys.forEach(function (k) {
     var d = Object.getOwnPropertyDescriptor(shared, k);
@@ -485,18 +497,75 @@ const char* const kDomShim = R"NW_SHIM((function () {
              addEventListener: function () {}, removeEventListener: function () {}, onchange: null };
   };
   globalThis.devicePixelRatio = 1;
-  globalThis.innerWidth = 1280; globalThis.innerHeight = 800;
-  globalThis.outerWidth = 1280; globalThis.outerHeight = 800;
+  globalThis.innerWidth = __nw_viewport(0) || 1280;
+  globalThis.innerHeight = __nw_viewport(1) || 800;
+  globalThis.outerWidth = globalThis.innerWidth; globalThis.outerHeight = globalThis.innerHeight;
   globalThis.scrollX = 0; globalThis.scrollY = 0; globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
-  globalThis.screen = { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24 };
+  globalThis.screen = { width: globalThis.innerWidth, height: globalThis.innerHeight,
+                        availWidth: globalThis.innerWidth, availHeight: globalThis.innerHeight, colorDepth: 24 };
   function NoopObserver() {
     this.observe = function () {}; this.unobserve = function () {};
     this.disconnect = function () {}; this.takeRecords = function () { return []; };
   }
+  // IntersectionObserver/ResizeObserver must actually fire: Carbon's ad loader
+  // gates its JSON fetch behind rootObserve(), so a no-op observer means the ad
+  // never loads (an empty .bd-masthead-ad and a page ~480px short). The engine
+  // has no scroll position or live geometry to report, so the honest answer is
+  // "everything is on screen at its declared size": fire once per observe() on
+  // the timer queue, with the element's requested box.
+  function boxOf(el) {
+    var w = 0, h = 0;
+    try { var r = el.getBoundingClientRect(); w = r.width; h = r.height; } catch (e) {}
+    if (!w) { var a = parseInt(el.getAttribute ? el.getAttribute('width') : '', 10); if (a > 0) w = a; }
+    if (!h) { var b = parseInt(el.getAttribute ? el.getAttribute('height') : '', 10); if (b > 0) h = b; }
+    // No geometry before layout: report the viewport width rather than 0.
+    // Carbon toggles its narrow format when contentRect.width < 200.
+    if (!w) w = globalThis.innerWidth || 1280;
+    return { x: 0, y: 0, top: 0, left: 0, right: w, bottom: h, width: w, height: h };
+  }
   globalThis.MutationObserver = NoopObserver;
-  globalThis.IntersectionObserver = NoopObserver;
-  globalThis.ResizeObserver = NoopObserver;
+  globalThis.IntersectionObserver = function (cb) {
+    var live = true, seen = [];
+    this.observe = function (el) {
+      if (!live || typeof cb !== 'function') return;
+      // Once per element: Carbon's loader appends its whole ad tree from the
+      // callback, so a second delivery duplicated #carbonads and doubled the
+      // slot's height (160px became 302px).
+      // By node handle, not object identity: every query returns a fresh
+      // wrapper for the same node, so el !== el.
+      var key = (el && el.__h) || el;
+      if (seen.indexOf(key) >= 0) return;
+      seen.push(key);
+      schedule(function () {
+        if (!live) return;
+        var r = boxOf(el);
+        cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: r,
+              intersectionRect: r, rootBounds: null, time: Date.now() }], this);
+      }, 1, false);
+    };
+    this.unobserve = function () {};
+    this.disconnect = function () { live = false; };
+    this.takeRecords = function () { return []; };
+  };
+  globalThis.ResizeObserver = function (cb) {
+    this.observe = function (el) {
+      if (typeof cb !== 'function') return;
+      schedule(function () {
+        var r = boxOf(el);
+        cb([{ target: el, contentRect: r, borderBoxSize: [{ inlineSize: r.width, blockSize: r.height }],
+              contentBoxSize: [{ inlineSize: r.width, blockSize: r.height }] }], this);
+      }, 1, false);
+    };
+    this.unobserve = function () {};
+    this.disconnect = function () {};
+  };
   globalThis.PerformanceObserver = NoopObserver;
+  if (!globalThis.Image) {
+    globalThis.Image = function () {
+      var el = document.createElement('img');
+      return el;
+    };
+  }
   globalThis.requestIdleCallback = function (fn) { return schedule(function () { try { fn({ didTimeout: false, timeRemaining: function () { return 5; } }); } catch (e) {} }, 1, false); };
   globalThis.cancelIdleCallback = globalThis.clearTimeout;
   globalThis.structuredClone = function (v) {
