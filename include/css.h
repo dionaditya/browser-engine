@@ -26,12 +26,44 @@ struct Rule {
     // @media keeps its query, @supports its condition; both may be present.
     std::string media;
     std::string supports;
+    // @container prelude ("" = not inside a container query).
+    std::string container;
+    // Cascade layer this rule was written in (-1 = unlayered, which wins over
+    // every layer). The index is the layer's position in StyleSheet::layers.
+    int layer = -1;
     size_t order = 0;        // document order, for the cascade
+};
+
+// One @keyframes block: named steps keyed by their offset selector ("0%",
+// "from", "50%, 100%").
+struct KeyframeStep {
+    std::string selector;
+    std::vector<Declaration> decls;
+};
+
+struct KeyframeBlock {
+    std::string name;
+    std::vector<KeyframeStep> steps;
+};
+
+// One @font-face rule. `src` keeps the raw descriptor so the loader can pick
+// the first url() and the format hint.
+struct FontFace {
+    std::string family;
+    std::string src;
+    std::string weight = "normal";
+    std::string style = "normal";
 };
 
 struct StyleSheet {
     std::vector<Rule> rules;
+    // Layer order as declared (first mention wins): `@layer a, b;` registers
+    // both before any rule inside them is seen.
+    std::vector<std::string> layers;
+    std::vector<FontFace> font_faces;
+    std::vector<KeyframeBlock> keyframes;
     static StyleSheet parse(const std::string& css);
+    int layer_index(const std::string& name);
 };
 
 int selector_specificity(const std::string& selector);
@@ -133,6 +165,22 @@ struct ComputedStyle {
     std::string vertical_align = "baseline";
     std::string visibility = "visible";
     std::string cursor;
+    // ---- modern box/effect properties -------------------------------------
+    std::string transform = "none";        // translate()/scale()/rotate()/matrix()
+    std::string transform_origin = "50% 50%";
+    std::string box_shadow = "none";       // offset-x offset-y blur spread colour
+    std::string aspect_ratio = "auto";     // "16 / 9" or "1.5"
+    std::string object_fit = "fill";       // fill|contain|cover|none|scale-down
+    std::string object_position = "50% 50%";
+    std::string text_overflow = "clip";    // clip|ellipsis
+    std::string overflow_x = "visible";    // split axes (paint clipping)
+    std::string overflow_y = "visible";
+    std::string clip_path = "none";
+    std::string transition;                // parsed; a static render is the end state
+    std::string animation;                 // name duration ... (frozen at --anim-time)
+    std::string container_type = "normal"; // normal|inline-size|size
+    std::string container_name = "none";
+    std::string content;                   // ::before/::after generated content
 };
 
 // Applies `sheet` to `doc`: resolves the cascade (specificity, document order,

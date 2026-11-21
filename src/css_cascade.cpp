@@ -393,6 +393,10 @@ bool has_descendant_match(const Node* n, const std::string& arg) {
     return false;
 }
 
+// Defined below with the cascade context; :hover/:focus only match when the
+// caller forces the state.
+bool state_forced(const std::string& name);
+
 bool match_pseudo(const Node* n, const Pseudo& p) {
     const std::string& name = p.name;
     if (p.element) return true;  // ::before/::after/... approximated on the element
@@ -455,13 +459,18 @@ bool match_pseudo(const Node* n, const Pseudo& p) {
     }
     if (name == "open") return n->get_attr("open") != "";
     if (name == "placeholder-shown") return true;
-    if (name == "target" || name == "focus" || name == "focus-visible" || name == "focus-within" ||
-        name == "hover" || name == "active" || name == "visited" || name == "user-invalid" ||
-        name == "invalid" || name == "valid" || name == "indeterminate" || name == "autofill" ||
-        name == "default" || name == "fullscreen" || name == "modal" || name == "popover-open" ||
-        name == "playing" || name == "paused" ||
-        name == "defined" || name == "scope" || name == "selected") {
-        // Interactive states that a static render never enters.
+    if (name == "target") return state_forced("target");
+    if (name == "hover" || name == "focus" || name == "focus-visible" || name == "focus-within" ||
+        name == "active" || name == "visited") {
+        // Interactive states never arise in a static render unless the caller
+        // asks for one (`NW_STATE=hover,focus`), which is how a hover/focus
+        // shot is taken without an input pipeline.
+        return state_forced(name);
+    }
+    if (name == "user-invalid" || name == "invalid" || name == "valid" || name == "indeterminate" ||
+        name == "autofill" || name == "default" || name == "fullscreen" || name == "modal" ||
+        name == "popover-open" || name == "playing" || name == "paused" || name == "defined" ||
+        name == "scope" || name == "selected") {
         return false;
     }
     if (name == "lang" || name == "dir" || name == "state" || name == "current") return false;
@@ -1041,6 +1050,126 @@ static bool pseudo_paint_prop(const std::string& name) {
            name == "border-radius" || name == "box-shadow";
 }
 
+// Pseudo-element tail of a selector, or "" for a normal rule. `:after` and
+// `::after` both land on "after".
+std::string pseudo_name_of(const std::string& text) {
+    static const char* names[] = {"before", "after", "marker", "placeholder", "selection",
+                                  "first-line", "first-letter", "backdrop"};
+    std::string s = text;
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    for (const char* nm : names) {
+        const std::string one = std::string("::") + nm;
+        if (s.size() > one.size() && s.compare(s.size() - one.size(), one.size(), one) == 0) return nm;
+        const std::string two = std::string(":") + nm;
+        if (s.size() > two.size() && s.compare(s.size() - two.size(), two.size(), two) == 0) return nm;
+    }
+    return std::string();
+}
+
+// px length for the pre-layout approximations below (parse_length lives in css.h;
+// layout's css_px is not visible from the cascade unit).
+float len_px_or(const std::string& v, float fallback) {
+    if (v.empty() || v == "auto" || v == "none" || v == "normal") return fallback;
+    const Length l = parse_length(v, 16.0f, 16.0f);
+    if (!l.valid || l.is_auto || l.has_percent) return fallback;
+    return l.px;
+}
+
+// Approximate inline size of `el`: viewport, then each ancestor's declared
+// width (percentages against what its own parent gave it) minus its horizontal
+// padding and border. Layout has not run yet, and a container query has to be
+// answered *before* layout — this is the cheap stand-in, accurate for the
+// `width:100%; max-width:…` columns container queries are written against.
+float approx_inline_size(const Node* el, float viewport) {
+    std::vector<const Node*> chain;
+    for (const Node* p = el; p; p = p->parent) chain.push_back(p);
+    std::reverse(chain.begin(), chain.end());
+    float avail = viewport;
+    for (const Node* p : chain) {
+        if (p->type != NodeType::Element) continue;
+        auto it = p->computed_style.find("width");
+        float w = -1;
+        if (it != p->computed_style.end() && !it->second.empty() && it->second != "auto") {
+            const std::string& v = it->second;
+            if (v.back() == '%') w = avail * static_cast<float>(std::atof(v.c_str())) / 100.0f;
+            else w = len_px_or(v, -1);
+        }
+        const ComputedStyle s = style_of(p);
+        const float pad = len_px_or(s.padding_left, 0) + len_px_or(s.padding_right, 0) +
+                          2 * len_px_or(s.border_width, 0);
+        avail = w > 0 ? std::max(0.0f, w - pad) : std::max(0.0f, avail - pad);
+    }
+    return avail;
+}
+
+// One size comparison: "(min-width: 30rem)", "(width >= 400px)", "(inline-size > 20em)".
+bool container_term(const std::string& raw, float size) {
+    std::string t = lower(trim(raw));
+    if (!t.empty() && t.front() == '(' && t.back() == ')') t = trim(t.substr(1, t.size() - 2));
+    std::string prop, op, val;
+    const size_t colon = t.find(':');
+    if (colon != std::string::npos) {
+        prop = trim(t.substr(0, colon));
+        val = trim(t.substr(colon + 1));
+        op = prop.rfind("min-", 0) == 0 ? ">=" : (prop.rfind("max-", 0) == 0 ? "<=" : "=");
+    } else {
+        size_t at = t.find_first_of("<>=");
+        if (at == std::string::npos) return true;  // unknown feature: do not block
+        prop = trim(t.substr(0, at));
+        op = t.substr(at, t[at + 1] == '=' ? 2 : 1);
+        val = trim(t.substr(at + op.size()));
+    }
+    if (prop != "width" && prop != "inline-size" && prop != "min-width" && prop != "max-width")
+        return true;   // aspect-ratio/block-size etc: treat as satisfied
+    const float v = len_px_or(val, -1);
+    if (v < 0) return true;
+    if (op == ">=") return size >= v;
+    if (op == "<=") return size <= v;
+    if (op == ">") return size > v;
+    if (op == "<") return size < v;
+    return std::fabs(size - v) < 0.5f;
+}
+
+// True when the nearest container ancestor of `n` satisfies `cond`. A leading
+// identifier in the prelude is a container-name filter; without a qualifying
+// ancestor the query is false (CSS: an element that is not a container query
+// container answers nothing).
+bool container_matches(const Node* n, const std::string& cond, float viewport) {
+    const std::string c = lower(trim(cond));
+    if (c.empty()) return true;
+    std::string name, body = c;
+    if (!c.empty() && c.front() != '(') {
+        const size_t sp = c.find(' ');
+        if (sp != std::string::npos) {
+            name = c.substr(0, sp);
+            body = trim(c.substr(sp + 1));
+        }
+    }
+    const Node* container = nullptr;
+    for (const Node* p = n->parent; p; p = p->parent) {
+        if (p->type != NodeType::Element) continue;
+        auto it = p->computed_style.find("container-type");
+        const bool is_container = it != p->computed_style.end() && it->second != "normal" &&
+                                  !it->second.empty();
+        if (!is_container) continue;
+        if (!name.empty()) {
+            auto nm = p->computed_style.find("container-name");
+            if (nm == p->computed_style.end()) continue;
+            const std::string& names = nm->second;
+            if (names.find(name) == std::string::npos) continue;
+        }
+        container = p;
+        break;
+    }
+    if (!container) return false;
+    const float size = approx_inline_size(container, viewport);
+    for (const std::string& term : split_top_commas(body)) {
+        if (term.empty()) continue;
+        if (!container_term(term, size)) return false;
+    }
+    return true;
+}
+
 struct Candidate {
     int spec = 0;
     size_t order = 0;
@@ -1049,6 +1178,26 @@ struct Candidate {
     const Rule* owner = nullptr;
     const char* sel = "";
 };
+
+// Interactive states a static render can be asked to fake: `NW_STATE=hover`
+// (or `--state hover,focus`) makes :hover/:focus rules match, which is the only
+// way to screenshot a hover style without an input pipeline.
+bool state_forced(const std::string& name) {
+    const char* env = std::getenv("NW_STATE");
+    if (!env || !*env) return false;
+    const std::string states(env);
+    size_t at = 0;
+    while (at <= states.size()) {
+        const size_t comma = states.find(',', at);
+        std::string tok = states.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.front()))) tok.erase(tok.begin());
+        while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
+        if (tok == name) return true;
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+    }
+    return false;
+}
 
 const std::vector<std::string>& inherited_props() {
     static const std::vector<std::string> props = {
@@ -1091,6 +1240,8 @@ void index_rule(Index& index, size_t rule_no, const Rule& rule) {
 struct CascadeCtx {
     const Index* index = nullptr;
     float root_font = 16.0f;
+    float viewport = 1280.0f;
+    const std::vector<KeyframeBlock>* keyframes = nullptr;
     bool has_custom_scope = false;
 };
 
@@ -1295,16 +1446,100 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
 void walk(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
           CascadeCtx& ctx);
 
+// ---- animations (frozen) ---------------------------------------------------
+// A static render has no clock. Animations are therefore sampled at
+// NW_ANIM_TIME seconds (default 0 = the first frame), which is what a
+// screenshot at t=0 should show; a transition's *end* state is already the
+// declared value, so transitions need no sampling at all.
+
+float anim_time() {
+    static const float t = [] {
+        const char* s = std::getenv("NW_ANIM_TIME");
+        return s ? static_cast<float>(std::atof(s)) : 0.0f;
+    }();
+    return t;
+}
+
+// Step offset of a keyframe selector: "from"/"to"/"50%" (first of a list).
+float keyframe_offset(const std::string& sel) {
+    for (const std::string& piece : split_top_commas(sel)) {
+        std::string s = lower(trim(piece));
+        if (s == "from") return 0.0f;
+        if (s == "to") return 1.0f;
+        if (!s.empty() && s.back() == '%') {
+            const float v = static_cast<float>(std::atof(s.c_str())) / 100.0f;
+            return std::min(1.0f, std::max(0.0f, v));
+        }
+    }
+    return 0.0f;
+}
+
+// Name out of the `animation` shorthand: the first token that is not a time,
+// number, timing function, iteration keyword or fill/direction keyword.
+std::string animation_name_of(const std::string& shorthand, const std::string& longhand) {
+    if (!longhand.empty() && longhand != "none") {
+        const std::string first = trim(longhand.substr(0, longhand.find(',')));
+        return first;
+    }
+    static const char* keywords[] = {"linear", "ease", "ease-in", "ease-out", "ease-in-out",
+                                     "step-start", "step-end", "infinite", "normal", "reverse",
+                                     "alternate", "alternate-reverse", "none", "forwards",
+                                     "backwards", "both", "running", "paused", "initial"};
+    std::string cur;
+    std::vector<std::string> toks;
+    int depth = 0;
+    for (char c : shorthand) {
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        if (std::isspace(static_cast<unsigned char>(c)) && depth == 0) {
+            if (!cur.empty()) toks.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!cur.empty()) toks.push_back(cur);
+    for (const std::string& t : toks) {
+        const std::string lt = lower(t);
+        if (!lt.empty() && lt.back() == 's' && std::isdigit(static_cast<unsigned char>(lt[0])))
+            continue;  // 0.3s / 300ms
+        if (lt.find("cubic-bezier(") == 0 || lt.find("steps(") == 0) continue;
+        bool keyword = false;
+        for (const char* k : keywords) if (lt == k) keyword = true;
+        if (!keyword && !lt.empty() && std::isdigit(static_cast<unsigned char>(lt[0]))) continue;
+        if (!keyword) return t;
+    }
+    return std::string();
+}
+
 void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
                      CascadeCtx& ctx) {
     std::vector<const Rule*> rules;
     collect_candidates(n, *ctx.index, rules);
 
+    // Which ::before/::after layers generate a box: only those whose `content`
+    // is a real value. Everything else keeps the old paint-property
+    // approximation on the element (Carbon's ad card blurs through :after).
+    std::map<std::string, bool> generates;
+    for (const Rule* rule : rules) {
+        for (const ComplexSelector& cs : rule->selectors) {
+            const std::string pname = pseudo_name_of(cs.text);
+            if (pname.empty()) continue;
+            for (const Declaration& d : rule->decls) {
+                if (d.name != "content") continue;
+                const std::string v = lower(trim(d.value));
+                if (!v.empty() && v != "none" && v != "normal") generates[pname] = true;
+            }
+        }
+    }
+
     std::vector<Candidate> matched;
+    std::vector<Candidate> pseudo_matched;
+    std::vector<std::string> pseudo_names;
     matched.reserve(rules.size());
     for (const Rule* rule : rules) {
         int best = -1;
-        bool pseudo_el = false;
+        std::string pseudo;
         for (const ComplexSelector& cs : rule->selectors) {
             const Parts& parts = cached_complex(cs.text);
             if (parts.empty()) continue;
@@ -1312,18 +1547,44 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
             const int spec = parts.empty() ? cs.specificity : std::max(cs.specificity, spec_of_parts(parts));
             if (spec > best) {
                 best = spec;
-                pseudo_el = pseudo_element_selector(cs.text);
+                pseudo = pseudo_element_selector(cs.text) ? pseudo_name_of(cs.text) : std::string();
             }
         }
         if (best < 0) continue;
+        if (!rule->container.empty() && !container_matches(n, rule->container, ctx.viewport))
+            continue;
         const char* seltext = rule->selectors.empty() ? "" : rule->selectors.front().text.c_str();
+        const bool generating = !pseudo.empty() && generates[pseudo];
         for (const Declaration& d : rule->decls) {
-            if (pseudo_el && !pseudo_paint_prop(d.name)) continue;
-            matched.push_back({best, rule->order, d.important, &d, rule, seltext});
+            Candidate cand{best, rule->order, d.important, &d, rule, seltext};
+            if (pseudo.empty()) {
+                matched.push_back(cand);
+                continue;
+            }
+            pseudo_matched.push_back(cand);
+            pseudo_names.push_back(pseudo);
+            // A generated box paints its own background; without one the paint
+            // properties still ride on the element.
+            if (!generating && pseudo_paint_prop(d.name)) matched.push_back(cand);
         }
     }
-    std::stable_sort(matched.begin(), matched.end(), [](const Candidate& a, const Candidate& b) {
+    // Cascade order: !important, then layer (unlayered last = highest), then
+    // specificity, then document order. Layers compare *before* specificity:
+    // that inversion is the whole point of @layer.
+    auto layer_rank = [](const Candidate& c) {
+        return c.owner ? (c.owner->layer < 0 ? 1 << 30 : c.owner->layer) : 1 << 30;
+    };
+    std::stable_sort(matched.begin(), matched.end(), [&](const Candidate& a, const Candidate& b) {
         if (a.important != b.important) return !a.important;
+        const int la = layer_rank(a), lb = layer_rank(b);
+        if (la != lb) return la < lb;
+        if (a.spec != b.spec) return a.spec < b.spec;
+        return a.order < b.order;
+    });
+    std::stable_sort(pseudo_matched.begin(), pseudo_matched.end(), [&](const Candidate& a, const Candidate& b) {
+        if (a.important != b.important) return !a.important;
+        const int la = layer_rank(a), lb = layer_rank(b);
+        if (la != lb) return la < lb;
         if (a.spec != b.spec) return a.spec < b.spec;
         return a.order < b.order;
     });
@@ -1452,6 +1713,55 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         for (auto& e : expanded) style[e.first] = e.second;
     }
 
+    // ::before/::after: keep the cascaded values for the generated box. Custom
+    // properties resolve against this element (that is where they are defined).
+    n->pseudo_styles.clear();
+    for (size_t i = 0; i < pseudo_matched.size(); ++i) {
+        const Candidate& c = pseudo_matched[i];
+        std::map<std::string, std::string>& bucket = n->pseudo_styles[pseudo_names[i]];
+        const std::string value = resolve_vars(c.decl->value, lookup);
+        if (value.empty()) continue;
+        std::vector<std::pair<std::string, std::string>> expanded;
+        expand_declaration(c.decl->name, value, expanded);
+        for (auto& kv : expanded) bucket[kv.first] = kv.second;
+    }
+
+    // Frozen animation: sample `@keyframes` at NW_ANIM_TIME and layer the step's
+    // declarations on top of the specified style. Layout and paint then see a
+    // plain static style, which is exactly what a still frame is.
+    if (ctx.keyframes) {
+        auto ait = style.find("animation");
+        auto nit = style.find("animation-name");
+        const std::string anim =
+            animation_name_of(ait == style.end() ? std::string() : ait->second,
+                              nit == style.end() ? std::string() : nit->second);
+        if (!anim.empty() && anim != "none") {
+            for (const KeyframeBlock& kb : *ctx.keyframes) {
+                if (kb.name != anim) continue;
+                const float t = anim_time();
+                const KeyframeStep* chosen = nullptr;
+                float best = -1.0f;
+                for (const KeyframeStep& st : kb.steps) {
+                    const float off = keyframe_offset(st.selector);
+                    if (off <= t + 1e-4f && off >= best) {
+                        best = off;
+                        chosen = &st;
+                    }
+                }
+                if (!chosen) chosen = &kb.steps.front();
+                for (const Declaration& d : chosen->decls) {
+                    if (d.name == "animation" || d.name == "transition") continue;
+                    const std::string value = resolve_vars(d.value, lookup);
+                    if (value.empty()) continue;
+                    std::vector<std::pair<std::string, std::string>> expanded;
+                    expand_declaration(d.name, value, expanded);
+                    for (auto& kv : expanded) style[kv.first] = kv.second;
+                }
+                break;
+            }
+        }
+    }
+
     const ComputedStyle self = style_of(n);
     for (auto& child : n->children) walk(child.get(), self, props, ctx);
     if (pushed) props.pop_back();
@@ -1523,6 +1833,8 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
         CascadeCtx ctx;
         ctx.index = &index;
         ctx.root_font = root_font;
+        ctx.viewport = viewport_width;
+        ctx.keyframes = &sheet.keyframes;
         std::vector<const PropScope*> props;
         walk(doc, root_style, props, ctx);
     };
@@ -1609,6 +1921,21 @@ ComputedStyle style_of(const Node* n) {
     s.vertical_align = get("vertical-align", s.vertical_align);
     s.visibility = get("visibility", s.visibility);
     s.cursor = get("cursor", s.cursor);
+    s.transform = get("transform", s.transform);
+    s.transform_origin = get("transform-origin", s.transform_origin);
+    s.box_shadow = get("box-shadow", s.box_shadow);
+    s.aspect_ratio = get("aspect-ratio", s.aspect_ratio);
+    s.object_fit = get("object-fit", s.object_fit);
+    s.object_position = get("object-position", s.object_position);
+    s.text_overflow = get("text-overflow", s.text_overflow);
+    s.clip_path = get("clip-path", s.clip_path);
+    s.transition = get("transition", s.transition);
+    s.animation = get("animation", s.animation);
+    s.container_type = get("container-type", s.container_type);
+    s.container_name = get("container-name", s.container_name);
+    s.content = get("content", s.content);
+    s.overflow_x = get("overflow-x", get("overflow", s.overflow_x));
+    s.overflow_y = get("overflow-y", get("overflow", s.overflow_y));
     if (s.border_width == "0" || s.border_width.empty()) {
         // derive the summary width from the per-side values
         const Length tw = parse_length(s.border_top_width, 16, 16);

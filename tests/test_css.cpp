@@ -141,6 +141,64 @@ int main() {
         check(ok && std::abs(r - 0.5) < 0.01 && std::abs(a - 1.0) < 0.01, "color-mix opaque average");
     }
 
+    // Cascade layers: a later `@layer` beats an earlier one at equal
+    // specificity, and any unlayered rule beats every layer.
+    {
+        const std::string layered =
+            "@layer base, theme;\n"
+            "@layer theme { .a { color: rgb(1, 1, 1); } }\n"
+            "@layer base { .a { color: rgb(2, 2, 2); } }\n";
+        auto doc3 = parse_html("<html><body><p class=\"a\" id=\"lay\">x</p></body></html>");
+        apply_cascade(doc3.get(), StyleSheet::parse(layered));
+        check(doc3->find_by_id("lay")->computed_style["color"] == "rgb(1, 1, 1)",
+              "@layer: later layer wins over earlier at equal specificity");
+
+        auto doc4 = parse_html("<html><body><p class=\"a\" id=\"lay\">x</p></body></html>");
+        apply_cascade(doc4.get(), StyleSheet::parse(layered + ".a { color: rgb(3, 3, 3); }"));
+        check(doc4->find_by_id("lay")->computed_style["color"] == "rgb(3, 3, 3)",
+              "@layer: unlayered rule beats every layer");
+    }
+
+    // @container: the query answers against the nearest container-type
+    // ancestor's inline size, not the viewport.
+    {
+        const std::string css3 =
+            "#cont { width: 800px; container-type: inline-size; }\n"
+            "@container (min-width: 400px) { .q { color: rgb(10, 0, 0); } }\n"
+            "@container (min-width: 1000px) { .q { color: rgb(20, 0, 0); } }\n";
+        auto doc5 = parse_html(
+            "<html><body><div id=\"cont\"><p class=\"q\" id=\"cq\">x</p></div></body></html>");
+        apply_cascade(doc5.get(), StyleSheet::parse(css3), 1280.0f);
+        check(doc5->find_by_id("cq")->computed_style["color"] == "rgb(10, 0, 0)",
+              "@container: 800px container matches min-width:400px, not 1000px");
+    }
+
+    // @keyframes freeze at NW_ANIM_TIME (default 0 = the `from` frame).
+    {
+        const std::string css4 =
+            "@keyframes pulse { from { opacity: .2; } to { opacity: 1; } }\n"
+            "#k { animation: pulse 1s infinite; }\n";
+        auto doc6 = parse_html("<html><body><p id=\"k\">x</p></body></html>");
+        apply_cascade(doc6.get(), StyleSheet::parse(css4));
+        check(doc6->find_by_id("k")->computed_style["opacity"] == ".2",
+              "@keyframes sampled at t=0 applies the from-frame");
+    }
+
+    // :hover/:focus only when the state is forced, which is what makes a hover
+    // screenshot possible without an input pipeline.
+    {
+        const std::string css5 = ".h { color: rgb(9, 9, 9); } .h:hover { color: rgb(4, 4, 4); }";
+        auto doc7 = parse_html("<html><body><a class=\"h\" id=\"hv\">x</a></body></html>");
+        apply_cascade(doc7.get(), StyleSheet::parse(css5));
+        check(doc7->find_by_id("hv")->computed_style["color"] == "rgb(9, 9, 9)",
+              ":hover does not match by default");
+        setenv("NW_STATE", "hover,focus", 1);
+        apply_cascade(doc7.get(), StyleSheet::parse(css5));
+        check(doc7->find_by_id("hv")->computed_style["color"] == "rgb(4, 4, 4)",
+              "NW_STATE=hover makes :hover match");
+        unsetenv("NW_STATE");
+    }
+
     if (failures == 0) std::printf("test_css: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

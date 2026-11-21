@@ -207,8 +207,53 @@ std::string join_supports(const std::string& outer, const std::string& inner) {
     return "(" + outer + ") and (" + inner + ")";
 }
 
-void parse_rules(Ctx& ctx, size_t begin, size_t end, const std::string& media,
-                 const std::string& supports) {
+// Enclosing conditional/structural context of a rule: @media and @supports are
+// folded into strings (they are cheap to re-evaluate), @container keeps its own
+// prelude because it is evaluated per element, and @layer becomes an index.
+struct Pre {
+    std::string media;
+    std::string supports;
+    std::string container;
+    int layer = -1;
+};
+
+std::string unquote(const std::string& v) {
+    std::string s = trim(v);
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
+        s = s.substr(1, s.size() - 2);
+    return s;
+}
+
+void parse_rules(Ctx& ctx, size_t begin, size_t end, Pre pre);
+
+// `@keyframes name { 0% { ... } to { ... } }`: steps are plain blocks whose
+// selector is an offset. Parsed, not animated — the paint pass freezes them.
+void parse_keyframes(Ctx& ctx, const std::string& prelude, size_t begin, size_t end) {
+    KeyframeBlock block;
+    block.name = unquote(prelude);
+    if (block.name.empty()) return;
+    const std::string& css = ctx.css;
+    size_t i = begin;
+    while (true) {
+        i = skip_ws(css, i);
+        if (i >= end) break;
+        if (css[i] == '}') { ++i; continue; }
+        const size_t brace = find_top(css, i, '{');
+        if (brace == std::string::npos || brace >= end) break;
+        const size_t close = find_block_end(css, brace);
+        const size_t body_end = close == std::string::npos ? end : close;
+        KeyframeStep step;
+        step.selector = collapse_ws(trim(css.substr(i, brace - i)));
+        Rule tmp;
+        parse_declarations(css.substr(brace + 1, body_end - brace - 1), tmp);
+        step.decls = std::move(tmp.decls);
+        if (!step.selector.empty() && !step.decls.empty()) block.steps.push_back(std::move(step));
+        i = close == std::string::npos ? end : close + 1;
+    }
+    if (!block.steps.empty()) ctx.sheet.keyframes.push_back(std::move(block));
+}
+
+void parse_rules(Ctx& ctx, size_t begin, size_t end, Pre pre) {
     const std::string& css = ctx.css;
     size_t i = begin;
     while (true) {
@@ -225,23 +270,64 @@ void parse_rules(Ctx& ctx, size_t begin, size_t end, const std::string& media,
             const std::string name = lower(css.substr(i + 1, j - i - 1));
             const size_t stop = find_top(css, j, ';');
             const size_t brace = find_top(css, j, '{');
+            const std::string prelude = brace == std::string::npos ? std::string()
+                                        : trim(css.substr(j, brace - j));
+
+            if (name == "layer") {
+                if (brace == std::string::npos || (stop != std::string::npos && stop < brace)) {
+                    // `@layer a, b;` only fixes the order; no rules to descend into.
+                    for (const std::string& lay : split_selector_list(prelude)) {
+                        const std::string lname = trim(lay);
+                        if (!lname.empty()) ctx.sheet.layer_index(lname);
+                    }
+                    i = stop == std::string::npos ? end : stop + 1;
+                    continue;
+                }
+                const size_t close = find_block_end(css, brace);
+                const size_t body_end = close == std::string::npos ? end : close;
+                Pre inner = pre;
+                const std::string lname = trim(prelude);
+                if (!lname.empty()) inner.layer = ctx.sheet.layer_index(lname);
+                parse_rules(ctx, brace + 1, body_end, inner);
+                i = close == std::string::npos ? end : close + 1;
+                continue;
+            }
+
             if (brace == std::string::npos || (stop != std::string::npos && stop < brace)) {
                 i = stop == std::string::npos ? end : stop + 1;
                 continue;
             }
-            const std::string prelude = trim(css.substr(j, brace - j));
             const size_t close = find_block_end(css, brace);
             const size_t body_end = close == std::string::npos ? end : close;
             if (name == "media") {
-                parse_rules(ctx, brace + 1, body_end, join_media(media, prelude), supports);
+                Pre inner = pre;
+                inner.media = join_media(pre.media, prelude);
+                parse_rules(ctx, brace + 1, body_end, inner);
             } else if (name == "supports") {
-                parse_rules(ctx, brace + 1, body_end, media, join_supports(supports, prelude));
-            } else if (name == "layer") {
-                parse_rules(ctx, brace + 1, body_end, media, supports);
-            } else if (name == "scope") {
-                parse_rules(ctx, brace + 1, body_end, media, supports);
+                Pre inner = pre;
+                inner.supports = join_supports(pre.supports, prelude);
+                parse_rules(ctx, brace + 1, body_end, inner);
+            } else if (name == "container") {
+                Pre inner = pre;
+                inner.container = pre.container.empty() ? prelude : pre.container + " and " + prelude;
+                parse_rules(ctx, brace + 1, body_end, inner);
+            } else if (name == "scope" || name == "starting-style") {
+                parse_rules(ctx, brace + 1, body_end, pre);
+            } else if (name == "font-face") {
+                Rule tmp;
+                parse_declarations(css.substr(brace + 1, body_end - brace - 1), tmp);
+                FontFace face;
+                for (const Declaration& d : tmp.decls) {
+                    if (d.name == "font-family") face.family = unquote(d.value);
+                    else if (d.name == "src") face.src = d.value;
+                    else if (d.name == "font-weight") face.weight = d.value;
+                    else if (d.name == "font-style") face.style = d.value;
+                }
+                if (!face.family.empty() && !face.src.empty()) ctx.sheet.font_faces.push_back(std::move(face));
+            } else if (name == "keyframes" || name == "-webkit-keyframes") {
+                parse_keyframes(ctx, prelude, brace + 1, body_end);
             }
-            // @container, @font-face, @keyframes, @page, @property: unsupported.
+            // @property, @page, @namespace, @import: not supported.
             i = close == std::string::npos ? end : close + 1;
             continue;
         }
@@ -254,8 +340,10 @@ void parse_rules(Ctx& ctx, size_t begin, size_t end, const std::string& media,
         const std::string body = css.substr(brace + 1, body_end - brace - 1);
 
         Rule rule;
-        rule.media = media;
-        rule.supports = supports;
+        rule.media = pre.media;
+        rule.supports = pre.supports;
+        rule.container = pre.container;
+        rule.layer = pre.layer;
         rule.order = ctx.order++;
         parse_declarations(body, rule);
         if (!rule.decls.empty() && !selector_text.empty()) {
@@ -274,11 +362,18 @@ void parse_rules(Ctx& ctx, size_t begin, size_t end, const std::string& media,
 
 }  // namespace
 
+int StyleSheet::layer_index(const std::string& name) {
+    for (size_t i = 0; i < layers.size(); ++i)
+        if (layers[i] == name) return static_cast<int>(i);
+    layers.push_back(name);
+    return static_cast<int>(layers.size() - 1);
+}
+
 StyleSheet StyleSheet::parse(const std::string& raw_css) {
     StyleSheet sheet;
     const std::string css = strip_comments(raw_css);
     Ctx ctx{css, sheet};
-    parse_rules(ctx, 0, css.size(), std::string(), std::string());
+    parse_rules(ctx, 0, css.size(), Pre{});
     return sheet;
 }
 
