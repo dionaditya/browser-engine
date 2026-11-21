@@ -21,6 +21,25 @@ bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int 
                          const std::string& background = "#ffffff", float scroll_y = 0,
                          float scale = 1.0f);
 
+// Shift the pixels already in a device-scale buffer by `dy_rows` (positive =
+// content moves up, i.e. scrolling down), leaving the exposed rows undefined.
+// Done through cairo so its notion of the surface cannot overwrite the move.
+void scroll_buffer(std::vector<unsigned char>& out, int stride, int width, int height,
+                   int device, int dy_rows);
+
+// Paint only the document rows [y0, y1) (CSS px, *page* coordinates) into an
+// existing device-scale buffer, leaving every other pixel untouched. This is the
+// scroll fast path: shift the previous frame, repaint the band that came into
+// view (plus the bands a sticky/fixed box can occupy), and nothing else.
+bool paint_rows_into(std::vector<unsigned char>& out, int stride, int width, int height,
+                     const Layout& layout, const std::string& background, float scroll_y,
+                     float scale, int device, float y0, float y1);
+
+// The viewport scrollbar, redrawn over an existing buffer (surface space, no page
+// translate) — it is viewport-anchored, so a scrolled frame cannot blit it.
+void paint_chrome_into(std::vector<unsigned char>& out, int stride, int width, int height,
+                       const Layout& layout, float scroll_y, int device);
+
 // Same render as a raw buffer for a native window: premultiplied ARGB32, which
 // is BGRA byte order on little-endian (cairo's own layout, so a CGImage can
 // wrap it directly with kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little).

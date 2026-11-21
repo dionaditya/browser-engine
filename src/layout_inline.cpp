@@ -320,6 +320,7 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
         tb.line_height = max_lh;
         tb.bold = bold;
         tb.color = color;
+        if (Font* face = load_font_for(family, fs, bold)) tb.glyphs = shape_text(*face, text);
         box.textboxes.push_back(std::move(tb));
         cursor += box.textboxes.back().advance;
         i = j;

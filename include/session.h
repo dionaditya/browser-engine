@@ -37,6 +37,14 @@ struct Session {
     // without an event, so tick() can skip the (expensive) pending query
     // instead of paying for a guest eval 30 times a second.
     bool js_idle = false;
+    // Scroll fast path: which layout/scroll/device the pixels in frame_rgba
+    // belong to. A scroll that only moves the offset shifts those pixels and
+    // repaints the band that came into view, instead of repainting the page.
+    unsigned long long layout_epoch = 0;   // bumped by every re-layout
+    unsigned long long frame_epoch = 0;
+    float frame_scroll = 0;
+    int frame_device = 1;
+    bool frame_valid = false;
 
     void read_title();
     bool load(const std::string& url_in, int w, int h);

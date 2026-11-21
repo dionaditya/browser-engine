@@ -1,6 +1,7 @@
 #pragma once
 #include "css.h"
 #include "dom.h"
+#include "text.h"
 
 #include <memory>
 #include <string>
@@ -18,6 +19,11 @@ struct TextBox {
     bool bold = false;
     std::string color = "black";
     std::string family = "serif";
+    // Glyphs are shaped once, at layout time, and painted from here. Shaping at
+    // paint time meant HarfBuzz ran again for every text run on every frame
+    // (~500ms per Retina frame on getbootstrap) and, worse, it shared the FT face
+    // cairo rescales for the device — see Font::shape_face.
+    std::vector<Glyph> glyphs;
 };
 
 enum class BoxKind { Block, Inline, Text, Anonymous };

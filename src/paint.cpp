@@ -442,7 +442,9 @@ void draw_text(cairo_t* cr, const TextBox& tb) {
     const Rgb color = parse_color(tb.color);
     if (!color.ok) return;
 
-    const std::vector<Glyph> shaped = shape_text(*font, tb.text);
+    // Shaped at layout time; only a TextBox built at paint time (a form field's
+    // value) has none and shapes here.
+    const std::vector<Glyph> shaped = tb.glyphs.empty() ? shape_text(*font, tb.text) : tb.glyphs;
     if (shaped.empty()) return;
 
     // TextBox::y is the top of the line box; centre the face inside it.
@@ -562,6 +564,12 @@ void paint_image(cairo_t* cr, const Box* box) {
 // they must be painted after everything else, not in document order where the
 // sections below would paint over the dim.
 const std::vector<const Box*>* g_top_layer_skip = nullptr;
+// The band currently on screen, in page coordinates. The target surface is
+// viewport-sized, so a box that cannot land on it needs no work at all: no path
+// parsing, no pattern creation, no glyph array. On a page 87000px tall that is
+// the difference between painting the document and painting the window.
+float g_band_top = 0, g_band_bottom = 1e9f;
+bool g_band_valid = false;
 
 // `backdrop-filter: blur()` (Carbon's ad card blurs the photo behind its text).
 // Works in place on the ARGB32 image surface; premultiplied samples average
@@ -1253,7 +1261,7 @@ bool apply_clip_path(cairo_t* cr, const Box* box) {
     return true;
 }
 
-void paint_box(cairo_t* cr, const Box* box) {
+void paint_box(cairo_t* cr, const Box* box, bool cull) {
     if (!box) return;
 
     // `opacity` composites the whole element as one group, so overlapping
@@ -1282,6 +1290,12 @@ void paint_box(cairo_t* cr, const Box* box) {
         for (const Box* t : *g_top_layer_skip)
             if (t == box) return;
     }
+
+    // Off-screen subtree: nothing it paints can land on the surface. Shadows and
+    // transforms can reach outside the box, so the band carries a margin.
+    if (cull && g_band_valid && box->height >= 0 &&
+        (box->y > g_band_bottom || box->y + box->height < g_band_top))
+        return;
 
     const double radius = corner_radius(box);
 
@@ -1432,7 +1446,7 @@ void paint_box(cairo_t* cr, const Box* box) {
         cairo_rectangle(cr, fx, fy, fw, fh);
         cairo_clip(cr);
         cairo_translate(cr, fx - box->frame->root->x, fy - box->frame->root->y);
-        paint_box(cr, box->frame->root);
+        paint_box(cr, box->frame->root, false);
         cairo_restore(cr);
     }
 
@@ -1638,10 +1652,11 @@ void paint_box(cairo_t* cr, const Box* box) {
     std::stable_sort(negative.begin(), negative.end(), by_z);
     std::stable_sort(positive.begin(), positive.end(), by_z);
 
-    for (const Box* child : negative) paint_box(cr, child);
+    const bool child_cull = cull && !box->scroll_port && !box->frame;
+    for (const Box* child : negative) paint_box(cr, child, child_cull);
     for (const Box* child : box->children)
-        if (z_of(child) == 0) paint_box(cr, child);
-    for (const Box* child : positive) paint_box(cr, child);
+        if (z_of(child) == 0) paint_box(cr, child, child_cull);
+    for (const Box* child : positive) paint_box(cr, child, child_cull);
     if (box->scroll_port && box->width > 0 && box->height > 0) {
         // Classic scrollbar of the scrolled port: a 15px track with a
         // proportional thumb, painted in the scrolled coordinate space (undo the
@@ -1680,6 +1695,27 @@ void paint_box(cairo_t* cr, const Box* box) {
 }  // namespace
 
 namespace {
+// The viewport scrollbar. It lives in surface space (no page translate), so a
+// scrolled frame can redraw just its 15px strip instead of repainting the page.
+void paint_viewport_scrollbar(cairo_t* cr, const Layout& layout, int width, int height,
+                              float scroll_y) {
+    const float doc_h = layout.root ? layout.root->height : 0.0f;
+    if (!(doc_h > layout.viewport_height + 0.5f && layout.viewport_height > 0 && width > 20)) return;
+    const double track_w = 15.0;
+    const double px = width - track_w;
+    const double ph = std::min<double>(height, layout.viewport_height);
+    cairo_set_source_rgb(cr, 241 / 255.0, 241 / 255.0, 241 / 255.0);
+    cairo_rectangle(cr, px, 0, track_w, ph);
+    cairo_fill(cr);
+    const double thumb_h = std::max(24.0, ph * std::min(1.0, ph / doc_h));
+    const double max_scroll = std::max(1.0, static_cast<double>(doc_h - layout.viewport_height));
+    const double travel = std::max(0.0, ph - thumb_h);
+    const double thumb_y = travel * (scroll_y / max_scroll);
+    cairo_set_source_rgb(cr, 193 / 255.0, 193 / 255.0, 193 / 255.0);
+    cairo_rectangle(cr, px + 2, thumb_y + 2, track_w - 4, thumb_h - 4);
+    cairo_fill(cr);
+}
+
 // Rasterises the page into a fresh image surface. One surface per frame: the
 // live view server re-renders whenever the DOM or the scroll offset changed, and
 // a cached surface that is painted over twice would smear the previous frame.
@@ -1705,6 +1741,10 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     // the whole tree is painted through one CTM, exactly like a browser zoom.
     // `device` (Retina) multiplies that again without touching layout.
     if (scale * device != 1.0f) cairo_scale(cr, scale * device, scale * device);
+    // Visible band in page coordinates, with room for shadows and sticky boxes.
+    g_band_top = scroll_y - 80.0f;
+    g_band_bottom = scroll_y + static_cast<float>(height) / std::max(0.1f, scale) + 80.0f;
+    g_band_valid = true;
     // Scroll offset: the page is painted at absolute coordinates, so scrolling
     // is a translation of everything except `position: fixed` (which is anchored
     // to the viewport and therefore already correct for the scrolled window).
@@ -1726,31 +1766,14 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
         if (std::getenv("NW_DEBUG_LAYER"))
             std::fprintf(stderr, "paint: top layer %zu dialog(s)\n", top_layer.size());
         g_top_layer_skip = &top_layer;
-        paint_box(cr, layout.root);
+        paint_box(cr, layout.root, true);
         g_top_layer_skip = nullptr;
-        for (const Box* b : top_layer) paint_box(cr, b);
+        for (const Box* b : top_layer) paint_box(cr, b, false);
     } else {
-        paint_box(cr, layout.root);
+        paint_box(cr, layout.root, true);
     }
-    // Documents taller than the viewport get the viewport scrollbar, drawn over
-    // the viewport height (a full-page render is taller than the scrolled view:
-    // Chromium's own capture shows the bar only across the window).
-    const float doc_h = layout.root ? layout.root->height : 0.0f;
-    if (doc_h > layout.viewport_height + 0.5f && layout.viewport_height > 0 && width > 20) {
-        const double track_w = 15.0;
-        const double px = width - track_w;
-        const double ph = std::min<double>(height, layout.viewport_height);
-        cairo_set_source_rgb(cr, 241 / 255.0, 241 / 255.0, 241 / 255.0);
-        cairo_rectangle(cr, px, 0, track_w, ph);
-        cairo_fill(cr);
-        const double thumb_h = std::max(24.0, ph * std::min(1.0, ph / doc_h));
-        const double max_scroll = std::max(1.0, static_cast<double>(doc_h - layout.viewport_height));
-        const double travel = std::max(0.0, ph - thumb_h);
-        const double thumb_y = travel * (scroll_y / max_scroll);
-        cairo_set_source_rgb(cr, 193 / 255.0, 193 / 255.0, 193 / 255.0);
-        cairo_rectangle(cr, px + 2, thumb_y + 2, track_w - 4, thumb_h - 4);
-        cairo_fill(cr);
-    }
+    g_band_valid = false;   // selection and the frame's own chrome are never culled
+    paint_viewport_scrollbar(cr, layout, width, height, scroll_y);
     // Selection highlight: page coordinates, same CTM as the page, so it lands
     // on the glyphs whether the frame is scrolled or zoomed.
     paint_selection(cr, layout, scroll_y, scale);
@@ -1769,6 +1792,95 @@ cairo_status_t write_png_chunk(void* closure, const unsigned char* data, unsigne
     return CAIRO_STATUS_SUCCESS;
 }
 }  // namespace
+
+void scroll_buffer(std::vector<unsigned char>& out, int stride, int width, int height,
+                   int device, int dy_rows) {
+    if (width < 1 || height < 1 || device < 1 || dy_rows == 0) return;
+    cairo_surface_t* surface = cairo_image_surface_create_for_data(
+        out.data(), CAIRO_FORMAT_ARGB32, width * device, height * device, stride);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return;
+    }
+    const long row_bytes = static_cast<long>(width) * device * 4;
+    const long total = static_cast<long>(height) * device;
+    unsigned char* p = cairo_image_surface_get_data(surface);
+    if (p && std::labs(static_cast<long>(dy_rows)) < total) {
+        if (dy_rows > 0)
+            std::memmove(p, p + static_cast<long>(dy_rows) * row_bytes,
+                         static_cast<size_t>(total - dy_rows) * row_bytes);
+        else
+            std::memmove(p + (-static_cast<long>(dy_rows)) * row_bytes, p,
+                         static_cast<size_t>(total + dy_rows) * row_bytes);
+    }
+    // cairo has to be told the pixels moved, or its flush writes the pre-shift
+    // snapshot back over them.
+    cairo_surface_mark_dirty(surface);
+    cairo_surface_flush(surface);
+    cairo_surface_destroy(surface);
+}
+
+bool paint_rows_into(std::vector<unsigned char>& out, int stride, int width, int height,
+                     const Layout& layout, const std::string& background, float scroll_y,
+                     float scale, int device, float y0, float y1) {
+    if (width < 1 || height < 1 || device < 1) return false;
+    const long row_bytes = static_cast<long>(width) * device * 4;
+    if (stride < row_bytes) return false;
+    if (out.size() < static_cast<size_t>(stride) * static_cast<size_t>(height) * device)
+        return false;
+    if (y1 <= y0) return true;
+
+    cairo_surface_t* surface = cairo_image_surface_create_for_data(
+        out.data(), CAIRO_FORMAT_ARGB32, width * device, height * device, stride);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return false;
+    }
+    cairo_t* cr = cairo_create(surface);
+    // Clip first, in surface space: everything below paints only this band.
+    const double top = (static_cast<double>(y0) - scroll_y) * device;
+    const double band = (static_cast<double>(y1) - static_cast<double>(y0)) * device;
+    cairo_rectangle(cr, 0, top, width * device, band);
+    cairo_clip(cr);
+
+    const Rgb bg = parse_color(background);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    if (bg.ok) {
+        set_source_color(cr, bg);
+        cairo_paint(cr);
+    }
+    if (scale * device != 1.0f) cairo_scale(cr, scale * device, scale * device);
+    g_band_top = y0 - 80.0f;
+    g_band_bottom = y1 + 80.0f;
+    g_band_valid = true;
+    if (scroll_y > 0) cairo_translate(cr, 0, -scroll_y);
+    paint_box(cr, layout.root, true);
+    g_band_valid = false;
+    cairo_surface_mark_dirty(surface);
+    cairo_surface_flush(surface);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    return true;
+}
+
+void paint_chrome_into(std::vector<unsigned char>& out, int stride, int width, int height,
+                       const Layout& layout, float scroll_y, int device) {
+    if (width < 1 || height < 1 || device < 1) return;
+    cairo_surface_t* surface = cairo_image_surface_create_for_data(
+        out.data(), CAIRO_FORMAT_ARGB32, width * device, height * device, stride);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return;
+    }
+    cairo_t* cr = cairo_create(surface);
+    cairo_scale(cr, device, device);
+    paint_viewport_scrollbar(cr, layout, width, height, scroll_y);
+    cairo_surface_mark_dirty(surface);
+    cairo_surface_flush(surface);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+}
 
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
                   const std::string& background, float scroll_y, float scale, int device) {

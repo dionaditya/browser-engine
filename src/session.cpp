@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 
 namespace nordwind {
@@ -59,6 +60,8 @@ bool Session::load(const std::string& url_in, int w, int h) {
 }
 
 bool Session::relayout() {
+    ++layout_epoch;
+    frame_valid = false;
     apply_cascade_incremental(doc, *sheet);
     auto l = compute_layout(doc, static_cast<float>(width), base_url);
     if (!l || !l->root) return false;
@@ -71,6 +74,7 @@ bool Session::relayout() {
 // only fire if the page is laid out again at the new width.
 void Session::resize(int w, int h) {
     if (w < 1 || h < 1 || (w == width && h == height)) return;
+    frame_valid = false;
     width = w;
     height = h;
     g_viewport_height = static_cast<float>(h);
@@ -118,6 +122,31 @@ bool Session::render() {
     return true;
 }
 
+namespace {
+// Bands a scrolled frame has to repaint in full besides the exposed strip: the
+// viewport-anchored things (sticky headers, fixed bars) moved relative to the
+// pixels we just shifted, and a modal sits in the top layer. Chromium puts those
+// on their own composited layers for exactly this reason.
+struct Bands {
+    float y0 = 1e9f, y1 = -1e9f;
+    bool any = false;
+    void add(float a, float b) {
+        if (a < y0) y0 = a;
+        if (b > y1) y1 = b;
+        any = true;
+    }
+};
+
+void collect_anchored(const Box* b, Bands& bands, bool& modal, float extra) {
+    if (!b) return;
+    if (b->node && b->node->type == NodeType::Element && b->node->get_attr("data-nw-modal") == "1")
+        modal = true;
+    if (b->style.position == "sticky" || b->style.position == "fixed")
+        bands.add(b->y - extra - 8, b->y + b->height + 8);
+    for (const Box* c : b->children) collect_anchored(c, bands, modal, extra);
+}
+}  // namespace
+
 bool Session::render_rgba() {
     if (!layout || !layout->root) return false;
     const int page_h = static_cast<int>(std::ceil(layout->root->height));
@@ -125,14 +154,64 @@ bool Session::render_rgba() {
     scroll_y = std::min(std::max(0.0f, scroll_y), max_scroll);
     if (doc) doc->scroll_y = scroll_y;
     const int view_h = std::max(1, std::min(height, page_h > 0 ? page_h : height));
+    const int device = std::max(1, static_cast<int>(std::lround(scale)));
+    const float dy = scroll_y - frame_scroll;
+
+    // Scroll fast path. Everything it needs is that the pixels in frame_rgba are
+    // a full paint of this exact layout at this exact size and scale: then moving
+    // the offset is a row shift plus the exposed band, not a repaint of the page
+    // (~500ms at 2x on getbootstrap, which is why scrolling crawled).
+    bool can_blit = frame_valid && frame_epoch == layout_epoch && frame_device == device &&
+                    frame_w == width && frame_h == view_h && frame_stride > 0 &&
+                    std::fabs(dy) > 0.4f && std::fabs(dy) < view_h - 1 &&
+                    (doc == nullptr || doc->get_attr("data-nw-selection").empty()) &&
+                    // Opt-in: shifting the frame is 3-4x cheaper, but an anchored
+                    // (sticky/fixed) box that the scroll pass moved cannot be
+                    // blitted away, and the frosted navbar showed the hero text
+                    // through it. Chromium solves that with a composited layer per
+                    // anchored element; until this engine has one, the default is
+                    // a full repaint — a slow correct frame beats a fast seam.
+                    std::getenv("NW_SCROLL_BLIT") != nullptr &&
+                    std::getenv("NW_NO_SCROLL_BLIT") == nullptr &&
+                    frame_rgba.size() >= static_cast<size_t>(frame_stride) * view_h * device;
+    Bands bands;
+    if (can_blit) {
+        bool modal = false;
+        collect_anchored(layout->root, bands, modal, std::fabs(dy));
+        if (modal) can_blit = false;   // the top layer is viewport-anchored too
+    }
+
+    if (can_blit) {
+        scroll_buffer(frame_rgba, frame_stride, width, view_h, device,
+                      static_cast<int>(std::lround(dy)) * device);
+        // Exposed band, in page coordinates (the band paint clips in surface space).
+        if (dy > 0)
+            paint_rows_into(frame_rgba, frame_stride, width, view_h, *layout, "#ffffff", scroll_y,
+                            scale, device, scroll_y + static_cast<float>(view_h) - dy - 4,
+                            scroll_y + static_cast<float>(view_h) + 4);
+        else
+            paint_rows_into(frame_rgba, frame_stride, width, view_h, *layout, "#ffffff", scroll_y,
+                            scale, device, scroll_y - 4, scroll_y + (-dy) + 4);
+        if (bands.any)
+            paint_rows_into(frame_rgba, frame_stride, width, view_h, *layout, "#ffffff", scroll_y,
+                            scale, device, bands.y0, bands.y1);
+        paint_chrome_into(frame_rgba, frame_stride, width, view_h, *layout, scroll_y, device);
+        frame_scroll = scroll_y;
+        dirty = false;
+        return true;
+    }
+
     frame_w = width;
     frame_h = view_h;
     int stride = 0;
-    const int device = std::max(1, static_cast<int>(std::lround(scale)));
     if (!paint_to_rgba_buffer(*layout, frame_rgba, stride, width, frame_h, "#ffffff",
                               scroll_y, 1.0f, device))
         return false;
     frame_stride = stride;
+    frame_scroll = scroll_y;
+    frame_device = device;
+    frame_epoch = layout_epoch;
+    frame_valid = true;
     dirty = false;
     return true;
 }
