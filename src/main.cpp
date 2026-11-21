@@ -3,7 +3,6 @@
 #include "js.h"
 #include "layout.h"
 
-#include <chrono>
 #include <memory>
 #include "wasm.h"
 #include "page.h"
@@ -172,9 +171,7 @@ int main(int argc, char** argv) {
 
     // Re-run cascade + layout on demand: a script that mutates the DOM and then
     // reads offsetWidth/getBoundingClientRect gets real numbers back.
-    int reflows = 0;
     set_reflow_hook([&] {
-        ++reflows;
         apply_cascade(doc.get(), *sheet_ptr);
         auto relayout = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
         (void)relayout;
@@ -183,11 +180,7 @@ int main(int argc, char** argv) {
     // No layout has been published yet: the first geometry read must build it.
     mark_layout_dirty();
 
-    const auto t_script0 = std::chrono::steady_clock::now();
     const JsReport js = run_scripts(doc.get(), page.base_url);
-    if (std::getenv("NW_DEBUG_TIME"))
-        std::fprintf(stderr, "nordwind: scripts %.2fs\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_script0).count());
     if (js.available) {
         std::printf("nordwind: js %d/%d scripts ran (%d failed)%s%s\n", js.scripts_run,
                     js.scripts_seen, js.scripts_failed, js.first_error.empty() ? "" : ": ",
@@ -198,22 +191,10 @@ int main(int argc, char** argv) {
 
     // Scripts may have injected stylesheets (a <style> element or a <link>) and
     // always leave the DOM changed: re-collect CSS, cascade and lay out again.
-    const auto t_css0 = std::chrono::steady_clock::now();
-    const std::string css2 = collect_css(doc.get(), page.base_url);
-    if (std::getenv("NW_DEBUG_TIME"))
-        std::fprintf(stderr, "nordwind: recollect css %.2fs (%zu bytes)\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_css0).count(),
-                     css2.size());
-    *sheet_ptr = StyleSheet::parse(css2);
+    *sheet_ptr = StyleSheet::parse(collect_css(doc.get(), page.base_url));
     load_font_faces(sheet_ptr->font_faces, page.base_url);
     apply_cascade(doc.get(), *sheet_ptr);
-    if (std::getenv("NW_DEBUG_REFLOW"))
-        std::fprintf(stderr, "nordwind: %d forced reflows during script execution\n", reflows);
-    const auto t_lay0 = std::chrono::steady_clock::now();
     auto layout = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
-    if (std::getenv("NW_DEBUG_TIME"))
-        std::fprintf(stderr, "nordwind: final layout %.2fs\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lay0).count());
     if (!layout || !layout->root) {
         std::fprintf(stderr, "nordwind: layout failed\n");
         return 1;

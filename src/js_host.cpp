@@ -816,12 +816,8 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     collect_styles(doc, styles);
     (void)styles;
 
-    if (std::getenv("NW_JS_LOG") && !host.logs.empty()) {
-        std::string tail = host.logs;
-        if (tail.size() > 4000) tail = tail.substr(tail.size() - 4000);
-        std::fprintf(stderr, "nordwind: js log:\n%s\n", tail.c_str());
-    }
-
+    // Page console output is kept in host.logs for the first script error only;
+    // a full dump is not a supported switch.
     // The instance stays alive so the CLI can dispatch input events (--click /
     // --hover) after layout; js_shutdown() releases it.
     g_live_inst = std::move(inst);

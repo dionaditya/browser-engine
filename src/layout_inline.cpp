@@ -570,10 +570,6 @@ float layout_inline(Box& box, float x, float start_y, float width) {
             break;
         }
     }
-    if (std::getenv("NW_DEBUG_IL") && total <= 0.0f && !pieces.empty())
-        std::fprintf(stderr, "[il0 <%s> pieces=%zu w=%.0f y=%.0f lh=%.1f fs=%s lh_css=%s]\n",
-                     box.node ? box.node->tag.c_str() : "?", pieces.size(), width, start_y,
-                     pieces[0].line_height, box.style.font_size.c_str(), box.style.line_height.c_str());
     return total;
 }
 
