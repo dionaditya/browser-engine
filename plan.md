@@ -43,6 +43,7 @@ Implemented (verified in source):
 | Text | HarfBuzz shaping + FreeType, fontconfig family matching, per-weight faces, `@font-face` webfonts, `line-height`, `letter-spacing`, `white-space`, `text-overflow: ellipsis`, SVG `<use>` sprites with own `viewBox` |
 | JS | QuickJS-in-wasm on WAMR: `querySelector(All)`, `classList`, `style`, `textContent`, `innerHTML` (no script re-exec), reflected attributes, `addEventListener`, timers, `fetch`/`XHR`, `localStorage`, firing `IntersectionObserver`/`ResizeObserver` shims, classic + module scripts (Bootstrap's 163 KB Pagefind search module runs to completion) |
 | JS gaps | `getComputedStyle` reads the cascade's computed declarations (not layout numbers); `MutationObserver` is a **no-op**; `offsetWidth`/`getBoundingClientRect` return 0; one layout pass after `run_scripts`, no reflow after mutation |
+| Interaction | capture/bubble event dispatch with `target`/`currentTarget`/`preventDefault`/`stopPropagation`, hit testing (`--click x,y`), `--hover`, `--scroll`, `:hover`/`:focus` from the synthetic pointer, `alert`/`confirm`/`prompt` with `--dialogs`, `<dialog>` + `::backdrop`, form-control widgets (input types, checkbox, radio, range, colour, select, progress, meter), `<iframe srcdoc|src>` rendering, Worker/serviceWorker/Cache shims |
 | Tooling | `tools/gt.py`, `gt_boxes.py`, `gt_fixtures.py`, `fidelity.py`, `cmp_render.py`, `run_fixtures.sh`, `--dump-boxes`, `--dump-hidden`, `--vh`, CTest |
 
 Still wrong, in the order it hurts the gate:
@@ -53,17 +54,19 @@ Still wrong, in the order it hurts the gate:
    the reason band match stays at 1/11.
 2. **Navbar is 59 px tall vs Chromium's 65** (missing the 1 px keyline plus a 5 px
    content difference), which shifts every band by ~6 px.
-3. **Geometry reads are stubs**: `offsetWidth`, `offsetHeight`, `clientWidth`,
-   `getBoundingClientRect()` all return 0 / zeros, and there is exactly one layout
-   pass after `run_scripts`. Any site that measures before drawing lands wrong.
-4. **No iframe rendering**: third-party ad slots (Carbon) stay empty.
-5. **No scroll model**: `overflow: scroll/auto` clips instead of scrolling;
-   `position: sticky` behaves as `relative`.
-6. **Animations/transitions are frozen** at a sampled `NW_ANIM_TIME`, not run on a
-   timeline.
-7. **`text-transform` is parsed but not applied**; `all: unset|revert` unsupported.
-8. Smaller: `npm i bootstrap@6.0.0- alpha.1` prints a space and clips inside
-   `pre`; `@import` is parsed but not fetched; no workers/service workers.
+3. **`MutationObserver` is still a no-op** and nothing re-lays out on its own
+   after the script drain finishes; geometry reads force a layout, but a widget
+   that waits for its own insertion callback never sees one.
+4. **Page WebAssembly is unsupported** (`WebAssembly.instantiate` rejects) and a
+   Worker runs in the same JS context — no isolation, no threads.
+5. **iframe scripts do not run**, so ad slots inside frames stay empty.
+6. **No scroll model**: `overflow: scroll/auto` clips instead of scrolling;
+   `position: sticky` behaves as `relative` (paint-level `--scroll` only).
+7. **Animations/transitions are frozen** at a sampled `NW_ANIM_TIME`, not run on
+   a timeline; `transitionend` is never fired.
+8. **`text-transform` is parsed but not applied**; `all: unset|revert` unsupported.
+9. Smaller: textarea drops its first line; `npm i bootstrap@6.0.0- alpha.1` prints
+   a space and clips inside `pre`; `@import` is parsed but not fetched.
 
 ---
 
