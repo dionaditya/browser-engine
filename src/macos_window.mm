@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 using namespace nordwind;
@@ -46,8 +47,17 @@ using namespace nordwind;
 @property(nonatomic, assign) BOOL lowResScroll;
 @property(nonatomic, assign) NSTimeInterval lastScroll;
 @property(nonatomic, assign) CGFloat fullScale;
+// Page time comes from the display link's timestamps, not from a fixed step: a
+// frame that is late or dropped must advance the clock by the real elapsed
+// time, or animations run slow and then jump.
+@property(nonatomic, assign) CFTimeInterval lastTick;
+// Cost of the last tick (JS + layout + paint), used to back the display link off
+// to a rate this engine can actually keep up with.
+@property(nonatomic, assign) double frameCostMs;
 - (void)setFrameImage;
 - (void)restoreScaleIfIdle;
+- (void)tick:(CFTimeInterval)now;
+- (void)displayLinkFired:(id)link;
 @end
 
 @implementation NWPageView {
@@ -55,6 +65,7 @@ using namespace nordwind;
 }
 
 - (BOOL)isFlipped { return YES; }          // top-left origin, like the engine
+- (BOOL)isOpaque { return YES; }           // drawRect: fills the whole bounds
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)e { (void)e; return YES; }
 
@@ -213,6 +224,60 @@ using namespace nordwind;
     [self repaintIfChanged:view_render(_page)];
 }
 
+// One frame of page time, driven by the display link (see run_native_window).
+// Everything a real engine does per frame is here, in this order:
+//
+//   * page time advances by the *elapsed* time since the last tick, taken from
+//     the display link's target timestamps — never by a fixed 33ms. A tick that
+//     arrives late, or a tick the run loop dropped, must not slow the page's
+//     clock down (WWDC21 "Optimize for variable refresh rate displays": use
+//     targetTimestamp deltas, because callbacks do get skipped);
+//   * nothing is rendered when the page has no queued work — Gecko's
+//     nsRefreshDriver suspends when it has no refresh observers, and Chromium
+//     only produces a frame when there is damage. An NSTimer that repainted
+//     every 1/30s regardless was the jitter: a full 1280x900 repaint costs
+//     ~130ms here (509ms at 2x), so the window spent its whole life painting
+//     the same image and the run loop never got to process the click;
+//   * the frame is only handed to the view when its pixels differ.
+- (void)tick:(CFTimeInterval)now {
+    if (!_page) return;
+    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        _lastTick = now;   // hidden: keep the clock from jumping when shown again
+        return;
+    }
+    double dt = _lastTick > 0 ? (now - _lastTick) : (1.0 / 60.0);
+    _lastTick = now;
+    if (dt <= 0) dt = 1.0 / 60.0;
+    if (dt > 0.1) dt = 0.1;   // a long stall is one late frame, not five seconds
+
+    const CFTimeInterval t0 = CACurrentMediaTime();
+    [self restoreScaleIfIdle];
+    const bool ran = view_tick(_page, (float)(dt * 1000.0));
+    if (ran) [self setFrameImage];
+    _frameCostMs = (CACurrentMediaTime() - t0) * 1000.0;
+    // NW_DEBUG_TICK=1: one line per frame that actually did work. If the window
+    // keeps repainting on an idle page, this is what proves it and what shows
+    // the paint cost that starves input.
+    if (ran && std::getenv("NW_DEBUG_TICK"))
+        std::fprintf(stderr, "nordwind: tick dt=%.1fms work=%.1fms (painted)\n", dt * 1000.0,
+                     _frameCostMs);
+}
+
+- (void)displayLinkFired:(id)link {
+    // The display link gives the time the *next* frame is composited; page time
+    // follows that stamp, not the time the callback happened to run (a callback
+    // can start a few ms into the interval, and skipped callbacks mean the delta
+    // is two intervals, not one).
+    CFTimeInterval target = CACurrentMediaTime();
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+    if ([link respondsToSelector:@selector(targetTimestamp)])
+        target = [(CADisplayLink*)link targetTimestamp];
+#else
+    (void)link;
+#endif
+    [self tick:target];
+}
+
 static NSString* NWKeyName(NSEvent* e) {
     const unichar c = [[e charactersIgnoringModifiers] length]
                           ? [[e charactersIgnoringModifiers] characterAtIndex:0]
@@ -317,6 +382,31 @@ static NSString* NWKeyName(NSEvent* e) {
     if ([title length]) [((NSWindow*)note.object) setTitle:title];
 }
 
+// Moving the window to a display with a different backing scale (or the user
+// changing the resolution) is a *device pixel* change, not a re-flow: the view
+// must ask the engine for a frame at the new scale or every glyph stays at the
+// old one. AppKit reports it here and nowhere else.
+- (void)windowDidChangeBackingProperties:(NSNotification*)note {
+    (void)note;
+    if (!_page) return;
+    NSWindow* win = (NSWindow*)note.object;
+    const CGFloat scale = win.backingScaleFactor;
+    view_set_scale(_page, (float)scale);
+    if (_view) {
+        _view.fullScale = scale;
+        _view.lowResScroll = NO;
+        _view.lastTick = 0;   // re-prime the clock at the new cadence
+        [_view setFrameImage];
+    }
+}
+
+// Hidden or minimised: stop producing frames entirely (the display link keeps
+// firing; NSView's own link suspends itself off-screen, ours must not paint).
+- (void)windowDidChangeOcclusionState:(NSNotification*)note {
+    (void)note;
+    if (_view) _view.lastTick = 0;
+}
+
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     (void)sender;
     [NSApp terminate:nil];
@@ -390,19 +480,43 @@ int run_native_window(const ViewConfig& cfg) {
         [window makeFirstResponder:view];
         [NSApp activateIgnoringOtherApps:YES];
 
-        // Page time. Only queued work (timers, rAF, observers) makes this cost
-        // anything; an idle page ticks for free and view_tick returns false.
-        NSTimer* clock = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
-                                                         repeats:YES
-                                                           block:^(NSTimer* t) {
-                                                             (void)t;
-                                                             [view restoreScaleIfIdle];
-                                                             // Read the frame height again: a
-                                                             // mutation can make the page taller
-                                                             // or shorter.
-                                                             [view repaintIfChanged:view_tick(page, 33.0f)];
-                                                           }];
-        (void)clock;
+        // Page time. AppKit's own guidance (WWDC21, and the AppKit display-link
+        // API that replaced CVDisplayLink in macOS 14) is that a render loop
+        // follows the display, not a wall timer: an NSTimer drifts out of phase
+        // with vsync and its callbacks get dropped under load, which is what
+        // makes custom drawing hitch. NSView's display link also tracks the
+        // display the view is on and suspends itself while it is off-screen.
+        // Only work the page has queued costs anything: an idle page ticks for
+        // free because view_tick answers from the cache.
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        id frameLink = nil;
+        if (@available(macOS 14.0, *)) {
+            CADisplayLink* dl = [view displayLinkWithTarget:view selector:@selector(displayLinkFired:)];
+            if (dl) {
+                dl.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 120.0f, 60.0f);
+                [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+                frameLink = dl;
+            }
+        }
+#else
+        id frameLink = nil;
+#endif
+        // Pre-macOS 14 there is no AppKit display link. A 60 Hz common-mode
+        // timer is not vsync-locked, but the tick derives page time from the
+        // clock (never a fixed step) and only paints when something changed, so
+        // it costs cadence accuracy, not correctness.
+        NSTimer* fallback = nil;
+        if (frameLink == nil) {
+            fallback = [NSTimer timerWithTimeInterval:1.0 / 60.0
+                                              repeats:YES
+                                                block:^(NSTimer* t) {
+                                                  (void)t;
+                                                  [view tick:CACurrentMediaTime()];
+                                                }];
+            [[NSRunLoop mainRunLoop] addTimer:fallback forMode:NSRunLoopCommonModes];
+        }
+        (void)fallback;
+        (void)frameLink;
 
         std::printf("nordwind: native window %dx%d -> %s\n", cfg.width, cfg.height,
                     cfg.url.c_str());
@@ -413,7 +527,8 @@ int run_native_window(const ViewConfig& cfg) {
         // No teardown: [NSApp run] only returns from terminate:, i.e. on the way
         // out. The process exits here, and a queued draw must never see a closed
         // page handle.
-        (void)clock;
+        (void)fallback;
+        (void)frameLink;
         (void)delegate;
         (void)page;
         rc = 0;

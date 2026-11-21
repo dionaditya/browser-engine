@@ -66,7 +66,14 @@ int main() {
     check(px && !all_white(px, w, h, stride), "frame is not blank");
 
     const unsigned long long before = px ? checksum(px, w, h, stride) : 0;
-    check(view_tick(v, 16.0f) == false || true, "tick is safe on an idle page");
+    // An idle page must not repaint: the window's display link calls this every
+    // frame, and a tick that reported work on a page with nothing queued is what
+    // made the window repaint the same image forever.
+    check(view_tick(v, 16.0f) == false, "an idle tick reports no work");
+    check(view_tick(v, 16.0f) == false, "and stays idle on the next tick");
+    check(view_render(v) == false, "re-rendering unchanged pixels reports no change");
+    px = view_pixels(v, &w, &h, &stride);
+    check(px && checksum(px, w, h, stride) == before, "the frame did not move");
 
     // Click in the middle of the page: the dispatch path must not crash and must
     // repaint (a hover/active state or a script handler changes pixels).
@@ -123,6 +130,51 @@ int main() {
     check(view_type(v, "a") || true, "text dispatch is safe");
     check(view_selection(v).size() < (size_t)1 << 20, "selection text is readable");
 
+    view_close(v);
+
+    // ---- clicks: activation behavior, focus, navigation ---------------------
+    // samples/host-click.html puts one control per 60px band, so these
+    // coordinates are stable: button 0-64, link 60-120, checkbox 130-172,
+    // text field 200-244 (see --dump-boxes).
+    v = view_open(std::string(SAMPLE_DIR) + "/host-click.html", 400, 300);
+    check(view_error(v).empty(), "click fixture opens");
+    px = view_pixels(v, &w, &h, &stride);
+    unsigned long long base = px ? checksum(px, w, h, stride) : 0;
+
+    // <button onclick="…"> — the inline attribute handler has to run, and its
+    // DOM change has to reach the frame.
+    check(view_click(v, 100, 30), "clicking a button repaints");
+    px = view_pixels(v, &w, &h, &stride);
+    const unsigned long long after_btn = px ? checksum(px, w, h, stride) : 0;
+    check(after_btn != base, "the button's handler changed the frame");
+
+    // Checkbox: activation behavior toggles checkedness; clicking again restores
+    // the original frame (a toggle that only ever turns on is a classic bug).
+    check(view_click(v, 20, 145), "clicking a checkbox repaints");
+    px = view_pixels(v, &w, &h, &stride);
+    const unsigned long long after_cb = px ? checksum(px, w, h, stride) : 0;
+    check(after_cb != after_btn, "the checkbox drew its checked state");
+    view_click(v, 20, 145);
+    px = view_pixels(v, &w, &h, &stride);
+    check(px && checksum(px, w, h, stride) == after_btn, "clicking again unchecks it");
+
+    // A click moves focus, so typing lands in the field the user pressed.
+    const unsigned long long before_type = after_btn;
+    view_click(v, 100, 210);
+    view_type(v, "hi");
+    px = view_pixels(v, &w, &h, &stride);
+    check(px && checksum(px, w, h, stride) != before_type, "typed text appears in the field");
+    view_close(v);
+
+    // A link is the host's job: the click publishes the target, the host reloads.
+    v = view_open(std::string(SAMPLE_DIR) + "/host-click.html", 400, 300);
+    px = view_pixels(v, &w, &h, &stride);
+    const unsigned long long before_nav = px ? checksum(px, w, h, stride) : 0;
+    view_click(v, 100, 90);
+    check(view_url(v).find("host-click-target.html") != std::string::npos,
+          "clicking a link navigates the session");
+    px = view_pixels(v, &w, &h, &stride);
+    check(px && checksum(px, w, h, stride) != before_nav, "the target page is on screen");
     view_close(v);
     if (failures == 0) std::printf("test_host: ok\n");
     return failures == 0 ? 0 : 1;

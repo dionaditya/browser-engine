@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- Fixture for tests/test_host.cpp: one control per 60px band so a click at a
+     fixed coordinate is unambiguous. Every control shows its state in pixels,
+     which is what the test compares. -->
+<html>
+<head>
+<style>
+  body { margin: 0; background: #ffffff; }
+  div.band { height: 60px; }
+  #btn { display: block; width: 200px; height: 60px; background: #3366cc; }
+  #btn.on { background: #cc3333; }
+  a#link { display: block; width: 200px; height: 60px; background: #eef2ff; color: #1144aa; }
+  input#cb { display: block; width: 40px; height: 40px; margin: 10px 0 0 0; }
+  input#cb:checked { width: 40px; height: 40px; background: #22aa44; }
+  input#inp { display: block; width: 200px; height: 40px; margin: 10px 0 0 0; background: #f0f0f0; }
+</style>
+</head>
+<body>
+<div class="band"><button id="btn" onclick="document.getElementById('btn').className='on'"></button></div>
+<div class="band" style="height:60px"><a id="link" href="host-click-target.html">target page</a></div>
+<div class="band" style="height:60px"><input id="cb" type="checkbox"></div>
+<div class="band" style="height:60px"><input id="inp" type="text"></div>
+</body>
+</html>

@@ -32,6 +32,11 @@ struct Session {
     float scale = 1.0f;            // device pixels per CSS px (Retina)
     std::string title, url;
     bool scroll_only = false;      // the last input was a scroll (no DOM change)
+    // True when the page had no queued work after the last frame and no input
+    // has run since. A page with nothing scheduled cannot schedule anything
+    // without an event, so tick() can skip the (expensive) pending query
+    // instead of paying for a guest eval 30 times a second.
+    bool js_idle = false;
 
     void read_title();
     bool load(const std::string& url_in, int w, int h);

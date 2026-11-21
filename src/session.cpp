@@ -80,7 +80,16 @@ void Session::resize(int w, int h) {
 
 bool Session::tick(float ms) {
     if (!js_available()) return false;
-    if (js_pending() == 0) return false;
+    // A page with no queued work cannot queue any without an event, so an idle
+    // session answers from the cache instead of asking the guest every frame
+    // (a `js_pending()` call marshals a string into the wasm runtime and costs
+    // ~11 ms — at the window's 30 Hz timer that was a third of a core spent on
+    // an idle page, on the main thread, competing with input).
+    if (js_idle) return false;
+    if (js_pending() == 0) {
+        js_idle = true;
+        return false;
+    }
     clock += ms;
     {
         const std::string secs = std::to_string(clock / 1000.0f);
@@ -135,6 +144,7 @@ void Session::set_scroll(float y) {
 }
 
 void Session::after_input() {
+    js_idle = false;   // input may have queued timers/rAF: re-ask next tick
     if (scroll_only) {
         // Scrolling is a paint-time change: no scripts, no timers, no layout.
         if (layout && layout->root) {

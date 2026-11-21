@@ -817,7 +817,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     }
     trace("engine ready");
     report.available = true;
-    if (scripts.empty()) return report;
+    // No early return for a page without scripts: the shim is what implements
+    // hover, click activation (a checkbox, a link, `<details>`) and text entry,
+    // so a static page needs it just as much as a scripted one. Without this,
+    // js_available() was false and *every* click on a plain HTML page was dead.
 
     g_host_owner = std::make_unique<Host>();
     Host& host = *g_host_owner;
@@ -1047,6 +1050,22 @@ bool js_focus_selector(const std::string& selector) {
     return eval_guest_ok("__nw_focus(__nw_qat(" + js_literal(selector) + ", 0))", "<focus>");
 }
 
+namespace {
+// Timers and observers queued by an input handler: run them now so the DOM the
+// next layout sees is the one the handler built.
+void drain_input_tasks() {
+    if (!js_available()) return;
+    for (int i = 0; i < 2; ++i) {
+        uint32_t tret = 0;
+        std::string terr;
+        if (!g_live_inst->call_with_strings(
+                "nw_js_eval", "typeof __nw_run_timers === 'function' && __nw_run_timers()",
+                "<timers>", tret, terr))
+            break;
+    }
+}
+}  // namespace
+
 bool js_dispatch(Node* target, const std::string& type, float x, float y) {
     if (!js_available() || !target) return false;
     const int h = intern(target);
@@ -1061,14 +1080,23 @@ bool js_dispatch(Node* target, const std::string& type, float x, float y) {
     }
     // Handlers schedule work (state updates, timers); drain it so the DOM it
     // builds is what the next layout sees.
-    for (int i = 0; i < 2; ++i) {
-        uint32_t tret = 0;
-        std::string terr;
-        if (!g_live_inst->call_with_strings(
-                "nw_js_eval", "typeof __nw_run_timers === 'function' && __nw_run_timers()",
-                "<timers>", tret, terr))
-            break;
+    drain_input_tasks();
+    return true;
+}
+
+bool js_click(Node* target, float x, float y) {
+    if (!js_available() || !target) return false;
+    const int h = intern(target);
+    const std::string code = "__nw_click(" + std::to_string(h) + ", " +
+                             std::to_string(static_cast<int>(x)) + ", " +
+                             std::to_string(static_cast<int>(y)) + ")";
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_live_inst->call_with_strings("nw_js_eval", code, "<click>", rc, err)) {
+        std::fprintf(stderr, "nordwind: click failed: %s\n", err.c_str());
+        return false;
     }
+    drain_input_tasks();
     return true;
 }
 

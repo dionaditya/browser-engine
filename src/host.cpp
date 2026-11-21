@@ -6,11 +6,14 @@
 #include "css.h"
 #include "js.h"
 #include "layout.h"
+#include "page.h"
 #include "selection.h"
 #include "session.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 
 namespace nordwind {
@@ -20,6 +23,12 @@ struct NativeView {
     std::string error;
     float device = 1.0f;
     const Node* hover = nullptr;   // last hovered node: mousemove repaints only on change
+    // Hash of the frame that was last handed to the host. A window that swaps in
+    // a new image for every tick that ran *some* script flickers on a page whose
+    // timers never change a pixel; the hash is what makes "nothing moved" a
+    // no-op (Chromium calls the same idea damage: no damage, no frame).
+    unsigned long long frame_hash = 0;
+    bool has_hash = false;
 };
 
 namespace {
@@ -27,14 +36,35 @@ namespace {
 Session* S(NativeView* v) { return v ? v->s.get() : nullptr; }
 const Session* S(const NativeView* v) { return v ? v->s.get() : nullptr; }
 
+// FNV-1a over the painted buffer, 8 bytes at a time: ~1 ms for a 2560x1800
+// Retina frame, and it only ever has to *disagree* when a pixel changed.
+unsigned long long hash_frame(const Session& s) {
+    const unsigned char* p = s.frame_rgba.data();
+    const size_t n = s.frame_rgba.size();
+    unsigned long long h = 1469598103934665603ull;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        unsigned long long w = 0;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 1099511628211ull;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
 // Repaint now: the host holds no queue, so the frame is always the effect of the
-// event that just happened. Cheap when nothing moved (render returns the same
-// pixels); the page's own timers go through view_tick instead.
+// event that just happened. Returns false when the new frame is byte-identical
+// to the one already on screen — the caller must not swap its image for that.
 bool repaint(NativeView* v) {
     Session* s = S(v);
     if (!s) return false;
     s->scale = v->device;
-    return s->render_rgba();
+    if (!s->render_rgba()) return false;
+    const unsigned long long h = hash_frame(*s);
+    const bool changed = !v->has_hash || h != v->frame_hash;
+    v->frame_hash = h;
+    v->has_hash = true;
+    return changed;
 }
 
 bool input_done(NativeView* v) {
@@ -42,6 +72,17 @@ bool input_done(NativeView* v) {
     if (!s) return false;
     s->after_input();
     return repaint(v);
+}
+
+// An http(s) URL, or a local file that exists. Anything else (mailto:, tel:,
+// javascript:) is left alone — this engine has no scheme handlers.
+bool loadable(const std::string& url) {
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) return true;
+    if (url.find("://") != std::string::npos) return false;
+    FILE* f = std::fopen(url.c_str(), "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
 }
 
 }  // namespace
@@ -144,9 +185,25 @@ bool view_click(NativeView* v, float x, float y) {
             Node* target = const_cast<Node*>(hit->node);
             set_hover_node(target);
             js_dispatch(target, "mousemove", x, y);
-            js_dispatch(target, "mousedown", x, y);
-            js_dispatch(target, "mouseup", x, y);
-            js_dispatch(target, "click", x, y);
+            // The press/move/release sequence plus the activation behavior live
+            // in the shim (see __nw_click): a host cannot see whether a handler
+            // called preventDefault, and a browser only navigates/toggles when
+            // it did not.
+            js_click(target, x, y);
+            const std::string nav = s->doc ? s->doc->get_attr("data-nw-nav") : std::string();
+            if (!nav.empty()) {
+                // Clear it on the outgoing document so a chain of redirects on
+                // the same session cannot re-trigger the same link.
+                s->doc->set_attr("data-nw-nav", "");
+                std::string url = nav;
+                if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
+                    url = url_join(s->base_url, nav);
+                if (loadable(url)) {
+                    view_reload(v, url);
+                    Session* now = S(v);
+                    return now && !now->frame_rgba.empty();
+                }
+            }
         }
     }
     return input_done(v);

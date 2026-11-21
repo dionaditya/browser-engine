@@ -384,11 +384,15 @@ int main(int argc, char** argv) {
         if (target && js_available()) {
             set_hover_node(target);
             js_dispatch(target, "mousemove", cx, cy);
-            js_dispatch(target, "mousedown", cx, cy);
-            js_dispatch(target, "mouseup", cx, cy);
-            js_dispatch(target, "click", cx, cy);
+            // Whole gesture + activation behavior (link, checkbox, details).
+            // Navigation is a host action: this CLI has no history stack, so a
+            // link that would navigate is reported instead of followed.
+            js_click(target, cx, cy);
             std::printf("nordwind: click at %g,%g -> <%s class=\"%s\">\n", cx, cy,
                         target->tag.c_str(), target->get_attr("class").c_str());
+            const std::string nav = doc ? doc->get_attr("data-nw-nav") : std::string();
+            if (!nav.empty())
+                std::printf("nordwind: click would navigate to %s\n", nav.c_str());
             relayout_now();   // the handler may have mutated the DOM
             pump(page_now + 16.0f);   // effects land on microtasks/rAF after it
         } else {

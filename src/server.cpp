@@ -326,9 +326,20 @@ int run_view_server(const ViewConfig& cfg) {
                         Node* target = const_cast<Node*>(hit->node);
                         set_hover_node(target);
                         js_dispatch(target, "mousemove", cx, cy);
-                        js_dispatch(target, "mousedown", cx, cy);
-                        js_dispatch(target, "mouseup", cx, cy);
-                        js_dispatch(target, "click", cx, cy);
+                        js_click(target, cx, cy);
+                        // A link's activation behavior publishes its target on the
+                        // document; the live view follows it like a tab would.
+                        const std::string nav = session.doc ? session.doc->get_attr("data-nw-nav")
+                                                            : std::string();
+                        if (!nav.empty()) {
+                            session.doc->set_attr("data-nw-nav", "");
+                            std::string dest = nav;
+                            if (dest.rfind("http://", 0) != 0 && dest.rfind("https://", 0) != 0)
+                                dest = url_join(session.base_url, nav);
+                            js_shutdown();
+                            session = Session();
+                            session.load(dest, cfg.width, cfg.height);
+                        }
                     }
                 }
             } else if (type == "select") {

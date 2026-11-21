@@ -81,6 +81,27 @@ const char* const kDomShim = R"NW_SHIM((function () {
     path.push(globalThis);
     return path;
   }
+  // Inline handlers (`<button onclick="...">`) are attributes, not properties:
+  // nothing in this shim turned them into functions, so every page that wires
+  // its behaviour in markup had dead controls. Compile one lazily per element
+  // and type, the way a browser compiles the attribute into its handler slot.
+  var inlineCache = {};
+  function inlineHandler(el, type) {
+    var src = el.getAttribute ? el.getAttribute('on' + type) : null;
+    if (!src) return null;
+    var key = el.__h + ':' + type;
+    var fn = inlineCache[key];
+    if (fn === undefined) {
+      try {
+        fn = new Function('event', src);
+      } catch (e) {
+        __nw_log('inline ' + type + ': ' + e);
+        fn = null;
+      }
+      inlineCache[key] = fn;
+    }
+    return fn;
+  }
   function invoke(el, ev, capture) {
     if (!el) return;
     ev.currentTarget = el;
@@ -97,6 +118,12 @@ const char* const kDomShim = R"NW_SHIM((function () {
     if (!capture) {
       var h = el['on' + ev.type];
       if (typeof h === 'function') { try { h.call(el, ev); } catch (e) {} }
+      else {
+        var f = inlineHandler(el, ev.type);
+        if (f) {
+          try { f.call(el, ev); } catch (e) { __nw_log('inline ' + ev.type + ': ' + e); }
+        }
+      }
     }
   }
   function fire(el, type, props, noBubble) {
@@ -116,6 +143,116 @@ const char* const kDomShim = R"NW_SHIM((function () {
     var props = { bubbles: true, cancelable: true, clientX: extra && extra.x, clientY: extra && extra.y,
                   button: 0, buttons: type === 'mousedown' ? 1 : 0 };
     return fire(el, type, props);
+  };
+
+  // ---- click: the whole gesture, the way a browser splits it ----------------
+  // AppKit hands the host a mousedown/mouseup pair; the *browser* decides what a
+  // press means. Both engines keep that in two halves: anything that must not be
+  // cancelable happens before dispatch (focus moves to the nearest focusable
+  // ancestor — Gecko's EventStateManager::PreHandleEvent), and the conditional
+  // half runs after, only if the click was not canceled (Gecko's
+  // PostHandleEvent / DOM's "activation behavior"). Blink does the same:
+  // HTMLAnchorElementBase::DefaultEventHandler navigates from the click event,
+  // HTMLInputElement's activation behavior toggles checkedness and fires
+  // input + change.
+  function closestFocusable(el) {
+    var n = el;
+    while (n) {
+      var t = (__nw_tag(n.__h) || '').toLowerCase();
+      if (t === 'input' || t === 'textarea' || t === 'select' || t === 'button') return n;
+      if (n.getAttribute && n.getAttribute('contenteditable') === 'true') return n;
+      if (n.getAttribute && n.getAttribute('tabindex') !== null) return n;
+      n = n.parentElement;
+    }
+    return null;
+  }
+  function radiosNamed(el, name) {
+    if (!name) return [];
+    var all = document.getElementsByTagName('input'), out = [];
+    for (var i = 0; i < all.length; i++) {
+      if (all[i] && (all[i].getAttribute('type') || '').toLowerCase() === 'radio' &&
+          all[i].getAttribute('name') === name) out.push(all[i]);
+    }
+    return out;
+  }
+  // The activation behavior of the element a click landed on. Returns true when
+  // it did something the host has to honour (navigation).
+  function activate(el) {
+    var n = el;
+    while (n) {
+      var tag = (__nw_tag(n.__h) || '').toLowerCase();
+      var ty = (n.getAttribute('type') || '').toLowerCase();
+      if (tag === 'input' && (ty === 'checkbox' || ty === 'radio')) {
+        if (ty === 'radio') {
+          var name = n.getAttribute('name');
+          var group = radiosNamed(n, name);
+          for (var i = 0; i < group.length; i++) {
+            if (group[i].__h === n.__h || !group[i].checked) continue;
+            group[i].checked = false;
+            fire(group[i], 'input', { bubbles: true, cancelable: false });
+            fire(group[i], 'change', { bubbles: true, cancelable: false });
+          }
+          n.checked = true;
+        } else {
+          n.checked = !n.checked;
+        }
+        fire(n, 'input', { bubbles: true, cancelable: false });
+        fire(n, 'change', { bubbles: true, cancelable: false });
+        return false;
+      }
+      if (tag === 'summary') {
+        var det = n.parentElement;
+        if (det && (__nw_tag(det.__h) || '').toLowerCase() === 'details') {
+          if (det.hasAttribute('open')) det.removeAttribute('open');
+          else det.setAttribute('open', '');
+          fire(det, 'toggle', { bubbles: false, cancelable: false });
+        }
+        return false;
+      }
+      if (tag === 'label') {
+        // A label activates its labeled control (html.spec label activation).
+        var ctl = null, id = n.getAttribute('for');
+        if (id) ctl = document.getElementById(id);
+        if (!ctl) {
+          var inner = n.querySelectorAll('input,button,select,textarea');
+          if (inner.length) ctl = inner[0];
+        }
+        if (ctl && ctl.__h !== n.__h) return activate(ctl);
+        return false;
+      }
+      if (tag === 'a' && n.getAttribute('href') !== null) {
+        var href = n.getAttribute('href') || '';
+        // The engine has one document and no history: the guest cannot fetch a
+        // page, so the target is published on the document and the host reloads
+        // it (the same string channel getSelection() uses).
+        if (href && href.charAt(0) !== '#') {
+          if (href.slice(0, 11).toLowerCase() !== 'javascript:') {
+            __nw_attr_set(DOC, 'data-nw-nav', href);
+            return true;
+          }
+        }
+        return false;
+      }
+      n = n.parentElement;
+    }
+    return false;
+  }
+  // One pointer click at page coordinates: move focus if the target is a field,
+  // then mousedown → mouseup → click and the activation behavior. `button` 0 and
+  // no modifiers is what Blink's IsLinkClickButton() accepts as a link click.
+  globalThis.__nw_click = function (h, x, y) {
+    var el = makeElement(h);
+    if (!el) return 0;
+    var f = closestFocusable(el);
+    if (f) setFocus(f);
+    var props = { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons: 1 };
+    fire(el, 'mousedown', props);
+    props.buttons = 0;
+    fire(el, 'mouseup', props);
+    var ev = fire(el, 'click', props);
+    if (ev.defaultPrevented) return 1;
+    activate(el);
+    return 0;
   };
 
   // ---- keyboard ------------------------------------------------------------

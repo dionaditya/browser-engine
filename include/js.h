@@ -56,6 +56,12 @@ int js_pending();
 // run_scripts and before js_shutdown.
 bool js_available();
 bool js_dispatch(Node* target, const std::string& type, float x, float y);
+// A whole pointer click at page coordinates: focus follows the press (nearest
+// focusable ancestor, before mousedown), then mousedown → mouseup → click, then
+// the element's activation behavior (checkbox/radio toggle, label forwarding,
+// details toggle, hyperlink) unless a handler canceled the click. A navigation
+// target is published as `data-nw-nav` on the document; the *host* reloads it.
+bool js_click(Node* target, float x, float y);
 
 // Keyboard input at the focused element: one keystroke (`keydown` also sends
 // `keypress`, the default action and `keyup`), or a whole string typed one

@@ -446,14 +446,13 @@ bool match_pseudo(const Node* n, const Pseudo& p) {
     if (name == "is" || name == "where" || name == "matches" || name == "-webkit-any" || name == "-moz-any")
         return match_simple_list(n, p.arg, false);
     if (name == "has") return has_descendant_match(n, p.arg);
-    if (name == "disabled") return n->get_attr("disabled") != "" || n->get_attr("aria-disabled") == "true";
-    if (name == "enabled") return n->get_attr("disabled").empty();
-    if (name == "checked")
-        return n->get_attr("checked") != "" || n->get_attr("selected") != "";
-    if (name == "required") return n->get_attr("required") != "";
-    if (name == "optional") return n->get_attr("required").empty();
-    if (name == "read-only") return n->get_attr("readonly") != "";
-    if (name == "link" || name == "any-link") return n->tag == "a" && n->get_attr("href") != "";
+    if (name == "disabled") return n->has_attr("disabled") || n->get_attr("aria-disabled") == "true";
+    if (name == "enabled") return !n->has_attr("disabled");
+    if (name == "checked") return n->has_attr("checked") || n->has_attr("selected");
+    if (name == "required") return n->has_attr("required");
+    if (name == "optional") return !n->has_attr("required");
+    if (name == "read-only") return n->has_attr("readonly");
+    if (name == "link" || name == "any-link") return n->tag == "a" && n->has_attr("href");
     if (name == "empty") {
         for (const auto& c : n->children) {
             if (c->type == NodeType::Element) return false;

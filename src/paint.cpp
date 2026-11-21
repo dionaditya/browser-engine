@@ -1449,22 +1449,29 @@ void paint_box(cairo_t* cr, const Box* box) {
             for (const auto& kv : box->node->attrs)
                 if (kv.first == "checked" || kv.first == "data-checked") checked = true;
             if (type == "checkbox" || type == "radio") {
+                // A styled checkbox (`input:checked{background:…}`) keeps its
+                // background: the box's own fill was already painted above, and
+                // filling white over it here made every styled control look
+                // dead — the click worked, the colour never appeared.
+                const Rgb own = box->background.empty() ? Rgb{} : resolve_color(box->background, box);
+                const bool has_own = own.ok && own.a > 0;
                 cairo_save(cr);
                 cairo_set_line_width(cr, 1);
-                cairo_set_source_rgb(cr, 0.463, 0.463, 0.463);
                 if (type == "radio") {
                     const double r = std::min(bw, bh) / 2.0;
                     cairo_arc(cr, bx + bw / 2, by + bh / 2, r - 0.5, 0, 2 * M_PI);
                 } else {
                     rounded_rect(cr, bx + 0.5, by + 0.5, bw - 1, bh - 1, 2);
                 }
-                cairo_fill_preserve(cr);
-                cairo_set_source_rgb(cr, 1, 1, 1);
-                cairo_fill_preserve(cr);
+                if (!has_own) {
+                    cairo_set_source_rgb(cr, 1, 1, 1);
+                    cairo_fill_preserve(cr);
+                }
                 cairo_set_source_rgb(cr, 0.463, 0.463, 0.463);
                 cairo_stroke(cr);
                 if (checked) {
-                    cairo_set_source_rgb(cr, 0.0, 0.4, 0.8);
+                    if (has_own) cairo_set_source_rgb(cr, 1, 1, 1);
+                    else cairo_set_source_rgb(cr, 0.0, 0.4, 0.8);
                     if (type == "radio") {
                         cairo_arc(cr, bx + bw / 2, by + bh / 2, std::max(1.0, bw / 2 - 3.5), 0, 2 * M_PI);
                         cairo_fill(cr);
@@ -1509,6 +1516,47 @@ void paint_box(cairo_t* cr, const Box* box) {
                 cairo_rectangle(cr, bx + 1, by + 1, bw - 2, bh - 2);
                 cairo_fill(cr);
                 cairo_restore(cr);
+            }
+            // A text field paints its value, or its placeholder in grey. Without
+            // this, focusing a field and typing changed the DOM and nothing
+            // appeared on screen — the same "the click did nothing" symptom as a
+            // dead activation behavior, one layer further down.
+            const bool textish = type.empty() || type == "text" || type == "search" ||
+                                 type == "email" || type == "url" || type == "tel" ||
+                                 type == "number" || type == "password";
+            if (textish) {
+                std::string text = box->node->get_attr("value");
+                bool placeholder = false;
+                if (text.empty()) {
+                    text = box->node->get_attr("placeholder");
+                    placeholder = !text.empty();
+                }
+                if (!text.empty()) {
+                    // Password fields show bullets; this font's bullet is plain
+                    // '*' — one honest approximation instead of a mangled glyph.
+                    if (type == "password") text.assign(text.size(), '*');
+                    const float pl = static_cast<float>(css_px(box->style.padding_left, 0));
+                    const float pt = static_cast<float>(css_px(box->style.padding_top, 0));
+                    const float fs = static_cast<float>(css_px(box->style.font_size, 16.0f));
+                    const std::string& lhv = box->style.line_height;
+                    const float lh = (lhv == "normal" || lhv.empty())
+                                         ? fs * 1.2f
+                                         : static_cast<float>(css_px(lhv, fs * 1.2f));
+                    const std::string& fw = box->style.font_weight;
+                    TextBox tb;
+                    tb.text = text;
+                    tb.font_size = fs;
+                    tb.line_height = lh;
+                    tb.bold = fw == "bold" || std::atoi(fw.c_str()) >= 600;
+                    tb.family = box->style.font_family;
+                    tb.color = placeholder ? "#808080" : box->style.color;
+                    tb.x = bx + pl + 1;
+                    tb.y = by + pt + (bh - pt * 2 - lh) / 2;
+                    if (tb.y < by) tb.y = by;
+                    tb.advance = measure_text_width_family(text, fs, tb.bold, tb.family);
+                    tb.max_x = tb.x + tb.advance;
+                    draw_text(cr, tb);
+                }
             }
         } else if (tag == "progress" || tag == "meter") {
             const std::string v = box->node->get_attr("value");

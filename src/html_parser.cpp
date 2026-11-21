@@ -146,6 +146,13 @@ std::string Node::get_attr(const std::string& name) const {
     return {};
 }
 
+bool Node::has_attr(const std::string& name) const {
+    for (const auto& kv : attrs) {
+        if (kv.first == name) return true;
+    }
+    return false;
+}
+
 // Declared in dom.h and used by tests to model what the JS host's
 // `setAttribute` native does; the host itself writes `attrs` in place.
 void Node::set_attr(const std::string& name, const std::string& value) {

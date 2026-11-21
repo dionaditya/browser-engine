@@ -44,6 +44,9 @@ struct Node {
 
     Node* find_by_id(const std::string& id);
     std::string get_attr(const std::string& name) const;
+    // Presence, not value: `<input checked>` and `setAttribute('checked','')`
+    // both store an empty string, and `get_attr(x) != ""` is false for them.
+    bool has_attr(const std::string& name) const;
     void set_attr(const std::string& name, const std::string& value);
     bool has_class(const std::string& cls) const;
 };
