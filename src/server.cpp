@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <vector>
 #include <functional>
@@ -222,7 +223,7 @@ std::string read_request(int fd, std::string& method, std::string& path) {
     }
     const std::string body_so_far = data.substr(header_end + 4);
     std::string body = body_so_far;
-    while (body.size() < clen) {
+    while (clen > 0 && body.size() < clen) {
         const ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         body.append(buf, static_cast<size_t>(n));
@@ -429,6 +430,11 @@ int run_view_server(const ViewConfig& cfg) {
 
         const int client = accept(fd, nullptr, nullptr);
         if (client < 0) continue;
+        // A browser can hold a connection open with nothing more to send; a
+        // blocking recv() on that socket froze the whole server (the preview
+        // stopped answering until the tab was closed).
+        timeval tv{0, 200000};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         std::string method, path;
         const std::string body = read_request(client, method, path);
         if (method == "GET" && (path == "/" || path.rfind("/index.html", 0) == 0)) {
