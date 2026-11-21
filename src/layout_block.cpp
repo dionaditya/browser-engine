@@ -981,6 +981,14 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         if (w <= 0) w = css_px(box->node->get_attr("width"), 0);
         float h = css_px(box->style.height, 0);
         if (h <= 0) h = css_px(box->node->get_attr("height"), 0);
+        // One specified dimension keeps the intrinsic aspect ratio. Sizing the
+        // free axis from the natural size instead squashed logos: a 250x100 mark
+        // in a `height:30px; width:auto` slot painted 250x30.
+        if (img && img->width > 0 && img->height > 0) {
+            const float ar = static_cast<float>(img->width) / static_cast<float>(img->height);
+            if (w > 0 && h <= 0) h = w / ar;
+            else if (h > 0 && w <= 0) w = h * ar;
+        }
         if (w <= 0 && img) w = static_cast<float>(img->width);
         if (h <= 0 && img && w > 0) h = w * static_cast<float>(img->height) / img->width;
         if (width > 0 && w > width) {
