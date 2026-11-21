@@ -1384,9 +1384,16 @@ void paint_box(cairo_t* cr, const Box* box) {
     // Stacking order. A positioned box with a z-index paints above/below its
     // siblings by that number instead of by document order; that is what puts
     // dropdowns and modals on top and keeps decorative negative-z layers
-    // behind the text. Equal z-values keep document order.
-    auto z_of = [](const Box* c) {
-        if (c->style.position == "static" || c->style.position.empty()) return 0;
+    // behind the text. Equal z-values keep document order. `z-index` also
+    // applies to flex and grid *items* even when they are static, which is how
+    // utilities like `z-2` on a static column work.
+    const std::string pdisp = lowered(box->style.display);
+    const bool item_container = pdisp.find("flex") != std::string::npos ||
+                                pdisp.find("grid") != std::string::npos;
+    auto z_of = [item_container](const Box* c) {
+        const bool positioned =
+            !c->style.position.empty() && c->style.position != "static";
+        if (!positioned && !item_container) return 0;
         return c->z_index;
     };
     std::vector<const Box*> negative, positive;
