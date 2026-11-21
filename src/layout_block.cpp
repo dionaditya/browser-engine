@@ -617,6 +617,214 @@ float gap_of(const Box* b, bool horizontal) {
     return css_px(g, 0);
 }
 
+// ---- grid ----------------------------------------------------------------
+// Track lists are expanded here ("repeat(3, 1fr)" -> three "1fr"), then sized
+// against the container's content box. Supported track sizes are the ones real
+// pages use: px, %, fr and auto; minmax(a, b) falls back to `b`.
+std::vector<std::string> grid_track_list(const std::string& spec) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    int depth = 0;
+    for (const char ch : spec) {
+        if (ch == '(') ++depth;
+        if (ch == ')') --depth;
+        if (depth == 0 && std::isspace(static_cast<unsigned char>(ch))) {
+            if (!cur.empty()) tokens.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        cur.push_back(ch);
+    }
+    if (!cur.empty()) tokens.push_back(cur);
+
+    std::vector<std::string> out;
+    for (const std::string& t : tokens) {
+        if (t.rfind("repeat(", 0) == 0 && t.back() == ')') {
+            const size_t comma = t.find(',');
+            if (comma == std::string::npos) continue;
+            std::string count = t.substr(7, comma - 7);
+            std::string body = t.substr(comma + 1);
+            while (!body.empty() && (body.back() == ')' || body.back() == ' ')) body.pop_back();
+            if (count.find("auto") != std::string::npos) {
+                out.push_back(body);  // auto-fill/fit: fill later passes; one track for now
+                continue;
+            }
+            const int n = std::max(1, std::atoi(count.c_str()));
+            for (int k = 0; k < n; ++k) out.push_back(body);
+            continue;
+        }
+        out.push_back(t);
+    }
+    return out;
+}
+
+struct GridTrack {
+    float px = -1;    // fixed size, -1 when not fixed
+    float fr = 0;     // flex factor
+    bool auto_size = false;
+    float used = 0;   // resolved width
+};
+
+// "1 / -1" and "span 2" both mean "take this many columns".
+int grid_span(const std::string& spec, int ncols) {
+    if (spec.empty() || spec == "auto") return 1;
+    if (spec.rfind("span ", 0) == 0) return std::max(1, std::atoi(spec.c_str() + 5));
+    const size_t slash = spec.find('/');
+    if (slash == std::string::npos) {
+        const int n = std::atoi(spec.c_str());
+        return n > 0 ? 1 : 1;  // a bare line number: keep one track
+    }
+    const int a = std::max(1, std::atoi(spec.c_str()));
+    std::string rhs = spec.substr(slash + 1);
+    const int b = std::atoi(rhs.c_str());
+    if (b < 0) return std::max(1, ncols - a + 1);
+    if (b > a) return b - a;
+    return 1;
+}
+
+// Lays a grid container out and returns its height. Items are placed in DOM
+// order across the columns (auto-flow: row), each row is as tall as its tallest
+// item, and `align-items` / `justify-items` position an item inside its area.
+float layout_grid(Box* box, float x, float y, float width) {
+    box->x = x;
+    box->y = y;
+    box->width = width;
+
+    const float inset_l = box->padding_left + box->border_width;
+    const float inset_r = box->padding_right + box->border_width;
+    const float content_x = x + inset_l;
+    const float content_w = std::max(0.0f, width - inset_l - inset_r);
+    const float col_gap = gap_of(box, true);
+    const float row_gap = gap_of(box, false);
+
+    std::vector<std::string> spec = grid_track_list(box->style.grid_template_columns);
+    if (spec.empty() || box->style.grid_template_columns == "none") spec.push_back("1fr");
+    const int ncols = static_cast<int>(spec.size());
+
+    std::vector<GridTrack> tracks(static_cast<size_t>(ncols));
+    float fixed_sum = 0, fr_total = 0;
+    for (int i = 0; i < ncols; ++i) {
+        std::string t = spec[static_cast<size_t>(i)];
+        if (t.rfind("minmax(", 0) == 0 && t.back() == ')') {
+            const size_t comma = t.find(',');
+            if (comma != std::string::npos) t = t.substr(comma + 1);
+            while (!t.empty() && (t.back() == ')' || t.back() == ' ')) t.pop_back();
+        }
+        if (t.find("fr") != std::string::npos) {
+            tracks[static_cast<size_t>(i)].fr = std::max(0.0f, static_cast<float>(std::atof(t.c_str())));
+            fr_total += tracks[static_cast<size_t>(i)].fr;
+        } else if (t == "auto" || t == "min-content" || t == "max-content") {
+            tracks[static_cast<size_t>(i)].auto_size = true;
+        } else {
+            const float v = css_len(t, content_w, -1);
+            tracks[static_cast<size_t>(i)].px = v >= 0 ? v : content_w;
+            fixed_sum += tracks[static_cast<size_t>(i)].px;
+        }
+    }
+
+    // Items, their spans, and the widest content in each auto track.
+    struct Item { Box* b; int col; int span; int row; };
+    std::vector<Item> items;
+    std::vector<float> auto_w(static_cast<size_t>(ncols), 0.0f);
+    int col_cursor = 0, row_cursor = 0;
+    for (Box* c : box->children) {
+        if (is_abs_pos(c)) continue;
+        const int span = std::min(ncols, grid_span(c->style.grid_column, ncols));
+        if (col_cursor + span > ncols) {
+            col_cursor = 0;
+            ++row_cursor;
+        }
+        items.push_back({c, col_cursor, span, row_cursor});
+        if (span == 1 && tracks[static_cast<size_t>(col_cursor)].auto_size)
+            auto_w[static_cast<size_t>(col_cursor)] =
+                std::max(auto_w[static_cast<size_t>(col_cursor)],
+                         intrinsic_width(*c) + c->margin_left + c->margin_right);
+        col_cursor += span;
+        if (col_cursor >= ncols) {
+            col_cursor = 0;
+            ++row_cursor;
+        }
+    }
+
+    float auto_sum = 0;
+    for (int i = 0; i < ncols; ++i)
+        if (tracks[static_cast<size_t>(i)].auto_size) auto_sum += auto_w[static_cast<size_t>(i)];
+
+    const float gap_total = col_gap * static_cast<float>(ncols - 1);
+    float free_space = content_w - gap_total - fixed_sum - auto_sum;
+    if (free_space < 0) free_space = 0;
+
+    float col_x = content_x;
+    for (int i = 0; i < ncols; ++i) {
+        GridTrack& t = tracks[static_cast<size_t>(i)];
+        if (t.fr > 0 && fr_total > 0) t.used = free_space * t.fr / fr_total;
+        else if (t.px >= 0) t.used = t.px;
+        else t.used = auto_w[static_cast<size_t>(i)];
+        t.used = std::max(0.0f, t.used);
+    }
+
+    // Row heights come from a measuring pass at each item's track width.
+    int rows = 0;
+    for (const Item& it : items) rows = std::max(rows, it.row + 1);
+    std::vector<float> row_h(static_cast<size_t>(rows), 0.0f);
+    float cursor_y = y + box->padding_top + box->border_width;
+    for (const Item& it : items) {
+        float span_w = 0;
+        for (int k = 0; k < it.span; ++k)
+            span_w += tracks[static_cast<size_t>(std::min(ncols - 1, it.col + k))].used + col_gap;
+        span_w = std::max(0.0f, span_w - col_gap);
+        layout_block(it.b, content_x, cursor_y,
+                     std::max(0.0f, span_w - it.b->margin_left - it.b->margin_right));
+        float& rh = row_h[static_cast<size_t>(it.row)];
+        rh = std::max(rh, it.b->height + it.b->margin_top + it.b->margin_bottom);
+    }
+
+    // Placement pass: position each item inside its cell.
+    const std::string& ai = box->style.align_items;
+    const std::string& ji = box->style.justify_items;
+    std::vector<float> row_y(static_cast<size_t>(rows), 0.0f);
+    float acc = y + box->padding_top + box->border_width;
+    for (int r = 0; r < rows; ++r) {
+        row_y[static_cast<size_t>(r)] = acc;
+        acc += row_h[static_cast<size_t>(r)] + row_gap;
+    }
+    for (const Item& it : items) {
+        float cell_x = content_x;
+        for (int k = 0; k < it.col; ++k) cell_x += tracks[static_cast<size_t>(k)].used + col_gap;
+        float span_w = 0;
+        for (int k = 0; k < it.span; ++k)
+            span_w += tracks[static_cast<size_t>(std::min(ncols - 1, it.col + k))].used + col_gap;
+        span_w = std::max(0.0f, span_w - col_gap);
+
+        Box* c = it.b;
+        const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto")
+                                     ? ai : c->style.align_self;
+        const float rh = row_h[static_cast<size_t>(it.row)];
+        float iy = row_y[static_cast<size_t>(it.row)] + c->margin_top;
+        if (self == "center") iy += std::max(0.0f, rh - c->height - c->margin_top - c->margin_bottom) / 2.0f;
+        else if (self == "flex-end" || self == "end")
+            iy += std::max(0.0f, rh - c->height - c->margin_top - c->margin_bottom);
+
+        float ix = cell_x + c->margin_left;
+        const int item_w = static_cast<int>(span_w - c->margin_left - c->margin_right);
+        if (ji == "center") ix += std::max(0.0f, (span_w - c->width - c->margin_left - c->margin_right) / 2.0f);
+        else if (ji == "end" || ji == "flex-end")
+            ix += std::max(0.0f, span_w - c->width - c->margin_left - c->margin_right);
+        layout_block(c, ix, iy, static_cast<float>(std::max(0, item_w)));
+        c->x = ix;
+        c->y = iy;
+    }
+
+    box->height = (rows > 0 ? (acc - row_gap - y) : 0.0f) + box->padding_bottom + box->border_width;
+    const float dh = declared_height(box);
+    if (dh >= 0) box->height = dh;
+    if (!box->style.min_height.empty() && box->style.min_height != "auto") {
+        const float mh = css_len(box->style.min_height, g_viewport_height, -1);
+        if (mh > 0) box->height = std::max(box->height, mh);
+    }
+    return box->height;
+}
+
 // Flex base size in border-box pixels: flex-basis wins over width, which wins
 // over max-width, which wins over the content's intrinsic width.
 float flex_base_width(const Box* c, float avail) {
@@ -1026,6 +1234,28 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         return;
     }
 
+    if (is_grid(box)) {
+        // A grid container resolves its own outer width first, like a flex one
+        // (`.container`, `mx-auto` columns, `width:100%; max-width:...`).
+        float gx = x, gw = width;
+        if (!width_final) {
+            const float dw = declared_width(box, width);
+            if (dw >= 0) gw = std::min(gw, dw);
+        }
+        gw = clamp_width(box, gw, width);
+        if (!width_final) {
+            const bool al = box->style.margin_left == "auto";
+            const bool ar = box->style.margin_right == "auto";
+            const float extra = width - gw;
+            if (extra > 0 && (al || ar)) {
+                if (al && ar) gx += extra / 2.0f;
+                else if (al) gx += extra;
+            }
+        }
+        layout_grid(box, gx, y, gw);
+        return;
+    }
+
     if (is_flex(box)) {
         // A flex container still honours its own `width` / `max-width` and
         // `margin: auto` (Bootstrap's `lg:col-10 mx-auto` hero column); only
@@ -1158,28 +1388,6 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         if (h > 0) box->height = std::max(box->height, h);
     }
 
-    // Grid containers: `place-items: center` on a single-column grid centres its
-    // content in the block axis. Bootstrap's masthead is `display:grid;
-    // height:calc(100vh - offset); place-items:center`, so without this the hero
-    // sat at the top of the full-height band and the page looked half empty.
-    if (is_grid(box)) {
-        const float avail = box->height - box->padding_top - box->padding_bottom - 2 * box->border_width;
-        const float inner_h = cy - inner_top;
-        float dy = avail - inner_h;
-        const std::string& ai = box->style.align_items;
-        if (ai == "flex-end" || ai == "end") dy = dy;
-        else if (ai == "center") dy = dy / 2.0f;
-        else dy = 0;
-        // `place-items: center` centres on both axes; only a single in-flow child
-        // is handled (the masthead's one container).
-        float dx = 0;
-        if (ai == "center" && box->children.size() == 1 && !is_abs_pos(box->children.front())) {
-            dx = std::max(0.0f, (content_w - box->children.front()->width) / 2.0f);
-        }
-        if (dy > 0.5f || dx > 0.5f) {
-            cy = flow_children(inner_top + std::max(0.0f, dy), dx);
-        }
-    }
 }
 
 const Node* find_first(const Node* n, const char* tag) {

@@ -94,6 +94,7 @@ struct ComputedStyle {
     std::string flex_wrap = "nowrap";
     std::string justify_content = "flex-start";
     std::string align_items = "stretch";
+    std::string justify_items = "normal";
     std::string align_self = "auto";
     std::string flex_grow = "0";
     std::string flex_shrink = "1";

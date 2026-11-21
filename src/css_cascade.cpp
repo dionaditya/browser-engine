@@ -950,7 +950,9 @@ void expand_declaration(const std::string& name, const std::string& value,
         name == "place-items" || name == "align-content") {
         if (name == "place-items") {
             const size_t sp = value.find(' ');
-            out.push_back({"align-items", sp == std::string::npos ? value : trim(value.substr(0, sp))});
+            const std::string first = sp == std::string::npos ? value : trim(value.substr(0, sp));
+            out.push_back({"align-items", first});
+            out.push_back({"justify-items", sp == std::string::npos ? first : trim(value.substr(sp + 1))});
             return;
         }
         if (name == "text-decoration") {
@@ -1557,6 +1559,7 @@ ComputedStyle style_of(const Node* n) {
     s.flex_wrap = get("flex-wrap", s.flex_wrap);
     s.justify_content = get("justify-content", s.justify_content);
     s.align_items = get("align-items", s.align_items);
+    s.justify_items = get("justify-items", s.justify_items);
     s.align_self = get("align-self", s.align_self);
     s.flex_grow = get("flex-grow", s.flex_grow);
     s.flex_shrink = get("flex-shrink", s.flex_shrink);
