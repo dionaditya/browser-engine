@@ -451,8 +451,15 @@ int run_view_server(const ViewConfig& cfg) {
                     session.load(url, cfg.width, cfg.height);
                 }
             }
+            const auto t0 = std::chrono::steady_clock::now();
             session.after_input();
+            const auto t1 = std::chrono::steady_clock::now();
             session.render();
+            const auto t2 = std::chrono::steady_clock::now();
+            if (std::getenv("NW_DEBUG_TIME"))
+                std::fprintf(stderr, "event %s: input %lldms render %lldms\n", type.c_str(),
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count()),
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count()));
             ++frame_no;
             respond(client, "200 OK", "application/json", "{\"ok\":true}");
         } else {

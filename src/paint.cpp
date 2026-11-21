@@ -1299,6 +1299,22 @@ void paint_box(cairo_t* cr, const Box* box) {
         }
     }
 
+    // A generated ::before/::after layer (`content:""` + background/backdrop
+    // filter, inset 0) paints over the element's own background and under its
+    // content — that is Bootstrap's frosted navbar bar.
+    if (!box->overlay_bg.empty() || box->overlay_blur > 0) {
+        const Rgb obg = box->overlay_bg.empty() ? Rgb{} : resolve_color(box->overlay_bg, box);
+        if (obg.ok && obg.a > 0) {
+            set_source_color(cr, obg);
+            rounded_rect(cr, box->x, box->y, box->width, box->height, radius);
+            cairo_fill(cr);
+        }
+        if (box->overlay_blur > 0)
+            blur_rect(cairo_get_target(cr), static_cast<int>(box->x), static_cast<int>(box->y),
+                      static_cast<int>(box->width), static_cast<int>(box->height),
+                      static_cast<int>(box->overlay_blur));
+    }
+
     // Background images stack: the FIRST layer is painted last (on top), so the
     // list is walked backwards. Multiple layers are how hero sections compose
     // several translucent radial glows over a base linear gradient.

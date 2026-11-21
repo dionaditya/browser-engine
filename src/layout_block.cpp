@@ -554,10 +554,42 @@ void add_generated_content(Layout& layout, Box* box, const Node* node, const std
     else target->children.push_back(tb);
 }
 
+// `content: ""` is a real generated box in CSS: it is how overlays are written.
+// When such a pseudo carries a background or a backdrop filter, the layer is
+// recorded on the element so paint can draw it (position: absolute; inset: 0).
+void take_pseudo_overlay(Box* box, const Node* node) {
+    if (!node || node->type != NodeType::Element) return;
+    for (const char* which : {"before", "after"}) {
+        auto it = node->pseudo_styles.find(which);
+        if (it == node->pseudo_styles.end()) continue;
+        const auto& st = it->second;
+        if (!st.count("content")) continue;
+        const auto bg = st.find("background-color");
+        const auto img = st.find("background-image");
+        const auto blur = st.find("backdrop-filter");
+        const auto bgimg = st.find("background");
+        const bool has_paint = (bg != st.end() && bg->second != "transparent") ||
+                               (img != st.end() && img->second != "none") || blur != st.end() ||
+                               (bgimg != st.end() && bgimg->second != "none");
+        if (!has_paint) continue;
+        if (bg != st.end()) box->overlay_bg = bg->second;
+        else if (bgimg != st.end() && bgimg->second != "none") box->overlay_image = bgimg->second;
+        if (img != st.end() && img->second != "none") box->overlay_image = img->second;
+        if (blur != st.end()) {
+            const size_t open = blur->second.find('(');
+            const size_t close = blur->second.find(')');
+            if (open != std::string::npos && close != std::string::npos)
+                box->overlay_blur = css_px(blur->second.substr(open + 1, close - open - 1), 0);
+        }
+        return;
+    }
+}
+
 Box* make_box(Layout& layout, const Node* node) {
     Box* box = layout.alloc();
     box->node = node;
     box->style = style_of(node);
+    take_pseudo_overlay(box, node);
     if (!box->style.z_index.empty() && box->style.z_index != "auto")
         box->z_index = std::atoi(box->style.z_index.c_str());
     // Text nodes have no computed style of their own, so they take the
@@ -2136,16 +2168,31 @@ void place_sticky(Box* b, const StickyPort& ctx) {
         if (c->style.position == "sticky" && child.scroll > 0 &&
             c->style.top != "auto" && !c->style.top.empty()) {
             const float top_off = css_len(c->style.top, c->height, 0);
-            const float rel = c->y - child.content_top;
-            float dy = child.scroll + child.content_top + top_off - c->y;
+            const float base_y = c->y - c->sticky_dy;   // where flow put it
+            const float rel = base_y - child.content_top;
+            float dy = child.scroll + child.content_top + top_off - base_y;
             const float limit = child.bottom - rel - c->height - child.content_top;
             dy = std::min(dy, limit);
-            if (dy > 0) shift_subtree(c, 0, dy);
+            if (dy < 0) dy = 0;
+            if (dy != c->sticky_dy) {
+                shift_subtree(c, 0, dy - c->sticky_dy);
+                c->sticky_dy = dy;
+            }
         }
         place_sticky(c, child);
     }
 }
 }  // namespace
+
+void update_scroll(Box* root, float doc_scroll) {
+    if (!root) return;
+    StickyPort root_port;
+    root_port.content_top = 0;
+    root_port.bottom = root->height;
+    root_port.scroll = doc_scroll;
+    root->scroll_y = doc_scroll;
+    place_sticky(root, root_port);
+}
 
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url) {

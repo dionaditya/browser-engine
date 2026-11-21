@@ -44,6 +44,14 @@ struct Box {
     std::string background_image;  // css gradient/url text ("" = none)
     float backdrop_blur = 0;       // px, from backdrop-filter: blur()
     std::string image_url;   // replaced content (<img>)
+    // ::before/::after paint layer: Bootstrap's frosted navbar is
+    // `.navbar:before{content:"";inset:0;background:color-mix(..80%,transparent);
+    // backdrop-filter:blur(5px)}` — an empty generated box, so it never reaches
+    // the text path. Its background/blur are carried here and painted over the
+    // element's own background, under its content.
+    std::string overlay_bg;
+    std::string overlay_image;
+    float overlay_blur = 0;
     int z_index = 0;
     // Scroll port: `overflow-y: scroll|auto` with a definite height. `scroll_y`
     // is the (clamped) offset the children are painted at; `content_h` is the
@@ -51,6 +59,9 @@ struct Box {
     bool scroll_port = false;
     float scroll_y = 0, scroll_x = 0;
     float content_h = 0, client_h = 0;
+    // Offset the sticky pass applied to this box; scrolling again recomputes
+    // from the un-shifted position, which is why it is kept per box.
+    float sticky_dy = 0;
     // Nested document for an <iframe> (laid out at the frame's size and painted
     // clipped inside it).
     std::shared_ptr<Layout> frame;
@@ -90,6 +101,11 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
 // Deepest box containing the point, searched in paint order (later siblings win),
 // which is what `--click x,y` dispatches at.
 const Box* box_at(const Box* root, float x, float y, float scroll_y = 0);
+
+// Re-runs only the sticky pass for a new document scroll offset. Scrolling does
+// not change any box's size, so a full re-layout is wasted work: shifting the
+// sticky subtrees and repainting is what a browser does.
+void update_scroll(Box* root, float doc_scroll);
 
 // Walks a finished box tree and copies each element's border box into its Node,
 // which is what the JS shim reads for offsetWidth / getBoundingClientRect.
