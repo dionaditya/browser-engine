@@ -78,7 +78,7 @@ table:    score=100.0 (baseline 100.0)
 Against Chromium at 1280x1200 the live pages currently score:
 
 ```
-getbootstrap.com   53.2   page height 1420 vs Chromium's 1425
+getbootstrap.com   53.1   page height 1420 vs Chromium's 1425
 en.wikipedia.org   35.4
 www.python.org     17.9
 ```

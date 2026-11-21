@@ -1212,6 +1212,21 @@ float flex_base_height(const Box* c) {
     return c->height + c->margin_top + c->margin_bottom;
 }
 
+// Offsets a finished subtree in place. Used by flex cross-axis alignment and by
+// the relative-positioning pass: shifting only a root box leaves its children
+// and text runs behind, which put the copy icon 1px above its own button.
+static void shift_subtree(Box* b, float dx, float dy) {
+    if (dx == 0 && dy == 0) return;
+    b->x += dx;
+    b->y += dy;
+    for (TextBox& tb : b->textboxes) {
+        tb.x += dx;
+        tb.y += dy;
+        tb.max_x += dx;
+    }
+    for (Box* c : b->children) shift_subtree(c, dx, dy);
+}
+
 // Row flex: bases come from flex-basis/width/intrinsic size, slack goes to
 // flex-grow, deficits are taken from flex-shrink (never below min-content),
 // and justify-content positions what is left. Handles wrapping.
@@ -1344,6 +1359,24 @@ void layout_flex_row(Box* box, float x, float y, float width) {
             line_h = std::max(line_h, it.box->height + it.mt + it.mb);
         }
 
+        // A single-line nowrap flex container aligns its items inside the
+        // container's *inner* height, not inside the content height. That is
+        // what centres a 16px icon in a 24px button whose height comes from
+        // `aspect-ratio: 1` — without it the icon sits on the top edge.
+        const float dh_line = declared_height(box);
+        float def_h = dh_line;
+        if (def_h < 0) {
+            const float ar_h = parse_aspect_ratio(box->style.aspect_ratio);
+            if (ar_h > 0)
+                def_h = content_w / ar_h + box->padding_top + box->padding_bottom +
+                        2 * box->border_width;
+        }
+        if (!wrap && def_h >= 0) {
+            const float inner_h = def_h - box->padding_top - box->padding_bottom -
+                                  2 * box->border_width;
+            if (inner_h > line_h) line_h = inner_h;
+        }
+
         if (std::getenv("NW_DEBUG_FLEX")) {
             std::string tag = "(anon)";
             if (box->node && box->node->type == NodeType::Element) {
@@ -1375,8 +1408,11 @@ void layout_flex_row(Box* box, float x, float y, float width) {
             const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto")
                                          ? ai : c->style.align_self;
             const float free = line_h - (c->height + it.mt + it.mb);
-            if (self == "center") c->y += std::max(0.0f, free) / 2.0f;
-            else if (self == "flex-end" || self == "end") c->y += std::max(0.0f, free);
+            // Move the whole subtree: shifting only the box leaves its children
+            // and text runs at the pre-alignment y, which put the copy icon one
+            // pixel above its own button.
+            if (self == "center") shift_subtree(c, 0, std::max(0.0f, free) / 2.0f);
+            else if (self == "flex-end" || self == "end") shift_subtree(c, 0, std::max(0.0f, free));
             else if (self == "stretch" && declared_height(c) < 0) c->height = std::max(c->height, line_h - it.mt - it.mb);
         }
         cursor_y += line_h;
@@ -1387,6 +1423,15 @@ void layout_flex_row(Box* box, float x, float y, float width) {
     box->height = total_h + box->padding_top + box->padding_bottom + 2 * box->border_width;
     const float dh = declared_height(box);
     if (dh >= 0) box->height = dh;
+    else {
+        // `aspect-ratio` sizes the axis left auto, the same way the block path
+        // does; a flex box (`btn-icon`) relies on it for its height.
+        const float ar = parse_aspect_ratio(box->style.aspect_ratio);
+        const float inner_w = width - box->padding_left - box->padding_right - 2 * box->border_width;
+        if (ar > 0 && inner_w > 0)
+            box->height = inner_w / ar + box->padding_top + box->padding_bottom +
+                          2 * box->border_width;
+    }
 }
 
 // Column flex: main axis is vertical. Children are measured first (with an
@@ -1776,20 +1821,6 @@ static float cb_len(const std::string& v, float ref, float fallback) {
     if (v.empty() || v == "auto") return fallback;
     if (v.back() == '%') return ref * std::atof(v.c_str()) / 100.0f;
     return css_px(v, fallback);
-}
-
-// Offsets a finished subtree in place (relative positioning and bottom/right
-// anchoring). Text boxes carry their own absolute x/y, so they move too.
-static void shift_subtree(Box* b, float dx, float dy) {
-    if (dx == 0 && dy == 0) return;
-    b->x += dx;
-    b->y += dy;
-    for (TextBox& tb : b->textboxes) {
-        tb.x += dx;
-        tb.y += dy;
-        tb.max_x += dx;
-    }
-    for (Box* c : b->children) shift_subtree(c, dx, dy);
 }
 
 // Place one out-of-flow box inside its containing block and lay it out there.
