@@ -118,6 +118,144 @@ const char* const kDomShim = R"NW_SHIM((function () {
     return fire(el, type, props);
   };
 
+  // ---- keyboard ------------------------------------------------------------
+  // Keys are dispatched at the focused element and have the same shape a page
+  // expects from a real browser: key/code/keyCode/which, modifier flags, repeat,
+  // preventDefault/stopPropagation. When nothing is focused the target is <body>.
+  // Default actions (activate a button with Enter/Space, type into a field,
+  // Tab between fields, Escape closes a modal) run after dispatch unless the
+  // page called preventDefault().
+  var focusedH = 0;
+  var KEYCODE = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ' ': 32, ArrowLeft: 37, ArrowUp: 38,
+                  ArrowRight: 39, ArrowDown: 40, Delete: 46, Home: 36, End: 35 };
+  function focusableList() {
+    var out = [], all = document.querySelectorAll('input,textarea,button,select,a[href],[tabindex]');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (!el) continue;
+      var t = (el.getAttribute('type') || '').toLowerCase();
+      if (t === 'hidden') continue;
+      if (el.getAttribute('disabled') !== null) continue;
+      var ti = el.getAttribute('tabindex');
+      if (ti !== null && parseInt(ti, 10) < 0) continue;
+      out.push(el);
+    }
+    return out;
+  }
+  function setFocus(el) {
+    var next = el && el.__h ? el.__h : 0;
+    if (next === focusedH) return;
+    var prev = focusedH ? makeElement(focusedH) : null;
+    focusedH = next;
+    if (prev && prev.dispatchEvent) fire(prev, 'blur', { bubbles: false, cancelable: false });
+    if (next) {
+      // focusin bubbles (that is how delegated listeners see it), focus does not.
+      fire(makeElement(next), 'focusin', { bubbles: true, cancelable: false });
+      fire(makeElement(next), 'focus', { bubbles: false, cancelable: false });
+    }
+  }
+  globalThis.__nw_focus = function (h) { setFocus(h ? makeElement(h) : null); return focusedH; };
+  globalThis.__nw_active = function () { return focusedH; };
+
+  function keyEvent(type, key, code, mods) {
+    var kc = KEYCODE[key];
+    if (kc === undefined && key && key.length === 1) kc = key.toUpperCase().charCodeAt(0);
+    var ev = makeEvent(type, {
+      key: key, code: code || '', keyCode: kc || 0, which: kc || 0, charCode: 0,
+      shiftKey: !!(mods & 1), ctrlKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8),
+      repeat: false, location: 0,
+      getModifierState: function (m) { return false; }
+    });
+    ev.bubbles = true;
+    ev.cancelable = true;
+    return ev;
+  }
+
+  // Insert a character into a text field the way typing does: value changes and
+  // an `input` event fires (React's controlled inputs depend on that pair).
+  function typeInto(el, ch) {
+    if (!el) return false;
+    var tag = (__nw_tag(el.__h) || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea') return false;
+    var ty = (el.getAttribute('type') || 'text').toLowerCase();
+    if (ty === 'checkbox' || ty === 'radio' || ty === 'range' || ty === 'color' ||
+        ty === 'file' || ty === 'submit' || ty === 'button') return false;
+    var cur = el.getAttribute('value') === null ? '' : el.getAttribute('value');
+    el.setAttribute('value', cur + ch);
+    fire(el, 'input', { bubbles: true, cancelable: false, data: ch });
+    return true;
+  }
+
+  function defaultKeyAction(target, key, ev) {
+    if (!target || target.__h === undefined) return;
+    var tag = (__nw_tag(target.__h) || '').toLowerCase();
+    var role = (target.getAttribute('role') || '').toLowerCase();
+    var activates = (tag === 'button' || (tag === 'input' && /^(submit|button|checkbox|radio)$/.test((target.getAttribute('type') || '').toLowerCase())) ||
+                     (tag === 'a' && target.getAttribute('href') !== null) || role === 'button');
+    if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+      if (activates) { target.click(); return; }
+      if (tag === 'input' || tag === 'textarea') {
+        var form = target.closest ? target.closest('form') : null;
+        if (form) fire(form, 'submit', { bubbles: true, cancelable: true });
+      }
+      return;
+    }
+    if (key === 'Escape') {
+      var open = document.querySelectorAll('[data-nw-modal]');
+      for (var i = 0; i < open.length; i++) { if (open[i] && open[i].close) open[i].close(); }
+      return;
+    }
+    if (key === 'Tab') {
+      var list = focusableList();
+      if (!list.length) return;
+      var idx = -1;
+      for (var j = 0; j < list.length; j++) if (list[j].__h === focusedH) { idx = j; break; }
+      var next = ev.shiftKey ? (idx <= 0 ? list.length - 1 : idx - 1) : (idx + 1) % list.length;
+      setFocus(list[next]);
+      return;
+    }
+    if ((tag === 'input' || tag === 'textarea') && key === 'Backspace') {
+      var v = target.getAttribute('value') || '';
+      if (v.length) {
+        target.setAttribute('value', v.slice(0, -1));
+        fire(target, 'input', { bubbles: true, cancelable: false });
+      }
+    }
+  }
+
+  // One keystroke: keydown → keypress (printable only) → default action →
+  // keyup, each cancelable, exactly the order a page sees.
+  globalThis.__nw_key = function (type, key, code, mods) {
+    mods = mods || 0;
+    var target = focusedH ? makeElement(focusedH) : document.body;
+    if (!target) target = document.body;
+    var evd = fire(target, 'keydown', keyEvent('keydown', key, code, mods));
+    if (type === 'keydown') {
+      if (!evd.defaultPrevented) {
+        if (key && key.length === 1 && !(mods & 2) && !(mods & 8)) {
+          var press = keyEvent('keypress', key, code, mods);
+          press.charCode = key.charCodeAt(0);
+          var evp = fire(target, 'keypress', press);
+          if (!evp.defaultPrevented) typeInto(focusedH ? makeElement(focusedH) : null, key);
+        } else if (key === 'Enter') {
+          var press2 = keyEvent('keypress', key, code, mods);
+          press2.charCode = 13;
+          fire(target, 'keypress', press2);
+        }
+        defaultKeyAction(target, key, evd);
+      }
+      fire(target, 'keyup', keyEvent('keyup', key, code, mods));
+    }
+    return evd.defaultPrevented ? 0 : 1;
+  };
+  // Type a string: one keystroke per character, so handlers that count keydowns
+  // (search boxes, React inputs) see the same sequence a user produces.
+  globalThis.__nw_type = function (text) {
+    var s = String(text);
+    for (var i = 0; i < s.length; i++) globalThis.__nw_key('keydown', s.charAt(i), '', 0);
+    return s.length;
+  };
+
   // ---- time: virtual clock, due-time timers, animation frames --------------
   // A screenshot has no wall clock to wait on, so the engine owns time: the host
   // advances `clock` in 16 ms steps (`--time`, `--frames`) and JS sees that clock
@@ -516,8 +654,8 @@ const char* const kDomShim = R"NW_SHIM((function () {
       return !r.defaultPrevented;
     },
     click: function () { fire(this, 'click'); },
-    focus: function () { fire(this, 'focus'); },
-    blur: function () { fire(this, 'blur'); },
+    focus: function () { setFocus(this); },
+    blur: function () { if (focusedH === this.__h) setFocus(null); },
     // <dialog>: showModal()/close() toggle `open` and mark the element so the
     // painter draws the ::backdrop layer under it. `returnValue` and the close
     // event are what modal libraries listen for.
@@ -678,7 +816,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
     writeln: function () {},
     close: function () {},
     hasFocus: function () { return true; },
-    get activeElement() { return document.body; },
+    get activeElement() { return focusedH ? makeElement(focusedH) : document.body; },
     get visibilityState() { return 'visible'; },
     get hidden() { return false; },
     get cookie() { return ''; },

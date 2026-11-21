@@ -7,6 +7,7 @@
 #include "wasm.h"
 #include "page.h"
 #include "paint.h"
+#include "server.h"
 
 #include <algorithm>
 #include <cmath>
@@ -99,6 +100,9 @@ int main(int argc, char** argv) {
     std::string click_at, hover_at;
     float scroll_y = 0;
     float page_time_ms = 16;   // one frame of page time by default
+    std::string focus_sel, type_text;
+    std::vector<std::string> key_specs;
+    int serve_port = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -131,6 +135,19 @@ int main(int argc, char** argv) {
             page_time_ms = static_cast<float>(std::atof(argv[++i]));
         } else if (a == "--frames" && i + 1 < argc) {
             page_time_ms = 16.0f * static_cast<float>(std::atoi(argv[++i]));
+        } else if (a == "--serve" && i + 1 < argc) {
+            // Live view: keep the page loaded, serve it over HTTP and accept the
+            // viewer's input as synthetic events (the "real browser" mode).
+            serve_port = std::atoi(argv[++i]);
+        } else if (a == "--focus" && i + 1 < argc) {
+            // CSS selector for the element that receives typed/keyboard input.
+            focus_sel = argv[++i];
+        } else if (a == "--type" && i + 1 < argc) {
+            type_text = argv[++i];
+        } else if ((a == "--key" || a == "--press") && i + 1 < argc) {
+            // Named key, optionally with modifiers: Enter, Tab, Escape, ArrowDown,
+            // ctrl+Enter. Repeatable; each fires keydown/keypress/keyup.
+            key_specs.push_back(argv[++i]);
         } else if (a == "--dialogs" && i + 1 < argc) {
             // accept | dismiss: what alert/confirm/prompt answer.
             setenv("NW_DIALOGS", argv[++i], 1);
@@ -142,6 +159,15 @@ int main(int argc, char** argv) {
         } else if (!a.empty() && a[0] != '-') {
             input = a;
         }
+    }
+
+    if (serve_port > 0) {
+        ViewConfig cfg;
+        cfg.url = input;
+        cfg.width = width;
+        cfg.height = static_cast<int>(g_viewport_height);
+        cfg.port = serve_port;
+        return run_view_server(cfg);
     }
 
     LoadedPage page = load_page(input);
@@ -277,6 +303,48 @@ int main(int argc, char** argv) {
         } else {
             std::printf("nordwind: click at %g,%g hit no element\n", cx, cy);
         }
+    }
+    // ---- keyboard: focus, typing, named keys --------------------------------
+    // These run after the pointer so a click can open a dialog and the keys then
+    // go to whatever the page focused. Each step re-lays out what the page did.
+    if (!focus_sel.empty() && js_available()) {
+        if (js_focus_selector(focus_sel)) {
+            std::printf("nordwind: focused %s\n", focus_sel.c_str());
+        } else {
+            std::fprintf(stderr, "nordwind: focus %s: no such element or JS error\n", focus_sel.c_str());
+        }
+        relayout_now();
+    }
+    auto key_parts = [](const std::string& spec, std::string& key, int& mods) {
+        key = spec;
+        mods = 0;
+        struct Mod { const char* name; int bit; };
+        static const Mod kMods[] = {{"shift", 1}, {"ctrl", 2}, {"alt", 4}, {"meta", 8}, {"cmd", 8}};
+        for (;;) {
+            const size_t plus = key.find('+');
+            if (plus == std::string::npos || plus + 1 >= key.size()) break;
+            const std::string head = key.substr(0, plus);
+            int bit = 0;
+            for (const Mod& m : kMods)
+                if (head == m.name) bit = m.bit;
+            if (!bit) break;
+            mods |= bit;
+            key = key.substr(plus + 1);
+        }
+    };
+    if (!type_text.empty() && js_available()) {
+        if (!js_type_text(type_text)) std::fprintf(stderr, "nordwind: typing failed\n");
+        relayout_now();
+        pump(page_now + 16.0f);
+    }
+    for (const std::string& spec : key_specs) {
+        if (!js_available()) break;
+        std::string key;
+        int mods = 0;
+        key_parts(spec, key, mods);
+        if (!js_key(key, key, mods)) std::fprintf(stderr, "nordwind: key %s failed\n", spec.c_str());
+        relayout_now();
+        pump(page_now + 16.0f);
     }
     js_shutdown();
 

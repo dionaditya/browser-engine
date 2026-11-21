@@ -100,6 +100,40 @@ int main() {
     js_shutdown();
 
     std::printf("raf: %s\n", raf_text.c_str());
+
+    // ---- synthetic keyboard -------------------------------------------------
+    // A third document: typing must reach the focused field through the full
+    // keydown → keypress → input → keyup path, Tab must move focus, and Enter on
+    // a focused button must activate it (the default action).
+    std::ifstream in3(std::string(SAMPLE_DIR) + "/keyboard.html");
+    if (!in3) {
+        std::printf("FAIL: cannot open keyboard.html\n");
+        return 1;
+    }
+    std::stringstream ss3;
+    ss3 << in3.rdbuf();
+    auto doc3 = parse_html(ss3.str());
+    const JsReport r3 = run_scripts(doc3.get(), "");
+    check(r3.scripts_failed == 0, "keyboard sample script did not fail");
+
+    check(js_focus_selector("#q"), "focus moved to the text field");
+    check(js_type_text("hi"), "typing ran without an error");
+    Node* field = doc3->find_by_id("q");
+    check(field && field->get_attr("value") == "hi", "typed characters land in the field's value");
+    Node* klog = doc3->find_by_id("log");
+    const std::string key_log = klog ? text_of(klog) : "";
+    check(key_log.find("down h/72") != std::string::npos, "keydown carries key and keyCode");
+    check(key_log.find("input hi") != std::string::npos, "input event fired after typing");
+    check(key_log.find("up i") != std::string::npos, "keyup fired after each key");
+    js_key("Enter", "Enter", 0);
+    check(js_focus_selector("#go"), "focus moved to the button");
+    js_key("Enter", "Enter", 0);
+    const std::string after_enter = klog ? text_of(klog) : "";
+    check(after_enter.find("CLICK button") != std::string::npos,
+          "Enter on a focused button activates it");
+    js_key("Tab", "Tab", 0);
+    js_shutdown();
+
     if (failures == 0) std::printf("test_js: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

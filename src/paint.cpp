@@ -1557,17 +1557,17 @@ void paint_box(cairo_t* cr, const Box* box) {
 
 }  // namespace
 
-bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
-                  const std::string& background, float scroll_y) {
-    if (width < 1 || height < 1) return false;
-
-    cairo_surface_t* surface =
-        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+namespace {
+// Rasterises the page into a fresh image surface. One surface per frame: the
+// live view server re-renders whenever the DOM or the scroll offset changed, and
+// a cached surface that is painted over twice would smear the previous frame.
+cairo_surface_t* render_surface(const Layout& layout, int width, int height,
+                                const std::string& background, float scroll_y) {
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surface);
-        return false;
+        return nullptr;
     }
-
     cairo_t* cr = cairo_create(surface);
     const Rgb bg = parse_color(background);
     cairo_set_source_rgb(cr, 1, 1, 1);
@@ -1582,16 +1582,46 @@ bool paint_to_png(const Layout& layout, const std::string& out_path, int width, 
     // to the viewport and therefore already correct for the scrolled window).
     if (scroll_y > 0) cairo_translate(cr, 0, -scroll_y);
     paint_box(cr, layout.root);
-
     cairo_surface_flush(surface);
-    const cairo_status_t st = cairo_surface_write_to_png(surface, out_path.c_str());
     cairo_destroy(cr);
+    return surface;
+}
+
+struct PngBuffer {
+    std::string* out;
+};
+
+cairo_status_t write_png_chunk(void* closure, const unsigned char* data, unsigned int length) {
+    auto* buf = static_cast<PngBuffer*>(closure);
+    buf->out->append(reinterpret_cast<const char*>(data), length);
+    return CAIRO_STATUS_SUCCESS;
+}
+}  // namespace
+
+bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
+                  const std::string& background, float scroll_y) {
+    if (width < 1 || height < 1) return false;
+    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y);
+    if (!surface) return false;
+    const cairo_status_t st = cairo_surface_write_to_png(surface, out_path.c_str());
     cairo_surface_destroy(surface);
     if (st != CAIRO_STATUS_SUCCESS) {
         std::fprintf(stderr, "paint: png write failed (%s)\n", cairo_status_to_string(st));
         return false;
     }
     return true;
+}
+
+bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int height,
+                         const std::string& background, float scroll_y) {
+    if (width < 1 || height < 1) return false;
+    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y);
+    if (!surface) return false;
+    out.clear();
+    PngBuffer buf{&out};
+    const cairo_status_t st = cairo_surface_write_to_png_stream(surface, write_png_chunk, &buf);
+    cairo_surface_destroy(surface);
+    return st == CAIRO_STATUS_SUCCESS;
 }
 
 }  // namespace nordwind

@@ -42,6 +42,14 @@ bool js_run_microtasks();
 // run_scripts and before js_shutdown.
 bool js_available();
 bool js_dispatch(Node* target, const std::string& type, float x, float y);
+
+// Keyboard input at the focused element: one keystroke (`keydown` also sends
+// `keypress`, the default action and `keyup`), or a whole string typed one
+// character at a time. `mods` is a bitmask: 1 shift, 2 ctrl, 4 alt, 8 meta.
+bool js_key(const std::string& key, const std::string& code, int mods);
+bool js_type_text(const std::string& text);
+// Focus the first element matching a CSS selector (`--focus "#q"`).
+bool js_focus_selector(const std::string& selector);
 void js_shutdown();
 
 // Runs a standalone JS file inside the same wasm engine (`--run-js`).

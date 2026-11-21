@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head><style>
+  body { margin: 0; background: #fff; font: 16px sans-serif }
+  #wrap { padding: 12px }
+  input, textarea, button { font: 16px sans-serif; padding: 6px; margin: 4px 0 }
+  #log { white-space: pre; background: #eef; padding: 8px; font: 13px monospace }
+</style></head>
+<body>
+<div id="wrap">
+  <input id="q" placeholder="type here">
+  <button id="go">Go</button>
+  <input id="k" placeholder="key log">
+  <div id="log">log: ready</div>
+</div>
+<script>
+  // Records the exact event sequence a page sees for synthetic keyboard input:
+  // keydown → keypress → input → keyup, plus Enter activating the focused button
+  // and Tab moving focus.
+  var lines = [];
+  var log = document.getElementById('log');
+  function note(s) { lines.push(s); log.textContent = 'log: ' + lines.join(' | '); }
+
+  var q = document.getElementById('q');
+  var k = document.getElementById('k');
+  var go = document.getElementById('go');
+
+  q.addEventListener('keydown', function (e) {
+    note('down ' + e.key + '/' + e.keyCode + (e.shiftKey ? '+shift' : ''));
+  });
+  q.addEventListener('keypress', function (e) { note('press ' + e.key); });
+  q.addEventListener('input', function (e) { note('input ' + q.getAttribute('value')); });
+  q.addEventListener('keyup', function (e) { note('up ' + e.key); });
+
+  k.addEventListener('keydown', function (e) {
+    note('K down ' + e.key);
+    if (e.key === 'Enter') { go.click(); e.preventDefault(); }
+  });
+
+  go.addEventListener('click', function () { note('CLICK button'); });
+
+  document.addEventListener('focusin', function (e) {
+    var t = e.target;
+    note('focus ' + (t && t.id ? t.id : '?'));
+  });
+
+  q.focus();
+</script>
+</body>
+</html>

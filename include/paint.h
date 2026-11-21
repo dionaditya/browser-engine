@@ -10,4 +10,9 @@ namespace nordwind {
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
                   const std::string& background = "#ffffff", float scroll_y = 0);
 
+// Same render, encoded into memory. The live view server needs a frame without
+// touching the filesystem on every repaint.
+bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int height,
+                         const std::string& background = "#ffffff", float scroll_y = 0);
+
 }  // namespace nordwind

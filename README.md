@@ -9,6 +9,11 @@ the result to a PNG with cairo.
 No Chromium, no WebKit, no Blink. Roughly 10.4k lines of `src/` C++ plus a
 Python fidelity harness.
 
+It also runs as a live view: `--serve 8091` keeps the page loaded and serves it
+to a normal browser as a frame stream, with clicks and keystrokes posted back into
+the engine as synthetic events. That is the interactive mode — one tab, no
+history, but a page you can type into and watch repaint.
+
 ## Screenshots
 
 Real sites are scored against Chromium rather than eyeballed. Same viewport
@@ -54,6 +59,8 @@ ran, updated state, and the list grew by the item it appended:
 | Events | Capture → target → bubble propagation with `target`/`currentTarget`/`preventDefault`/`stopImmediatePropagation`; listeners keyed by node handle rather than wrapper identity; `box_at()` hit testing so `--click`/`--hover` land on the element the render actually put there; `:hover`/`:focus` follow the synthetic pointer and its ancestors; `alert`/`confirm`/`prompt` answer to `--dialogs`, `<dialog>` paints `::backdrop`, form controls render as widgets (checkbox/radio/range/colour/select/progress/meter) |
 | Frameworks | React 18 (UMD) mounts, re-renders on a dispatched click and runs its scheduler: node wrappers are cached per handle, DOM constructors exist with `Symbol.hasInstance`, `ownerDocument` is real. Document-level delegation — what React's root container and Bootstrap's widgets use — dispatches correctly |
 | Tasks | Mutations invalidate layout; `MutationObserver` delivers real records (childList, attributes, characterData, subtree) on the microtask queue; timers carry due times on a virtual clock and fire in order; `requestAnimationFrame` runs once per frame with that clock as its timestamp; effects land after the event and layout re-runs |
+| Input | Synthetic pointer (move/press/click) and keyboard: `keydown` → `keypress` → `input` → `keyup` per character, `key`/`code`/`keyCode`/`which`/modifier flags, focus + `focusin`/`blur`, Tab/Shift-Tab traversal, Enter/Space activating buttons and links, Escape closing modals, Backspace editing a field, `--type`/`--key`/`--focus` on the CLI and the same events over HTTP in live view |
+| Live view | `--serve PORT`: page loaded once, timers/rAF ticking on the clock, repaint on change, `/frame.png` + `/state` + `/event`; the viewer maps pointer coordinates back to page pixels, so clicking the image is a real click in the engine |
 | Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
 Not implemented yet: no scroll model — `overflow: scroll/auto` clips instead of
@@ -138,6 +145,21 @@ failing the build.
 ./build/nordwind samples/react.html -w 500 --click 55,72 -o out/react.png
 ```
 
+### Live view
+
+```sh
+./build/nordwind https://getbootstrap.com/ -w 1280 --vh 800 --serve 8091
+# then open http://127.0.0.1:8091/ in any browser
+```
+
+The page is loaded once and stays loaded: timers, `requestAnimationFrame` and
+`MutationObserver` keep ticking on the engine's clock, and the frame is re-rendered
+whenever something changed. The viewer forwards what you do to `/event` —
+`{"type":"click","x":…,"y":…}`, `{"type":"type","text":"…"}`,
+`{"type":"key","key":"Enter","mods":0}` — and the engine dispatches it as a
+synthetic event at the hit-tested node or the focused element. `GET /state` reports
+page size, viewport and frame number; `GET /frame.png` is the current render.
+
 `--vh` sets the viewport height that `vh` units and `100vh` resolve against;
 match it to the Chromium capture you are scoring against (the reference render
 in `out/baseline/` is 1280x1200).
@@ -148,6 +170,10 @@ Interaction and diagnostics:
 --click x,y      # dispatch a click after the script drain, through hit testing
 --hover x,y      # synthetic pointer; :hover/:focus follow it and its ancestors
 --scroll y       # paint offset for a scrolled view
+--focus SEL      # focus the first match, so typed input has a target
+--type TEXT      # type TEXT into the focused field (one keystroke per character)
+--key NAME       # one named key: Enter, Tab, Escape, ArrowDown, ctrl+Enter (repeatable)
+--serve PORT     # live view: keep the page loaded and serve it over HTTP
 --time MS        # page time to run before the shot (timers, rAF, animation clock)
 --frames N       # same, counted in 16 ms frames (default: one)
 --dialogs M      # what alert/confirm/prompt answer: accept | dismiss
@@ -171,6 +197,7 @@ src/js_host.cpp  dom_shim.cpp  wasm.cpp       QuickJS-in-wasm + DOM bindings
 src/layout_block.cpp  layout_inline.cpp       box geometry, flex, tables, text flow
 src/text.cpp                                  HarfBuzz/FreeType shaping
 src/paint.cpp  image.cpp                      display list -> cairo -> PNG
+src/server.cpp                                live view: HTTP frame stream + input
 tools/fidelity.py  gt_boxes.py                Chromium-scored regression harness
 ```
 

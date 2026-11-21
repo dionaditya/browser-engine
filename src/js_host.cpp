@@ -117,8 +117,35 @@ void content_only_append(Node* parent, std::unique_ptr<Node> child) {
 std::vector<Node*> query_all(Node* root, const std::string& selector) {
     std::vector<Node*> out;
     if (!root || selector.empty()) return out;
-    ComplexSelector sel;
-    sel.text = selector;
+    // `a, b` is one selector list, not one complex selector: ComplexSelector::matches
+    // parses a single chain, so a comma list matched nothing and every
+    // querySelectorAll('input,button') came back empty (Tab traversal, framework
+    // form code). Split at top-level commas and keep document order across all
+    // of them.
+    std::vector<ComplexSelector> sels;
+    int depth = 0;
+    std::string cur;
+    for (char c : selector) {
+        if (c == '(' || c == '[') ++depth;
+        if (c == ')' || c == ']') --depth;
+        if (c == ',' && depth == 0) {
+            if (!cur.empty()) {
+                ComplexSelector s;
+                s.text = cur;
+                sels.push_back(std::move(s));
+                cur.clear();
+            }
+            continue;
+        }
+        cur += c;
+    }
+    if (!cur.empty()) {
+        ComplexSelector s;
+        size_t a = cur.find_first_not_of(" \t\n\r");
+        size_t b = cur.find_last_not_of(" \t\n\r");
+        s.text = (a == std::string::npos) ? std::string() : cur.substr(a, b - a + 1);
+        if (!s.text.empty()) sels.push_back(std::move(s));
+    }
     std::vector<Node*> stack{root};
     // Pre-order so results come back in document order.
     std::vector<Node*> order;
@@ -129,7 +156,12 @@ std::vector<Node*> query_all(Node* root, const std::string& selector) {
         for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) stack.push_back(it->get());
     }
     for (Node* n : order) {
-        if (sel.matches(n)) out.push_back(n);
+        for (const ComplexSelector& sel : sels) {
+            if (sel.matches(n)) {
+                out.push_back(n);
+                break;
+            }
+        }
     }
     return out;
 }
@@ -873,6 +905,60 @@ bool js_run_microtasks() {
 }
 
 bool js_available() { return g_live_inst != nullptr && g_host != nullptr; }
+
+namespace {
+// A JS string literal: the CLI passes user text (selectors, typed characters),
+// which can contain quotes, backslashes or newlines.
+std::string js_literal(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    out += '"';
+    return out;
+}
+
+bool eval_guest_ok(const std::string& code, const char* label) {
+    if (!js_available()) return false;
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_live_inst->call_with_strings("nw_js_eval", code, label, rc, err)) return false;
+    if (rc != 0) {
+        g_host->logs += std::string(label) + ": " + guest_error() + "\n";
+        ++g_host->errors;
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool js_key(const std::string& key, const std::string& code, int mods) {
+    return eval_guest_ok("__nw_key('keydown', " + js_literal(key) + ", " + js_literal(code) + ", " +
+                             std::to_string(mods) + ")",
+                         "<key>");
+}
+
+bool js_type_text(const std::string& text) {
+    return eval_guest_ok("__nw_type(" + js_literal(text) + ")", "<type>");
+}
+
+bool js_focus_selector(const std::string& selector) {
+    return eval_guest_ok("__nw_focus(__nw_qat(" + js_literal(selector) + ", 0))", "<focus>");
+}
 
 bool js_dispatch(Node* target, const std::string& type, float x, float y) {
     if (!js_available() || !target) return false;
