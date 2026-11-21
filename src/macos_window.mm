@@ -373,10 +373,20 @@ static NSString* NWKeyName(NSEvent* e) {
     if (!_page) return;
     NSWindow* win = (NSWindow*)note.object;
     const NSRect content = win.contentView.bounds;
+    const int nw = (int)std::lround(content.size.width);
+    const int nh = (int)std::lround(content.size.height);
+    // AppKit sends this for a lot of things that do not change the size (a title
+    // change, a screen move, the first layout pass). Re-flowing on each of them
+    // is a stalled window on a 4.6k-rule page, so only a real size change does
+    // any work.
+    int ow = 0, oh = 0;
+    view_size(_page, &ow, &oh);
+    if (std::getenv("NW_DEBUG_WINDOW"))
+        std::fprintf(stderr, "nordwind: resize %dx%d (had %dx%d)\n", nw, nh, ow, oh);
+    if (nw == ow && nh == oh) return;
     view_set_scale(_page, win.backingScaleFactor);
     if (_view) _view.fullScale = win.backingScaleFactor;
-    view_resize(_page, (int)std::lround(content.size.width),
-                (int)std::lround(content.size.height));
+    view_resize(_page, nw, nh);
     [_view setFrameImage];
     NSString* title = [NSString stringWithUTF8String:view_title(_page).c_str()];
     if ([title length]) [((NSWindow*)note.object) setTitle:title];
@@ -391,6 +401,10 @@ static NSString* NWKeyName(NSEvent* e) {
     if (!_page) return;
     NSWindow* win = (NSWindow*)note.object;
     const CGFloat scale = win.backingScaleFactor;
+    // This notification also fires for things that do not touch the scale (a
+    // colour-space change, a screen move at the same scale). Re-rendering the
+    // whole viewport for those is a visible hitch for nothing.
+    if (_view && std::fabs(_view.fullScale - scale) < 0.01) return;
     view_set_scale(_page, (float)scale);
     if (_view) {
         _view.fullScale = scale;
