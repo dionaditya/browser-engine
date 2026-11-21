@@ -4,6 +4,7 @@
 #include "host.h"
 
 #include "css.h"
+#include "cursor.h"
 #include "js.h"
 #include "layout.h"
 #include "page.h"
@@ -235,6 +236,15 @@ bool view_drag(NativeView* v, float x1, float y1, float x2, float y2) {
     publish_selection(s->doc, *s->layout);
     s->dirty = true;
     return input_done(v);
+}
+
+// Pointer shape under (x, y). Resolved fresh on every move: the answer depends
+// on the box under the cursor, not on what was hovered last, and a page that
+// changes the DOM under the pointer must not leave a stale hand.
+int view_cursor(const NativeView* v, float x, float y) {
+    const Session* s = S(v);
+    if (!s || !s->layout) return kCursorDefault;
+    return cursor_at(*s->layout, x, y, s->scroll_y);
 }
 
 bool view_scroll(NativeView* v, float dy) {

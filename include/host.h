@@ -12,6 +12,8 @@
 
 #include <string>
 
+#include "cursor.h"   // CursorKind: the pointer shapes view_cursor() answers with
+
 namespace nordwind {
 
 struct NativeView;   // opaque
@@ -59,6 +61,15 @@ bool view_move(NativeView* v, float x, float y);                 // hover
 bool view_drag(NativeView* v, float x1, float y1, float x2, float y2);   // selection
 bool view_scroll(NativeView* v, float dy);                       // relative
 bool view_scroll_to(NativeView* v, float y);
+// The CSS `cursor` under a point, for a native window's mouse pointer. Values
+// match the `cursor` property's common keywords so a host can map them
+// straight to NSPointingHandCursor etc.; 0 is the plain arrow. Links and
+// buttons answer `pointer` from the UA defaults even when the page declares
+// nothing — a browser shows a hand over them and a window that never changes
+// the pointer reads as "hover is broken". The kinds live in cursor.h, which the
+// live view shares.
+int view_cursor(const NativeView* v, float x, float y);
+const char* cursor_name(int cursor);   // browser-style name: "pointer", "text", …
 bool view_key(NativeView* v, const std::string& key, int mods);  // mods: 1 shift, 2 ctrl, 4 alt, 8 meta
 bool view_type(NativeView* v, const std::string& text);          // printable text
 bool view_focus(NativeView* v, const std::string& selector);

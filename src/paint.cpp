@@ -12,8 +12,12 @@
 
 #include <cairo.h>
 #include <cairo-ft.h>
+#include <png.h>
+
+#include <csetjmp>
 
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +31,48 @@
 
 namespace nordwind {
 namespace {
+
+// Paint-stage accounting (NW_DEBUG_PAINT=1). Every draw call in a paint pass is
+// cairo, so "the rasteriser is slow" is only a real diagnosis if these buckets
+// say so; a per-category split tells you whether the time is inside cairo or in
+// this file's own CSS semantics (stop lists, blur emulation, cover scaling).
+struct PaintStats {
+    double shadow = 0, bg = 0, border = 0, gradient = 0, bgimage = 0, blur = 0,
+           image = 0, svg = 0, text = 0, widget = 0, child = 0;
+    long boxes = 0, textruns = 0;
+    bool on = false;
+    PaintStats() { on = std::getenv("NW_DEBUG_PAINT") != nullptr; }
+};
+PaintStats g_pstats;
+
+struct StageTimer {
+    double* slot;
+    std::chrono::steady_clock::time_point t0;
+    bool on;
+    explicit StageTimer(double* s) : slot(s), on(g_pstats.on) {
+        if (on) t0 = std::chrono::steady_clock::now();
+    }
+    ~StageTimer() {
+        if (on)
+            *slot += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
+void print_paint_stats() {
+    if (!g_pstats.on) return;
+    const double tot = g_pstats.shadow + g_pstats.bg + g_pstats.border +
+                       g_pstats.gradient + g_pstats.bgimage + g_pstats.blur +
+                       g_pstats.image + g_pstats.svg + g_pstats.text + g_pstats.widget;
+    std::fprintf(stderr,
+                 "paint stages (%ld boxes, %ld text runs, %.1fms in paint_box):\n"
+                 "  backgrounds %.1f  gradients %.1f  bg-images %.1f  shadows %.1f\n"
+                 "  borders %.1f  blur(backdrop) %.1f  images %.1f  svg %.1f\n"
+                 "  text %.1f  widgets %.1f  | accounted %.1f\n",
+                 g_pstats.boxes, g_pstats.textruns, tot, g_pstats.bg, g_pstats.gradient,
+                 g_pstats.bgimage, g_pstats.shadow, g_pstats.border, g_pstats.blur,
+                 g_pstats.image, g_pstats.svg, g_pstats.text, g_pstats.widget, tot);
+}
 
 struct Rgb {
     double r = 0, g = 0, b = 0, a = 1;
@@ -1298,24 +1344,44 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         return;
 
     const double radius = corner_radius(box);
+    ++g_pstats.boxes;
 
-    // A modal <dialog> paints the ::backdrop layer first: full viewport at 50%
-    // black, which is what makes the rest of the page read as inert.
+    // A modal <dialog> paints the ::backdrop layer first: full viewport, tinted
+    // by the dialog's own `::backdrop` rule when the site has one. Bootstrap 6
+    // sets `background-color:#0000` there and dims nothing (its own CSS reads the
+    // page as dimmed), so a hardcoded 50% black made the whole page grey.
     if (box->node && box->node->type == NodeType::Element && box->node->tag == "dialog" &&
         box->node->get_attr("data-nw-modal") == "1") {
-        cairo_save(cr);
-        cairo_set_source_rgba(cr, 0, 0, 0, 0.5);
-        cairo_rectangle(cr, -4000, -4000, 16000, 16000);
-        cairo_fill(cr);
-        cairo_restore(cr);
+        Rgb bd{};
+        const auto it = box->node->pseudo_styles.find("backdrop");
+        if (it != box->node->pseudo_styles.end()) {
+            const auto bc = it->second.find("background-color");
+            const auto bg = it->second.find("background");
+            const std::string& raw = bc != it->second.end() ? bc->second
+                                    : bg != it->second.end() ? bg->second : std::string();
+            if (!raw.empty()) bd = resolve_color(raw, box);
+        }
+        if (!bd.ok) {
+            bd.r = 0; bd.g = 0; bd.b = 0; bd.a = 0.5; bd.ok = true;
+        }
+        if (bd.a > 0.001) {
+            cairo_save(cr);
+            set_source_color(cr, bd);
+            cairo_rectangle(cr, -4000, -4000, 16000, 16000);
+            cairo_fill(cr);
+            cairo_restore(cr);
+        }
     }
 
     // box-shadow paints behind the box: outer shadows only (inset ones are
     // rare and would need the box's own fill as a mask).
-    if (!box->style.box_shadow.empty() && lowered(box->style.box_shadow) != "none")
+    if (!box->style.box_shadow.empty() && lowered(box->style.box_shadow) != "none") {
+        StageTimer _t(&g_pstats.shadow);
         paint_box_shadow(cr, box, radius);
+    }
 
     if (!box->background.empty() || !box->background_image.empty() || radius > 0.5) {
+        StageTimer _t(&g_pstats.bg);
         // An empty background is transparent, NOT the element's text colour:
         // resolve_color()'s currentColor fallback would otherwise flood every
         // box that only has a background-image with opaque black text colour,
@@ -1336,8 +1402,10 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         // background goes on top — blurring after the fill blurred the fill
         // itself and left the page behind sharp, so the bar read as a flat white
         // strip with the hero showing through it.
-        if (box->overlay_blur > 0)
+        if (box->overlay_blur > 0) {
+            StageTimer _t(&g_pstats.blur);
             blur_box(cr, box->x, box->y, box->width, box->height, box->overlay_blur);
+        }
         const Rgb obg = box->overlay_bg.empty() ? Rgb{} : resolve_color(box->overlay_bg, box);
         if (obg.ok && obg.a > 0) {
             set_source_color(cr, obg);
@@ -1358,8 +1426,13 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
             const std::string layer = lowered(*it);
             if (getenv("NW_DEBUG_BG")) fprintf(stderr, "  layer n=%zu '%s'\n", layers.size(), it->substr(0,90).c_str());
-            if (layer.find("gradient(") != std::string::npos) paint_gradient(cr, box, *it);
-            else if (layer.find("url(") != std::string::npos) paint_background_image(cr, box, *it);
+            if (layer.find("gradient(") != std::string::npos) {
+                StageTimer _t(&g_pstats.gradient);
+                paint_gradient(cr, box, *it);
+            } else if (layer.find("url(") != std::string::npos) {
+                StageTimer _t(&g_pstats.bgimage);
+                paint_background_image(cr, box, *it);
+            }
         }
     }
 
@@ -1372,6 +1445,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     const double bl = std::max(0.0, num(box->style.border_left_width));
     const bool any_border = bt > 0 || br > 0 || bb > 0 || bl > 0;
     if (any_border) {
+        StageTimer _t(&g_pstats.border);
         const double x = box->x, y = box->y, w = box->width, h = box->height;
         auto side = [&](const std::string& color, const std::string& style,
                         const std::vector<std::pair<double, double>>& pts) {
@@ -1454,6 +1528,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     // Checkbox/radio/range/color and progress/meter are replaced content: their
     // appearance is not CSS, so it is drawn here instead of in the cascade.
     if (box->node && box->node->type == NodeType::Element && box->width > 0 && box->height > 0) {
+        StageTimer _t(&g_pstats.widget);
         const std::string& tag = box->node->tag;
         const double bx = box->x, by = box->y, bw = box->width, bh = box->height;
         if (tag == "input") {
@@ -1597,9 +1672,19 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         }
     }
 
-    if (!box->image_url.empty()) paint_image(cr, box);
-    if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") paint_svg(cr, box);
-    for (const TextBox& tb : box->textboxes) draw_text(cr, tb);
+    if (!box->image_url.empty()) {
+        StageTimer _t(&g_pstats.image);
+        paint_image(cr, box);
+    }
+    if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") {
+        StageTimer _t(&g_pstats.svg);
+        paint_svg(cr, box);
+    }
+    for (const TextBox& tb : box->textboxes) {
+        StageTimer _t(&g_pstats.text);
+        ++g_pstats.textruns;
+        draw_text(cr, tb);
+    }
 
     // text-decoration paints with the text's own colour, just under the baseline.
     const std::string deco = lowered(box->style.text_decoration);
@@ -1752,6 +1837,7 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     // Modal dialogs go in a second pass (the top layer): their backdrop has to
     // cover the sections that come after them in document order.
     std::vector<const Box*> top_layer;
+    if (g_pstats.on) g_pstats = PaintStats();
     {
         std::function<void(const Box*)> collect = [&](const Box* b) {
             if (!b) return;
@@ -1778,6 +1864,7 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     // on the glyphs whether the frame is scrolled or zoomed.
     paint_selection(cr, layout, scroll_y, scale);
     cairo_surface_flush(surface);
+    print_paint_stats();
     cairo_destroy(cr);
     return surface;
 }
@@ -1885,11 +1972,21 @@ void paint_chrome_into(std::vector<unsigned char>& out, int stride, int width, i
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
                   const std::string& background, float scroll_y, float scale, int device) {
     if (width < 1 || height < 1) return false;
+    const bool stats = std::getenv("NW_DEBUG_PAINT") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     cairo_surface_t* surface =
         render_surface(layout, width, height, background, scroll_y, scale, device);
     if (!surface) return false;
+    const auto t1 = std::chrono::steady_clock::now();
     const cairo_status_t st = cairo_surface_write_to_png(surface, out_path.c_str());
+    const auto t2 = std::chrono::steady_clock::now();
     cairo_surface_destroy(surface);
+    if (stats) {
+        const double draw_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double png_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        std::fprintf(stderr, "paint_to_png: draw %.1fms | png encode %.1fms (%dx%d)\n",
+                     draw_ms, png_ms, width, height);
+    }
     if (st != CAIRO_STATUS_SUCCESS) {
         std::fprintf(stderr, "paint: png write failed (%s)\n", cairo_status_to_string(st));
         return false;
@@ -1897,16 +1994,122 @@ bool paint_to_png(const Layout& layout, const std::string& out_path, int width, 
     return true;
 }
 
+// A libpng writer for the frame stream. cairo's own PNG writer runs zlib at
+// level 6 with adaptive filtering, which cost 240-500 ms per frame on this host
+// — more than the paint itself, on every wheel notch of the live view. The
+// frames are opaque screenshots, so: RGB (no alpha channel), a low zlib level
+// and no filtering trade a few hundred KB for a 3-4x faster encode.
+void png_write_mem(png_structp png, png_bytep data, png_size_t len) {
+    auto* out = static_cast<std::string*>(png_get_io_ptr(png));
+    out->append(reinterpret_cast<const char*>(data), static_cast<size_t>(len));
+}
+
+// Encode an already-painted BGRA frame (what the window's pixel buffer holds).
+// Same fast path as write_png_fast, without borrowing a cairo surface.
+bool png_encode_bgra(const unsigned char* data, int stride, int w, int h, std::string& out,
+                     int level) {
+    if (!data || w < 1 || h < 1) return false;
+    out.clear();
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, nullptr);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        return false;
+    }
+    png_set_write_fn(png, &out, png_write_mem, nullptr);
+    png_set_IHDR(png, info, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h), 8,
+                 PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                 PNG_FILTER_TYPE_DEFAULT);
+    png_set_compression_level(png, level);
+    png_set_filter(png, 0, PNG_FILTER_NONE);
+    png_write_info(png, info);
+    std::vector<unsigned char> row(static_cast<size_t>(w) * 3);
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* src = data + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; ++x) {
+            row[x * 3 + 0] = src[x * 4 + 2];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4 + 0];
+        }
+        png_write_row(png, row.data());
+    }
+    png_write_end(png, info);
+    png_destroy_write_struct(&png, &info);
+    return true;
+}
+
+bool write_png_fast(cairo_surface_t* surface, std::string& out, int level) {
+    if (!surface) return false;
+    cairo_surface_flush(surface);
+    const int w = cairo_image_surface_get_width(surface);
+    const int h = cairo_image_surface_get_height(surface);
+    const int stride = cairo_image_surface_get_stride(surface);
+    const unsigned char* data = cairo_image_surface_get_data(surface);
+    if (w < 1 || h < 1 || !data) return false;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, nullptr);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        return false;
+    }
+    png_set_write_fn(png, &out, png_write_mem, nullptr);
+    png_set_IHDR(png, info, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h), 8,
+                 PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                 PNG_FILTER_TYPE_DEFAULT);
+    png_set_compression_level(png, level);
+    png_set_filter(png, 0, PNG_FILTER_NONE);
+    png_write_info(png, info);
+    // cairo ARGB32 on little-endian is BGRA bytes; strip alpha and swap R/B.
+    std::vector<unsigned char> row(static_cast<size_t>(w) * 3);
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* src = data + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; ++x) {
+            row[x * 3 + 0] = src[x * 4 + 2];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4 + 0];
+        }
+        png_write_row(png, row.data());
+    }
+    png_write_end(png, info);
+    png_destroy_write_struct(&png, &info);
+    return true;
+}
+
 bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int height,
                          const std::string& background, float scroll_y, float scale) {
     if (width < 1 || height < 1) return false;
+    const bool stats = std::getenv("NW_DEBUG_PAINT") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y, scale);
     if (!surface) return false;
+    const auto t1 = std::chrono::steady_clock::now();
     out.clear();
-    PngBuffer buf{&out};
-    const cairo_status_t st = cairo_surface_write_to_png_stream(surface, write_png_chunk, &buf);
+    int level = 3;
+    if (const char* lv = std::getenv("NW_PNG_LEVEL")) level = std::atoi(lv);
+    bool ok = write_png_fast(surface, out, level);
+    if (!ok) {
+        PngBuffer buf{&out};
+        ok = cairo_surface_write_to_png_stream(surface, write_png_chunk, &buf) == CAIRO_STATUS_SUCCESS;
+    }
+    const auto t2 = std::chrono::steady_clock::now();
     cairo_surface_destroy(surface);
-    return st == CAIRO_STATUS_SUCCESS;
+    if (stats) {
+        std::fprintf(stderr, "png frame: draw %.1fms | encode %.1fms (%.0f KB, level %d)\n",
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                     out.size() / 1024.0, level);
+    }
+    return ok;
 }
 
 // A native window needs pixels, not a PNG: decode-per-frame would spend more

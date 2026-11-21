@@ -1077,7 +1077,7 @@ std::string resolve_line_height(const std::string& value, const std::string& fon
 // (bootstrap.com lost 58px of page height when content/position leaked through).
 static bool pseudo_element_selector(const std::string& text) {
     static const char* tails[] = {":before", "::before", ":after", "::after", ":first-line",
-                                  ":first-letter"};
+                                  ":first-letter", "::backdrop", ":backdrop"};
     for (const char* t : tails) {
         const size_t n = std::strlen(t);
         if (text.size() > n && text.compare(text.size() - n, n, t) == 0) return true;
@@ -1418,6 +1418,31 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
     bool block = false;
     for (const char* t : block_tags)
         if (tag == t) block = true;
+    // ---- <dialog> ---------------------------------------------------------
+    // Chromium's UA sheet gives dialogs a Canvas (white) background, a border and
+    // 1em of padding; a *modal* dialog is pulled out of flow and centred in the
+    // viewport with `inset:0; margin:auto`. Without the background bootstrap 6's
+    // search dialog painted as a transparent hole over its own backdrop (the
+    // site never declares a background — it relies on this rule), and without
+    // the fixed positioning `dialog.showModal()` grew the document by the
+    // dialog's own height instead of floating over it.
+    if (tag == "dialog") {
+        const bool modal = n->get_attr("data-nw-modal") == "1";
+        style["background"] = "#ffffff";
+        style["color"] = "#000000";
+        style["border-style"] = "solid";
+        for (const char* side : {"top", "right", "bottom", "left"}) {
+            style[std::string("border-") + side + "-width"] = "1px";
+            style[std::string("border-") + side + "-color"] = "#767676";
+        }
+        style["padding-top"] = style["padding-bottom"] = "1em";
+        style["padding-left"] = style["padding-right"] = "1em";
+        style["margin-top"] = style["margin-bottom"] = "auto";
+        style["margin-left"] = style["margin-right"] = "auto";
+        style["left"] = style["right"] = "0";
+        style["top"] = style["bottom"] = "0";
+        if (modal) style["position"] = "fixed";
+    }
     // Form controls are styled before the inline-block dispatch below, which
     // returns early and would skip every control rule.
     // ---- form controls ---------------------------------------------------
@@ -1453,6 +1478,17 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
         // Typed inputs are painted as widgets, not as a text field.
         const std::string type = lower(n->get_attr("type"));
         if (tag == "input") {
+            if (type == "hidden") {
+                // Chromium's UA sheet: `input[type=hidden] { display:none }`.
+                // Rendering them as boxes left six 12x4 keyline rectangles stacked
+                // under google.com's search field.
+                style["display"] = "none";
+                style["border-width"] = "0";
+                style["padding-top"] = style["padding-bottom"] = "0";
+                style["padding-left"] = style["padding-right"] = "0";
+                style["background"] = "transparent";
+                return;
+            }
             if (type == "checkbox" || type == "radio") {
                 style["width"] = "13px";
                 style["height"] = "13px";

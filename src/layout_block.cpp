@@ -585,6 +585,31 @@ void take_pseudo_overlay(Box* box, const Node* node) {
     }
 }
 
+// A control's text is inline content of a *block* control, so it needs an
+// anonymous line box: pushing the Text box straight into a block container left
+// block-level `<input>`/`<select>` at padding-only height (a Bootstrap 6 search
+// field came out 0px tall, so its placeholder never showed). The wrapper makes
+// layout_block flow it with layout_inline, which is where the line height comes
+// from — 24px for `line-height:24px`, matching Chromium.
+Box* control_line_box(Layout& layout, Box* control, Box* text) {
+    Box* anon = layout.alloc();
+    anon->kind = BoxKind::Anonymous;
+    anon->node = nullptr;
+    anon->style = control->style;
+    anon->style.background = "transparent";
+    anon->style.background_image.clear();
+    anon->style.display = "block";
+    anon->style.width = anon->style.height = "auto";
+    anon->style.margin_top = anon->style.margin_bottom = "0";
+    anon->style.margin_left = anon->style.margin_right = "0";
+    anon->style.padding_top = anon->style.padding_bottom = "0";
+    anon->style.padding_left = anon->style.padding_right = "0";
+    anon->style.border_width = "0";
+    anon->style.position = "static";
+    anon->children.push_back(text);
+    return anon;
+}
+
 Box* make_box(Layout& layout, const Node* node) {
     Box* box = layout.alloc();
     box->node = node;
@@ -649,7 +674,7 @@ Box* make_box(Layout& layout, const Node* node) {
                 tb->style.background = "transparent";
                 tb->style.border_width = "0";
                 if (placeholder) tb->style.color = "#757575";
-                box->children.push_back(tb);
+                box->children.push_back(control_line_box(layout, box, tb));
             }
         } else if (tag == "select") {
             std::string label;
@@ -670,7 +695,7 @@ Box* make_box(Layout& layout, const Node* node) {
                 tb->style = box->style;
                 tb->style.background = "transparent";
                 tb->style.border_width = "0";
-                box->children.push_back(tb);
+                box->children.push_back(control_line_box(layout, box, tb));
             }
         }
     }
@@ -2044,21 +2069,34 @@ static void place_absolute(Box* c, float cbx, float cby, float cbw, float cbh) {
     float x = cbx;
     const bool has_left = !c->style.left.empty() && c->style.left != "auto";
     const bool has_right = !c->style.right.empty() && c->style.right != "auto";
+    // `left:0; right:0; margin:auto` with a definite width centres the box in the
+    // containing block — that is how a modal <dialog> is centred in Chromium's UA
+    // sheet (`inset:0; margin:auto`), and how `mx-auto` overlays are written.
+    const bool auto_mx = c->style.margin_left == "auto" || c->style.margin_right == "auto";
     // `left:0; right:0` with `width:auto` fills the containing block — that is
     // how fixed bars and stretched overlays are written.
     const bool width_auto = c->style.width.empty() || c->style.width == "auto";
-    if (width_auto && has_left && has_right) {
+    if (width_auto && has_left && has_right && !auto_mx) {
         w = std::max(0.0f, cbw - cb_len(c->style.left, cbw, 0) - cb_len(c->style.right, cbw, 0) -
                                css_px(c->style.margin_left, 0) - css_px(c->style.margin_right, 0));
     }
-    if (has_left) x = cbx + cb_len(c->style.left, cbw, 0) + css_px(c->style.margin_left, 0);
-    else if (has_right) x = cbx + cbw - cb_len(c->style.right, cbw, 0) - w - css_px(c->style.margin_right, 0);
+    if (has_left && has_right && auto_mx) {
+        x = cbx + (cbw - w) / 2.0f;
+    } else if (has_left) {
+        x = cbx + cb_len(c->style.left, cbw, 0) + css_px(c->style.margin_left, 0);
+    } else if (has_right) {
+        x = cbx + cbw - cb_len(c->style.right, cbw, 0) - w - css_px(c->style.margin_right, 0);
+    }
 
     const bool has_top = !c->style.top.empty() && c->style.top != "auto";
     const bool has_bottom = !c->style.bottom.empty() && c->style.bottom != "auto";
+    const bool auto_my = c->style.margin_top == "auto" || c->style.margin_bottom == "auto";
     float y = cby + (has_top ? cb_len(c->style.top, cbh, 0) : 0) + css_px(c->style.margin_top, 0);
     layout_block(c, x, y, std::max(0.0f, w), true);
-    if (!has_top && has_bottom) {
+    if (has_top && has_bottom && auto_my && c->height < cbh) {
+        // Vertical centring needs the height, which only exists after layout.
+        shift_subtree(c, 0, (cby + (cbh - c->height) / 2.0f) - c->y);
+    } else if (!has_top && has_bottom) {
         // The height was only known after layout, so anchor now.
         const float target = cby + cbh - cb_len(c->style.bottom, cbh, 0) - c->height -
                              css_px(c->style.margin_bottom, 0);

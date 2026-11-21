@@ -21,6 +21,12 @@ bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int 
                          const std::string& background = "#ffffff", float scroll_y = 0,
                          float scale = 1.0f);
 
+// Encode an already-painted BGRA/ARGB32 frame buffer (premultiplied, little-endian)
+// as PNG. The live view keeps the RGBA fast path for scrolling and only encodes
+// on the way out, so this is the bridge between them.
+bool png_encode_bgra(const unsigned char* data, int stride, int w, int h, std::string& out,
+                     int level);
+
 // Shift the pixels already in a device-scale buffer by `dy_rows` (positive =
 // content moves up, i.e. scrolling down), leaving the exposed rows undefined.
 // Done through cairo so its notion of the surface cannot overwrite the move.

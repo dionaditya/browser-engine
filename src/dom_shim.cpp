@@ -531,6 +531,42 @@ const char* const kDomShim = R"NW_SHIM((function () {
   // fresh wrapper per access lost them, so `target.__reactFiber$…` was
   // undefined during event dispatch and nothing re-rendered.
   var wrapperCache = {};
+  // Custom-element upgrades. A site's own elements (`<bd-search-results>`) do
+  // their work in connectedCallback: the search dialog's "Start typing to
+  // search…" placeholder is inserted there, so recording the definition without
+  // ever upgrading an element left the panel empty — the dialog opened onto a
+  // blank body. Upgrade lazily on wrapper creation (covers document parsing and
+  // innerHTML) and eagerly from define().
+  function upgradeElement(el) {
+    if (!el || !el.__h || el.__upgraded) return el;
+    var tag = '';
+    try { tag = __nw_tag(el.__h); } catch (e) { return el; }
+    var C = globalThis.customElements ? customElements.__defs[tag] : undefined;
+    if (typeof C !== 'function') return el;
+    el.__upgraded = true;
+    var h = el.__h;
+    try { if (C.prototype && C.prototype !== Object.getPrototypeOf(el)) Object.setPrototypeOf(el, C.prototype); } catch (e) {}
+    try {
+      var inst = new C();
+      var keys = Object.getOwnPropertyNames(inst);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k === '__h') continue;
+        el[k] = inst[k];
+      }
+    } catch (e) { /* a constructor that throws must not lose the element */ }
+    el.__h = h;
+    try { if (typeof el.connectedCallback === 'function') el.connectedCallback(); } catch (e) {}
+    return el;
+  }
+  function upgradeSubtree(el) {
+    if (!el || !el.__h) return;
+    upgradeElement(el);
+    try {
+      var kids = el.getElementsByTagName ? el.getElementsByTagName('*') : [];
+      for (var i = 0; i < kids.length; i++) upgradeElement(kids[i]);
+    } catch (e) {}
+  }
   function makeElement(h) {
     if (h === null || h === undefined) return null;
     // Handle 0 means "no node" — the natives return it for a miss. It used to
@@ -546,7 +582,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
     var el = Object.create(ElementProto);
     el.__h = h;
     wrapperCache[h] = el;
-    return el;
+    return upgradeElement(el);
   }
 
   function classList(el) {
@@ -768,6 +804,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
                              previousSibling: null, nextSibling: null });
       if (this.__afterInsert) this.__afterInsert(child);
       if (child.__scripts) child.__scripts();
+      upgradeSubtree(child);
       return child;
     },
     insertBefore: function (child, ref) { return this.appendChild(child); },
@@ -1480,10 +1517,18 @@ const char* const kDomShim = R"NW_SHIM((function () {
   // callbacks are not run because nothing schedules element reactions.
   globalThis.customElements = {
     __defs: {},
-    define: function (name, ctor) { this.__defs[String(name)] = ctor; },
+    define: function (name, ctor) {
+      this.__defs[String(name)] = ctor;
+      // Upgrade what the parser already built: a definition that arrives after
+      // the markup (every module script) would otherwise never run.
+      try {
+        var existing = document.querySelectorAll(String(name));
+        for (var i = 0; i < existing.length; i++) upgradeElement(existing[i]);
+      } catch (e) {}
+    },
     get: function (name) { var d = this.__defs[String(name)]; return typeof d === 'function' ? d : undefined; },
     whenDefined: function (name) { return resolved(this.get(name)); },
-    upgrade: function () {}
+    upgrade: function (el) { upgradeSubtree(el); }
   };
   if (!globalThis.CSS) globalThis.CSS = {};
   if (!globalThis.CSS.escape) globalThis.CSS.escape = function (s) {

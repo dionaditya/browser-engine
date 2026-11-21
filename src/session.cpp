@@ -109,14 +109,14 @@ bool Session::tick(float ms) {
 
 bool Session::render() {
     if (!layout || !layout->root) return false;
-    const int page_h = static_cast<int>(std::ceil(layout->root->height));
-    const float max_scroll = std::max(0.0f, layout->root->height - height);
-    scroll_y = std::min(std::max(0.0f, scroll_y), max_scroll);
-    if (doc) doc->scroll_y = scroll_y;
-    const int view_h = std::max(1, std::min(height, page_h > 0 ? page_h : height));
-    frame_w = width;
-    frame_h = view_h;
-    if (!paint_to_png_buffer(*layout, frame_png, width, frame_h, "#ffffff", scroll_y, scale))
+    // The live view paints through the same RGBA path as the native window, so a
+    // wheel notch can blit the previous frame instead of repainting the page and
+    // every frame is encoded once, straight from the pixels.
+    if (!render_rgba()) return false;
+    if (frame_rgba.empty()) return false;
+    int level = 3;
+    if (const char* lv = std::getenv("NW_PNG_LEVEL")) level = std::atoi(lv);
+    if (!png_encode_bgra(frame_rgba.data(), frame_stride, frame_w, frame_h, frame_png, level))
         return false;
     dirty = false;
     return true;
@@ -165,12 +165,12 @@ bool Session::render_rgba() {
                     frame_w == width && frame_h == view_h && frame_stride > 0 &&
                     std::fabs(dy) > 0.4f && std::fabs(dy) < view_h - 1 &&
                     (doc == nullptr || doc->get_attr("data-nw-selection").empty()) &&
-                    // Opt-in: shifting the frame is 3-4x cheaper, but an anchored
-                    // (sticky/fixed) box that the scroll pass moved cannot be
-                    // blitted away, and the frosted navbar showed the hero text
-                    // through it. Chromium solves that with a composited layer per
-                    // anchored element; until this engine has one, the default is
-                    // a full repaint — a slow correct frame beats a fast seam.
+                    // Opt-in (NW_SCROLL_BLIT=1). Shifting the frame is 3-4x
+                    // cheaper, but on samples/layout-rich.html a blitted frame is
+                    // NOT pixel-identical to a full repaint (glyph edges composite
+                    // twice across the whole viewport), and a scroll that drifts
+                    // from the correct picture every notch is worse than a slow
+                    // one. Keep the full repaint until the band painting is fixed.
                     std::getenv("NW_SCROLL_BLIT") != nullptr &&
                     std::getenv("NW_NO_SCROLL_BLIT") == nullptr &&
                     frame_rgba.size() >= static_cast<size_t>(frame_stride) * view_h * device;

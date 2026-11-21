@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include "css.h"
+#include "cursor.h"
 #include "dom.h"
 #include "js.h"
 #include "layout.h"
@@ -137,7 +138,7 @@ const char* kViewer = R"HTML(<!doctype html>
   #bar button { background: #2b3038; color: #dfe3ea; border: 1px solid #3a4150; border-radius: 4px;
                 padding: 4px 10px; font: inherit; cursor: pointer }
   #stage { position: absolute; inset: 34px 0 0 0; overflow: hidden; background: #0f1115 }
-  #frame { display: block; margin: 0 auto; cursor: text; image-rendering: auto }
+  #frame { display: block; margin: 0 auto; cursor: default; image-rendering: auto }
   #hint { position: fixed; right: 10px; bottom: 8px; color: #555c68; font-size: 11px }
 </style></head>
 <body>
@@ -189,6 +190,22 @@ const char* kViewer = R"HTML(<!doctype html>
              y: (e.clientY - r.top) * (img.naturalHeight / r.height) };
   }
   img.addEventListener('mousedown', function (e) { drag = pageXY(e); });
+  // Hover: every move asks the engine what is under the pointer, which both
+  // repaints when the hovered element changed (`:hover` styles) and answers the
+  // CSS cursor — without it the pointer stayed an arrow over every link.
+  var hoverPending = false, lastHoverKey = '';
+  img.addEventListener('mousemove', function (e) {
+    if (hoverPending) return;
+    var p = pageXY(e);
+    var key = Math.round(p.x) + ',' + Math.round(p.y);
+    if (key === lastHoverKey) return;
+    lastHoverKey = key;
+    hoverPending = true;
+    post({ type: 'move', x: Math.round(p.x), y: Math.round(p.y) })
+      .then(function (r) { if (r && r.cursor) img.style.cursor = r.cursor; })
+      .catch(function () {})
+      .then(function () { hoverPending = false; });
+  });
   img.addEventListener('mouseup', function (e) {
     if (!drag) return;
     var up = pageXY(e), from = drag;
@@ -307,6 +324,7 @@ int run_view_server(const ViewConfig& cfg) {
             respond(client, "200 OK", "application/json", state_json(session, frame_no));
         } else if (method == "POST" && path.rfind("/event", 0) == 0) {
             std::string type, key, text, url, x, y;
+            std::string cursor_json = "{\"ok\":true}";
             json_field(body, "type", type);
             if (type == "key") {
                 json_field(body, "key", key);
@@ -341,6 +359,39 @@ int run_view_server(const ViewConfig& cfg) {
                             session.load(dest, cfg.width, cfg.height);
                         }
                     }
+                }
+            } else if (type == "move") {
+                // Hover: repaint only when the element under the pointer changed
+                // (a page with :hover rules would otherwise paint on every
+                // pixel), and answer with the CSS cursor for the point so the
+                // viewer's pointer turns into a hand over links.
+                json_field(body, "x", x);
+                json_field(body, "y", y);
+                const float cx = static_cast<float>(std::atof(x.c_str()));
+                const float cy = static_cast<float>(std::atof(y.c_str()));
+                const Box* hit = session.layout && session.layout->root
+                                     ? box_at(session.layout->root, cx, cy, session.scroll_y)
+                                     : nullptr;
+                const Node* target = hit ? hit->node : nullptr;
+                if (target != hover_node()) {
+                    set_hover_node(target);
+                    if (target) js_dispatch(const_cast<Node*>(target), "mousemove", cx, cy);
+                    session.dirty = true;
+                    cursor_json = std::string("{\"ok\":true,\"cursor\":\"") +
+                                  (session.layout ? cursor_name(cursor_at(*session.layout, cx, cy,
+                                                                          session.scroll_y))
+                                                  : "default") +
+                                  "\"}";
+                } else {
+                    cursor_json = std::string("{\"ok\":true,\"cursor\":\"") +
+                                  (session.layout ? cursor_name(cursor_at(*session.layout, cx, cy,
+                                                                          session.scroll_y))
+                                                  : "default") +
+                                  "\"}";
+                    // No repaint needed: answer without touching the frame.
+                    respond(client, "200 OK", "application/json", cursor_json);
+                    close(client);
+                    continue;
                 }
             } else if (type == "select") {
                 // Drag selection: two page-space points; the engine hit-tests the
@@ -383,7 +434,7 @@ int run_view_server(const ViewConfig& cfg) {
                              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count()),
                              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count()));
             ++frame_no;
-            respond(client, "200 OK", "application/json", "{\"ok\":true}");
+            respond(client, "200 OK", "application/json", cursor_json);
         } else {
             respond(client, "404 Not Found", "text/plain", "not found");
         }

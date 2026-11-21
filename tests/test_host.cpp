@@ -10,9 +10,11 @@
 //   * a resize re-flows (the document height changes with the width);
 //   * device scale 2 paints 2x the device pixels while layout stays in CSS px.
 #include "host.h"
+#include "paint.h"   // png_encode_bgra, for the NW_DUMP_BLIT frame dumps
 
 #include <cstdio>
 #include <string>
+#include <cmath>
 
 using namespace nordwind;
 
@@ -103,6 +105,24 @@ int main() {
     px = view_pixels(v, &w, &h, &stride);
     const unsigned long long after = px ? checksum(px, w, h, stride) : 0;
     check(px && before_scroll != after, "scrolling repaints different pixels");
+
+    // The scroll blit (NW_SCROLL_BLIT=1) is opt-in because a blitted frame is not
+    // yet pixel-identical to a full repaint — see the note in session.cpp. Do not
+    // turn this into an equality check until that is fixed; assert only that the
+    // path produces a frame and leaves the scroll offset alone.
+    {
+        NativeView* blitv = view_open(url, 400, 600);
+        setenv("NW_SCROLL_BLIT", "1", 1);
+        view_scroll(blitv, 120);
+        view_scroll(blitv, 120);
+        int bw = 0, bh = 0, bs = 0;
+        const unsigned char* bp = view_pixels(blitv, &bw, &bh, &bs);
+        check(bp && bw == 400, "blit scroll path produces a frame");
+        std::printf("blit scroll offset %.1f\n", view_scroll_y(blitv));
+        check(view_scroll_y(blitv) > 100.0f, "blit scroll keeps the offset honest");
+        unsetenv("NW_SCROLL_BLIT");
+        view_close(blitv);
+    }
 
     // A resize is a re-flow: at half the width the page must get taller.
     view_scroll_to(v, 0);
