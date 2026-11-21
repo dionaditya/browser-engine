@@ -1362,6 +1362,29 @@ void paint_box(cairo_t* cr, const Box* box) {
         }
         cairo_clip(cr);
     }
+    // <iframe>: paint the framed document clipped to the frame box. The nested
+    // layout is built during layout at the frame's own size, so no scaling.
+    if (box->frame && box->frame->root && box->width > 0 && box->height > 0) {
+        cairo_save(cr);
+        // Clip to the padding box (inside the frame's own border) and offset by
+        // it, so the framed document starts where a browser puts it.
+        // Border widths come from the computed style: the per-side box fields
+        // are only filled when the shorthand was expanded by the author sheet.
+        const double bfl = css_px(box->style.border_left_width, 0);
+        const double bft = css_px(box->style.border_top_width, 0);
+        const double bfr = css_px(box->style.border_right_width, 0);
+        const double bfb = css_px(box->style.border_bottom_width, 0);
+        const float fx = box->x + static_cast<float>(bfl);
+        const float fy = box->y + static_cast<float>(bft);
+        const float fw = std::max(0.0f, box->width - static_cast<float>(bfl + bfr));
+        const float fh = std::max(0.0f, box->height - static_cast<float>(bft + bfb));
+        cairo_rectangle(cr, fx, fy, fw, fh);
+        cairo_clip(cr);
+        cairo_translate(cr, fx - box->frame->root->x, fy - box->frame->root->y);
+        paint_box(cr, box->frame->root);
+        cairo_restore(cr);
+    }
+
     // ---- form-control widgets -------------------------------------------
     // Checkbox/radio/range/color and progress/meter are replaced content: their
     // appearance is not CSS, so it is drawn here instead of in the cascade.

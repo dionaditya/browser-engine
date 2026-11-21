@@ -22,6 +22,8 @@ struct TextBox {
 
 enum class BoxKind { Block, Inline, Text, Anonymous };
 
+struct Layout;
+
 struct Box {
     BoxKind kind = BoxKind::Block;
     const Node* node = nullptr;
@@ -43,6 +45,10 @@ struct Box {
     float backdrop_blur = 0;       // px, from backdrop-filter: blur()
     std::string image_url;   // replaced content (<img>)
     int z_index = 0;
+    // Nested document for an <iframe> (laid out at the frame's size and painted
+    // clipped inside it).
+    std::shared_ptr<Layout> frame;
+    std::string frame_base;   // base URL for the framed document
     std::vector<Box*> children;
     std::vector<TextBox> textboxes;
 };
@@ -85,6 +91,7 @@ float css_px(const std::string& value, float fallback);
 // Percentage-aware length; `basis` is what 100% refers to.
 float css_len(const std::string& value, float basis, float fallback);
 extern float g_viewport_width;
+extern std::string g_frame_base;   // base URL the current layout was made for
 extern float g_viewport_height;
 // Text measurement hook: crude estimate now, real HarfBuzz shaping in P5.
 float measure_text_width(const std::string& text, float font_size, bool bold);

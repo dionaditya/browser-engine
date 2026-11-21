@@ -807,6 +807,31 @@ Box* make_box(Layout& layout, const Node* node) {
 // item's main size): percentages inside the box must not be re-applied to it.
 void layout_block(Box* box, float x, float y, float width, bool width_final = false);
 
+// <iframe>: parse the framed document and lay it out at the frame's size;
+// painting clips it to the frame. Scripts inside the frame are not run.
+void build_frame(Box* box) {
+    if (!box->node || box->frame) return;
+    const Node* n = box->node;
+    std::string html = n->get_attr("srcdoc");
+    const std::string src = n->get_attr("src");
+    std::string base = box->frame_base;
+    if (html.empty()) {
+        if (src.empty()) return;
+        std::string url = src;
+        if (url.rfind("http", 0) != 0 && url.rfind("file://", 0) != 0 && !base.empty())
+            url = base + "/" + url;
+        std::string body, err;
+        if (!fetch_url(url, body, err)) return;
+        html = body;
+        base = url;
+    }
+    auto doc = parse_html(html);
+    if (!doc) return;
+    auto inner = compute_layout(doc.get(), std::max(1.0f, box->width), base);
+    if (inner && inner->root) box->frame = std::move(inner);
+}
+
+
 bool is_flex_row(const Box* b);
 bool is_flex(const Box* b);
 float gap_of(const Box* b, bool horizontal);
@@ -1904,6 +1929,11 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         const float h = css_len(box->style.min_height, g_viewport_height, -1);
         if (h > 0) box->height = std::max(box->height, h);
     }
+    if (box->node && box->node->type == NodeType::Element && box->node->tag == "iframe" &&
+        box->width > 0 && box->height > 0) {
+        box->frame_base = g_frame_base;
+        build_frame(box);
+    }
 
 }
 
@@ -2031,8 +2061,11 @@ void publish_geometry(const Box* b) {
     for (const Box* c : b->children) publish_geometry(c);
 }
 
+std::string g_frame_base;   // file scope: the header declares it extern
+
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url) {
+    g_frame_base = base_url;
     // Gather document styles (inline <style> content only; no network yet).
     std::string css;
     std::vector<Node*> todo{doc};
