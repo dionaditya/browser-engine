@@ -1,0 +1,18 @@
+<!doctype html><html><head><style>
+ body { margin: 0; background: #fff; font: 16px/24px monospace; }
+ p { margin: 10px; width: 420px; }
+</style></head><body>
+<p id="p">The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.</p>
+<p id="q">Second paragraph, selected across the line break.</p>
+<script>
+  // The engine owns the selection; getSelection().toString() must return the
+  // exact text that is highlighted.
+  var log = document.createElement('div');
+  log.id = 'selog';
+  log.textContent = 'sel=none';
+  document.body.appendChild(log);
+  setInterval(function () {
+    log.textContent = 'sel=' + document.getSelection().toString().length + ' chars';
+  }, 16);
+</script>
+</body></html>

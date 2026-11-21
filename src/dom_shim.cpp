@@ -1116,7 +1116,33 @@ const char* const kDomShim = R"NW_SHIM((function () {
   }
   globalThis.localStorage = storage();
   globalThis.sessionStorage = storage();
-  globalThis.getSelection = function () { return { toString: function () { return ''; }, removeAllRanges: function () {}, addRange: function () {}, rangeCount: 0 }; };
+  // The engine owns the selection (it hit-tests glyphs); the shim only exposes
+  // it. The host writes the selected text onto the document node, so
+  // getSelection().toString() returns exactly what is highlighted.
+  function selectionObject() {
+    var read = function () {
+      try { return __nw_attr(DOC, 'data-nw-selection') || ''; } catch (e) { return ''; }
+    };
+    return {
+      toString: read,
+      get rangeCount() { return read() ? 1 : 0; },
+      get isCollapsed() { return read() === ''; },
+      get type() { return 'Range'; },
+      removeAllRanges: function () { __nw_attr_set(DOC, 'data-nw-selection', ''); },
+      collapse: function () { __nw_attr_set(DOC, 'data-nw-selection', ''); },
+      addRange: function () {},
+      getRangeAt: function () { return { toString: read, getBoundingClientRect: function () { return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0 }; } }; },
+      selectAllChildren: function () {}
+    };
+  }
+  globalThis.getSelection = selectionObject;
+  document.getSelection = selectionObject;
+  document.createRange = function () {
+    return { setStart: function () {}, setEnd: function () {},
+             cloneContents: function () { return document.createDocumentFragment(); },
+             toString: function () { return ''; },
+             getBoundingClientRect: function () { return { x: 0, y: 0, width: 0, height: 0 }; } };
+  };
   // (scrollTo/scrollBy are defined with the window scroll surface above; a stub
   // here silently swallowed the real ones, which is why window.scrollTo did
   // nothing.)

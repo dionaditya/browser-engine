@@ -7,6 +7,8 @@
 #include "page.h"
 #include "paint.h"
 
+#include "selection.h"
+
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cmath>
@@ -332,11 +334,26 @@ const char* kViewer = R"HTML(<!doctype html>
   }
   // Pointer: map the image's on-screen box back to page pixels (the image may be
   // scaled to fit), then let the engine hit-test exactly as --click does.
-  img.addEventListener('mousedown', function (e) {
+  // Pointer: map the image's on-screen box back to page pixels (the image may be
+  // scaled to fit), then let the engine hit-test exactly as --click does. A drag
+  // becomes a selection; a press without movement is a click.
+  var drag = null;
+  function pageXY(e) {
     var r = img.getBoundingClientRect();
-    var x = (e.clientX - r.left) * (img.naturalWidth / r.width);
-    var y = (e.clientY - r.top) * (img.naturalHeight / r.height);
-    post({ type: 'click', x: Math.round(x), y: Math.round(y) });
+    return { x: (e.clientX - r.left) * (img.naturalWidth / r.width),
+             y: (e.clientY - r.top) * (img.naturalHeight / r.height) };
+  }
+  img.addEventListener('mousedown', function (e) { drag = pageXY(e); });
+  img.addEventListener('mouseup', function (e) {
+    if (!drag) return;
+    var up = pageXY(e), from = drag;
+    drag = null;
+    if (Math.abs(up.x - from.x) > 4 || Math.abs(up.y - from.y) > 4) {
+      post({ type: 'select', x1: Math.round(from.x), y1: Math.round(from.y),
+             x2: Math.round(up.x), y2: Math.round(up.y) });
+    } else {
+      post({ type: 'click', x: Math.round(up.x), y: Math.round(up.y) });
+    }
   });
   // Wheel: the engine owns the scroll offset now, so a wheel notch is a scroll
   // event, not a CSS overflow. Frames arrive already scrolled.
@@ -469,6 +486,20 @@ int run_view_server(const ViewConfig& cfg) {
                         js_dispatch(target, "click", cx, cy);
                     }
                 }
+            } else if (type == "select") {
+                // Drag selection: two page-space points; the engine hit-tests the
+                // glyphs and publishes the text for getSelection().
+                std::string x1v, y1v, x2v, y2v;
+                json_field(body, "x1", x1v);
+                json_field(body, "y1", y1v);
+                json_field(body, "x2", x2v);
+                json_field(body, "y2", y2v);
+                set_selection_points(static_cast<float>(std::atof(x1v.c_str())),
+                                     static_cast<float>(std::atof(y1v.c_str())) + session.scroll_y,
+                                     static_cast<float>(std::atof(x2v.c_str())),
+                                     static_cast<float>(std::atof(y2v.c_str())) + session.scroll_y);
+                if (session.layout) publish_selection(session.doc, *session.layout);
+                session.dirty = true;
             } else if (type == "scroll") {
                 json_field(body, "y", y);
                 const float want = static_cast<float>(std::atof(y.c_str()));

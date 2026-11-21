@@ -63,6 +63,7 @@ ran, updated state, and the list grew by the item it appended:
 | Live view | `--serve PORT`: page loaded once, timers/rAF ticking on the clock, repaint on change, `/frame.png` + `/state` + `/event`; the viewer maps pointer coordinates back to page pixels, so clicking the image is a real click in the engine |
 | Scrolling | Scroll ports (`overflow-y: scroll|auto` + definite height) keep their content extent, reserve the classic 15px scrollbar and re-flow at the narrower width; the document reserves the same gutter when it overflows (a 1280 window lays out at 1265, like Chromium); `position: sticky` follows the offset of its scroll port or the document; scrollbars are painted; `scrollTop`/`scrollHeight`/`clientHeight`/`scrollTo` and `window.scrollY` are real |
 | Zoom | `--zoom 1.5` lays the page out at width/zoom CSS pixels and paints through one CTM — the same model a browser zoom uses, so text reflows instead of being scaled |
+| Selection | Drag selection over glyphs: two points are hit-tested to a character (measured prefix by prefix), the range is highlighted, `getSelection().toString()` returns exactly what is highlighted, and the live viewer turns a drag into a selection. `--select x1,y1,x2,y2` on the CLI |
 | Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
 Not implemented yet: no scroll model — `overflow: scroll/auto` clips instead of
@@ -176,6 +177,7 @@ Interaction and diagnostics:
 --type TEXT      # type TEXT into the focused field (one keystroke per character)
 --key NAME       # one named key: Enter, Tab, Escape, ArrowDown, ctrl+Enter (repeatable)
 --zoom F         # browser-style zoom: layout at width/F, paint at F
+--select X1,Y1,X2,Y2  # drag-select from one point to another, then paint it
 --serve PORT     # live view: keep the page loaded and serve it over HTTP
 --time MS        # page time to run before the shot (timers, rAF, animation clock)
 --frames N       # same, counted in 16 ms frames (default: one)

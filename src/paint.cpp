@@ -1,5 +1,7 @@
 #include "paint.h"
 
+#include "selection.h"
+
 #include <cstring>
 
 #include "css_color.h"
@@ -596,6 +598,19 @@ static void blur_rect(cairo_surface_t* surf, int bx, int by, int bw, int bh, int
     cairo_surface_mark_dirty(surf);
 }
 
+// Maps a box (user-space) rect into surface pixels through the live CTM. Without
+// this, a blurred box painted under a scroll translate blurred the pixels at its
+// unscrolled position — the frosted navbar blurred a band 200px below itself.
+static void blur_box(cairo_t* cr, float x, float y, float w, float h, float radius) {
+    if (radius <= 0) return;
+    double dx = x, dy = y, dw = w, dh = h;
+    cairo_user_to_device(cr, &dx, &dy);
+    cairo_user_to_device_distance(cr, &dw, &dh);
+    blur_rect(cairo_get_target(cr), static_cast<int>(dx), static_cast<int>(dy),
+              static_cast<int>(dw), static_cast<int>(dh), static_cast<int>(radius));
+}
+
+
 // background-image: url(...) — painted `cover`, clipped to the box. Carbon's
 // wider ad formats put the photo behind the text this way; only gradient()
 // layers used to be painted, so such a card came out as its flat
@@ -624,8 +639,8 @@ void paint_background_image(cairo_t* cr, const Box* box, const std::string& laye
     cairo_restore(cr);
     cairo_surface_destroy(surf);
     if (box->backdrop_blur > 0)
-        blur_rect(cairo_get_target(cr), static_cast<int>(box->x), static_cast<int>(box->y),
-                  static_cast<int>(bw), static_cast<int>(bh), static_cast<int>(box->backdrop_blur));
+        blur_box(cr, static_cast<float>(box->x), static_cast<float>(box->y),
+                 static_cast<float>(bw), static_cast<float>(bh), box->backdrop_blur);
 }
 
 // --- inline <svg> -------------------------------------------------------
@@ -1303,16 +1318,18 @@ void paint_box(cairo_t* cr, const Box* box) {
     // filter, inset 0) paints over the element's own background and under its
     // content — that is Bootstrap's frosted navbar bar.
     if (!box->overlay_bg.empty() || box->overlay_blur > 0) {
+        // backdrop-filter blurs what is BEHIND the layer, then the layer's own
+        // background goes on top — blurring after the fill blurred the fill
+        // itself and left the page behind sharp, so the bar read as a flat white
+        // strip with the hero showing through it.
+        if (box->overlay_blur > 0)
+            blur_box(cr, box->x, box->y, box->width, box->height, box->overlay_blur);
         const Rgb obg = box->overlay_bg.empty() ? Rgb{} : resolve_color(box->overlay_bg, box);
         if (obg.ok && obg.a > 0) {
             set_source_color(cr, obg);
             rounded_rect(cr, box->x, box->y, box->width, box->height, radius);
             cairo_fill(cr);
         }
-        if (box->overlay_blur > 0)
-            blur_rect(cairo_get_target(cr), static_cast<int>(box->x), static_cast<int>(box->y),
-                      static_cast<int>(box->width), static_cast<int>(box->height),
-                      static_cast<int>(box->overlay_blur));
     }
 
     // Background images stack: the FIRST layer is painted last (on top), so the
@@ -1684,6 +1701,9 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
         cairo_rectangle(cr, px + 2, thumb_y + 2, track_w - 4, thumb_h - 4);
         cairo_fill(cr);
     }
+    // Selection highlight: page coordinates, same CTM as the page, so it lands
+    // on the glyphs whether the frame is scrolled or zoomed.
+    paint_selection(cr, layout, scroll_y, scale);
     cairo_surface_flush(surface);
     cairo_destroy(cr);
     return surface;

@@ -8,6 +8,7 @@
 #include "page.h"
 #include "paint.h"
 #include "server.h"
+#include "selection.h"
 
 #include <algorithm>
 #include <cmath>
@@ -101,7 +102,7 @@ int main(int argc, char** argv) {
     std::string click_at, hover_at;
     float scroll_y = 0;
     float page_time_ms = 16;   // one frame of page time by default
-    std::string focus_sel, type_text;
+    std::string focus_sel, type_text, select_spec;
     std::vector<std::string> key_specs;
     int serve_port = 0;
     float zoom = 1.0f;   // device scale: layout at width/zoom, paint scaled
@@ -147,6 +148,9 @@ int main(int argc, char** argv) {
             // Live view: keep the page loaded, serve it over HTTP and accept the
             // viewer's input as synthetic events (the "real browser" mode).
             serve_port = std::atoi(argv[++i]);
+        } else if (a == "--select" && i + 1 < argc) {
+            // x1,y1,x2,y2 in page pixels: drag from one point to the other.
+            select_spec = argv[++i];
         } else if (a == "--focus" && i + 1 < argc) {
             // CSS selector for the element that receives typed/keyboard input.
             focus_sel = argv[++i];
@@ -304,6 +308,23 @@ int main(int argc, char** argv) {
         }
     };
     pump(page_time_ms);
+
+    // ---- selection ---------------------------------------------------------
+    if (!select_spec.empty()) {
+        float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (std::sscanf(select_spec.c_str(), "%f,%f,%f,%f", &x1, &y1, &x2, &y2) == 4) {
+            set_selection_points(x1, y1, x2, y2);
+            publish_selection(doc.get(), *layout);
+            // Give the page a frame to observe it (a script may read
+            // getSelection() from a timer).
+            pump(page_now + 16.0f);
+            publish_selection(doc.get(), *layout);
+            std::printf("nordwind: selection %zu chars\n", selection_text(*layout).size());
+        } else {
+            std::fprintf(stderr, "nordwind: --select wants x1,y1,x2,y2\n");
+        }
+    }
+
 
     // ---- input: hover / click -------------------------------------------
     auto parse_xy = [](const std::string& spec, float& px, float& py) {
