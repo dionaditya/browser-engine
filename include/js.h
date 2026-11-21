@@ -26,6 +26,16 @@ JsReport run_scripts(Node* doc, const std::string& base_url);
 // this hook to re-cascade and re-lay-out before answering.
 void set_reflow_hook(std::function<void()> fn);
 void mark_layout_dirty();
+// True when a script mutated the DOM since the last layout pass.
+bool layout_dirty();
+void clear_layout_dirty();
+
+// One animation frame of page time: runs timers due by `until_ms`, the
+// requestAnimationFrame callbacks, and delivers MutationObserver records. The
+// caller re-cascades and re-lays-out when layout_dirty() is set.
+bool js_frame(float until_ms);
+// Delivers microtasks + MutationObserver records without advancing the clock.
+bool js_run_microtasks();
 
 // Input events: dispatch a DOM event at a node (the CLI hit-tests `--click`
 // coordinates first). Available only while the engine is alive, i.e. after

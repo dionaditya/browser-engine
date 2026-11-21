@@ -63,6 +63,43 @@ int main() {
           "style.setProperty landed in the override map");
 
     std::printf("calc: %s\n", calc_text.c_str());
+
+    // ---- mutation → observer → reflow, and the frame clock -----------------
+    // A second document exercises the newer half of the host: MutationObserver
+    // records must be delivered, the observer's insertion must be in the DOM,
+    // and requestAnimationFrame must run once per `js_frame` with the page's own
+    // virtual clock as its timestamp.
+    js_shutdown();
+    std::ifstream in2(std::string(SAMPLE_DIR) + "/mutation.html");
+    if (!in2) {
+        std::printf("FAIL: cannot open mutation.html\n");
+        return 1;
+    }
+    std::stringstream ss2;
+    ss2 << in2.rdbuf();
+    auto doc2 = parse_html(ss2.str());
+    const JsReport r2 = run_scripts(doc2.get(), "");
+    check(r2.available, "engine reloaded for the mutation sample");
+    check(r2.scripts_failed == 0, "mutation sample script did not fail");
+
+    Node* observer_node = doc2->find_by_id("from-observer");
+    check(observer_node != nullptr, "MutationObserver callback inserted a node");
+    Node* log_node = doc2->find_by_id("log");
+    check(log_node && text_of(log_node).find("records ") == 0,
+          "MutationObserver delivered records");
+
+    js_frame(16.0f);
+    js_frame(48.0f);
+    Node* raf = doc2->find_by_id("raf");
+    const std::string raf_text = raf ? text_of(raf) : "";
+    check(raf_text.find("frame 2") != std::string::npos,
+          "requestAnimationFrame ran once per frame");
+    check(raf_text.find("t=48") != std::string::npos, "rAF timestamp followed the clock");
+    check(raf_text.find("clock=48") != std::string::npos,
+          "performance.now() follows the engine's virtual clock");
+    js_shutdown();
+
+    std::printf("raf: %s\n", raf_text.c_str());
     if (failures == 0) std::printf("test_js: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

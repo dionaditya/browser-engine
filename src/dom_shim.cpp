@@ -118,35 +118,99 @@ const char* const kDomShim = R"NW_SHIM((function () {
     return fire(el, type, props);
   };
 
-  // ---- timers -------------------------------------------------------------
+  // ---- time: virtual clock, due-time timers, animation frames --------------
+  // A screenshot has no wall clock to wait on, so the engine owns time: the host
+  // advances `clock` in 16 ms steps (`--time`, `--frames`) and JS sees that clock
+  // through performance.now() and the rAF timestamp. Timers carry a due time and
+  // fire in order; a repeating timer reschedules from the frame it ran in.
+  var clock = 0;
   var timers = [];
   var timerSeq = 1;
+  var rafQueue = [];
   function schedule(fn, delay, repeat) {
     var id = timerSeq++;
-    if (typeof fn === 'function') timers.push({ id: id, fn: fn, args: [].slice.call(arguments, 3), repeat: !!repeat });
+    var d = (typeof delay === 'number' && isFinite(delay) && delay > 0) ? delay : 0;
+    if (typeof fn === 'function') {
+      timers.push({ id: id, fn: fn, args: [].slice.call(arguments, 3), repeat: !!repeat,
+                    delay: d, due: clock + d });
+    }
     return id;
   }
-  globalThis.setTimeout = function (fn) { return schedule.apply(null, [fn, 0, false].concat([].slice.call(arguments, 2))); };
-  globalThis.setInterval = function (fn) { return schedule.apply(null, [fn, 0, true].concat([].slice.call(arguments, 2))); };
-  globalThis.clearTimeout = function (id) { for (var i = 0; i < timers.length; i++) if (timers[i].id === id) { timers.splice(i, 1); return; } };
-  globalThis.clearInterval = globalThis.clearTimeout;
-  globalThis.requestAnimationFrame = function (fn) { return schedule(fn, 16, false); };
-  globalThis.cancelAnimationFrame = globalThis.clearTimeout;
-  globalThis.queueMicrotask = function (fn) { return schedule(fn, 0, false); };
-  // Called by the host once the document has been parsed and laid out.
-  globalThis.__nw_run_timers = function () {
-    var budget = 512;
-    for (var guard = 0; guard < 32 && timers.length && budget-- > 0; guard++) {
-      var pending = timers.slice();
-      timers.length = 0;
-      for (var i = 0; i < pending.length; i++) {
-        var t = pending[i];
-        try { t.fn.apply(null, t.args); } catch (e) { __nw_log('timer: ' + e); }
-        if (t.repeat) timers.push(t);
-      }
-    }
-    if (timers.length > 4096) timers.length = 4096;
+  globalThis.setTimeout = function (fn, delay) {
+    return schedule.apply(null, [fn, delay, false].concat([].slice.call(arguments, 2)));
   };
+  globalThis.setInterval = function (fn, delay) {
+    return schedule.apply(null, [fn, delay || 16, true].concat([].slice.call(arguments, 2)));
+  };
+  globalThis.clearTimeout = function (id) {
+    for (var i = 0; i < timers.length; i++) if (timers[i].id === id) { timers.splice(i, 1); return; }
+  };
+  globalThis.clearInterval = globalThis.clearTimeout;
+  globalThis.requestAnimationFrame = function (fn) {
+    var id = timerSeq++;
+    if (typeof fn === 'function') rafQueue.push({ id: id, fn: fn });
+    return id;
+  };
+  globalThis.cancelAnimationFrame = function (id) {
+    for (var i = 0; i < rafQueue.length; i++) if (rafQueue[i].id === id) { rafQueue.splice(i, 1); return; }
+  };
+  globalThis.queueMicrotask = function (fn) {
+    if (typeof fn === 'function') microtasks.push(fn);
+  };
+  var microtasks = [];
+  function runMicrotasks() {
+    for (var guard = 0; guard < 16 && microtasks.length; guard++) {
+      var batch = microtasks; microtasks = [];
+      for (var i = 0; i < batch.length; i++) {
+        try { batch[i](); } catch (e) { __nw_log('microtask: ' + e); }
+      }
+      deliverMutations();
+    }
+  }
+  function runDue(until) {
+    for (var rounds = 0; rounds < 8; rounds++) {
+      var due = [], rest = [];
+      for (var i = 0; i < timers.length; i++) {
+        if (timers[i].due <= until) due.push(timers[i]); else rest.push(timers[i]);
+      }
+      if (!due.length) { timers = rest; return; }
+      due.sort(function (a, b) { return a.due - b.due || a.id - b.id; });
+      timers = rest;
+      for (var j = 0; j < due.length; j++) {
+        var t = due[j];
+        try { t.fn.apply(null, t.args); } catch (e) { __nw_log('timer: ' + e); }
+        runMicrotasks();
+        if (t.repeat) { t.due = clock + (t.delay || 16); timers.push(t); }
+      }
+      deliverMutations();
+      if (timers.length > 8192) timers.length = 8192;
+    }
+  }
+  // Called by the host after the script drain and after each input event: run
+  // everything that is already queued (a browser would run 0 ms timers too).
+  globalThis.__nw_run_timers = function () {
+    runDue(Infinity);
+    runMicrotasks();
+    deliverMutations();
+  };
+  // One animation frame, driven by absolute page time: the host passes the ms it
+  // wants the page to have reached, the clock jumps there, due timers fire in
+  // order, then the frame's rAF callbacks run with that timestamp.
+  globalThis.__nw_frame = function (until) {
+    var target = Number(until);
+    if (!isFinite(target) || target <= clock) target = clock + 16;
+    clock = target;
+    runDue(clock);
+    var batch = rafQueue; rafQueue = [];
+    for (var i = 0; i < batch.length; i++) {
+      try { batch[i].fn(clock); } catch (e) { __nw_log('rAF: ' + e); }
+    }
+    runMicrotasks();
+    deliverMutations();
+    return clock;
+  };
+  globalThis.__nw_clock = function () { return clock; };
+  globalThis.__nw_run_microtasks = function () { runMicrotasks(); deliverMutations(); };
 
   // ---- promises/fetch -----------------------------------------------------
   function resolved(value) {
@@ -228,11 +292,19 @@ const char* const kDomShim = R"NW_SHIM((function () {
   function styleProxy(el) {
     var store = {};
     var h = el && el.__h !== undefined ? el.__h : DOC;
+    function noteStyle(p) {
+      // A style write is an attribute mutation on the element (that is what an
+      // observer reports), so frameworks that watch `style` see it.
+      if (el && el.__h !== undefined) {
+        recordMutation(el, { type: 'attributes', attributeName: 'style',
+                             attributeNamespace: null, oldValue: null });
+      }
+    }
     return new Proxy(store, {
       get: function (t, k) {
-        if (k === 'setProperty') return function (p, v) { __nw_style_set(h, String(p), String(v)); store[kebab(p)] = String(v); };
+        if (k === 'setProperty') return function (p, v) { __nw_style_set(h, String(p), String(v)); store[kebab(p)] = String(v); noteStyle(); };
         if (k === 'getPropertyValue') return function (p) { return __nw_style_get(h, String(p)) || store[kebab(p)] || ''; };
-        if (k === 'removeProperty') return function (p) { __nw_style_set(h, String(p), ''); delete store[kebab(p)]; };
+        if (k === 'removeProperty') return function (p) { __nw_style_set(h, String(p), ''); delete store[kebab(p)]; noteStyle(); };
         if (k === 'cssText') return '';
         if (typeof k !== 'string') return undefined;
         var v = __nw_style_get(h, kebab(k));
@@ -243,6 +315,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
         if (k === 'cssText') return true;
         __nw_style_set(h, kebab(k), String(v));
         store[kebab(k)] = String(v);
+        noteStyle();
         return true;
       },
       has: function () { return true; }
@@ -298,9 +371,19 @@ const char* const kDomShim = R"NW_SHIM((function () {
       var key = String(k);
       return __nw_has_attr(this.__h, key) ? __nw_attr(this.__h, key) : null;
     },
-    setAttribute: function (k, v) { __nw_attr_set(this.__h, String(k), String(v)); },
+    setAttribute: function (k, v) {
+      var key = String(k);
+      __nw_attr_set(this.__h, key, String(v));
+      recordMutation(this, { type: 'attributes', attributeName: key, attributeNamespace: null,
+                             oldValue: null });
+    },
     hasAttribute: function (k) { return !!__nw_has_attr(this.__h, String(k)); },
-    removeAttribute: function (k) { __nw_attr_remove(this.__h, String(k)); },
+    removeAttribute: function (k) {
+      var key = String(k);
+      __nw_attr_remove(this.__h, key);
+      recordMutation(this, { type: 'attributes', attributeName: key, attributeNamespace: null,
+                             oldValue: null });
+    },
     toggleAttribute: function (k, force) {
       var has = this.hasAttribute(k);
       var on = force === undefined ? !has : !!force;
@@ -308,18 +391,34 @@ const char* const kDomShim = R"NW_SHIM((function () {
       return on;
     },
     get textContent() { return __nw_text(this.__h); },
-    set textContent(v) { __nw_text_set(this.__h, String(v)); },
+    set textContent(v) {
+      __nw_text_set(this.__h, String(v));
+      recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [],
+                             previousSibling: null, nextSibling: null });
+    },
     get innerText() { return __nw_text(this.__h); },
-    set innerText(v) { __nw_text_set(this.__h, String(v)); },
+    set innerText(v) {
+      __nw_text_set(this.__h, String(v));
+      recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [],
+                             previousSibling: null, nextSibling: null });
+    },
     get outerText() { return __nw_text(this.__h); },
     get innerHTML() { return __nw_text(this.__h); },
     // Scripts inserted through innerHTML never execute in a browser; only a
     // script element appended to the tree does. Rescanning here re-ran every
     // script on the page from inside a live guest call (Carbon's ad markup is
     // written with innerHTML), which is what broke the exec env.
-    set innerHTML(v) { __nw_html_set(this.__h, String(v)); },
+    set innerHTML(v) {
+      __nw_html_set(this.__h, String(v));
+      recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [],
+                             previousSibling: null, nextSibling: null });
+    },
     get outerHTML() { return __nw_text(this.__h); },
-    insertAdjacentHTML: function (pos, html) { __nw_html_set(this.__h, String(html)); },
+    insertAdjacentHTML: function (pos, html) {
+      __nw_html_set(this.__h, String(html));
+      recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [],
+                             previousSibling: null, nextSibling: null });
+    },
     get children() { return childrenOf(this); },
     get childElementCount() { return childrenOf(this).length; },
     get firstElementChild() { return childrenOf(this)[0] || null; },
@@ -356,6 +455,8 @@ const char* const kDomShim = R"NW_SHIM((function () {
         return child;
       }
       __nw_append(this.__h, child.__h);
+      recordMutation(this, { type: 'childList', addedNodes: [child], removedNodes: [],
+                             previousSibling: null, nextSibling: null });
       if (this.__afterInsert) this.__afterInsert(child);
       if (child.__scripts) child.__scripts();
       return child;
@@ -363,9 +464,21 @@ const char* const kDomShim = R"NW_SHIM((function () {
     insertBefore: function (child, ref) { return this.appendChild(child); },
     append: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
     prepend: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
-    removeChild: function (child) { if (child) __nw_remove(child.__h); return child; },
-    replaceChild: function (n, o) { this.appendChild(n); if (o) __nw_remove(o.__h); return o; },
-    remove: function () { __nw_remove(this.__h); },
+    removeChild: function (child) {
+      if (child) {
+        __nw_remove(child.__h);
+        recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [child],
+                               previousSibling: null, nextSibling: null });
+      }
+      return child;
+    },
+    replaceChild: function (n, o) { this.appendChild(n); if (o) this.removeChild(o); return o; },
+    remove: function () {
+      var parent = this.parentElement;
+      __nw_remove(this.__h);
+      recordMutation(parent, { type: 'childList', addedNodes: [], removedNodes: [this],
+                               previousSibling: null, nextSibling: null });
+    },
     cloneNode: function () { var c = document.createElement(__nw_tag(this.__h)); c.innerHTML = this.innerHTML; return c; },
     contains: function (other) {
       var n = other;
@@ -638,10 +751,19 @@ const char* const kDomShim = R"NW_SHIM((function () {
     this.forEach = function (fn) { pairs.forEach(function (p) { fn(p[1], p[0]); }); };
     this.toString = function () { return pairs.map(function (p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&'); };
   };
-  globalThis.performance = globalThis.performance || {
-    now: function () { return Date.now(); }, timeOrigin: Date.now(),
+  // performance.now() must follow the engine's virtual clock, not the host's
+  // wall clock: a page that timestamps animation frames has to see the same time
+  // the screenshot was taken at. The host build may already define `performance`
+  // (with a non-writable `now`), so replace the object defensively.
+  var nwPerf = {
+    now: function () { return clock; }, timeOrigin: Date.now(),
     mark: function () {}, measure: function () {}, getEntriesByName: function () { return []; }
   };
+  try {
+    globalThis.performance = nwPerf;
+  } catch (e) {
+    try { Object.defineProperty(globalThis, 'performance', { value: nwPerf, configurable: true }); } catch (e2) {}
+  }
   globalThis.matchMedia = function (q) {
     return { media: String(q), matches: false, addListener: function () {}, removeListener: function () {},
              addEventListener: function () {}, removeEventListener: function () {}, onchange: null };
@@ -673,7 +795,75 @@ const char* const kDomShim = R"NW_SHIM((function () {
     if (!w) w = globalThis.innerWidth || 1280;
     return { x: 0, y: 0, top: 0, left: 0, right: w, bottom: h, width: w, height: h };
   }
-  globalThis.MutationObserver = NoopObserver;
+  // ---- MutationObserver ----------------------------------------------------
+  // Real records, not a stub: every mutation point below calls recordMutation()
+  // with a spec-shaped record, observers filter by their scope/options at record
+  // time, and delivery happens on the microtask queue (deliverMutations is called
+  // from the timer/microtask drains and each frame). Widgets that wait for their
+  // own insertion callback — Bootstrap's tooltips, Carbon's ad loader, any
+  // framework's effect scheduler — now get it.
+  var moObservers = [];
+  var moQueue = [];        // pending records, each already scoped to observers
+  var moDelivering = false;
+  function moWants(obs, type) {
+    var o = obs.__opts;
+    if (type === 'attributes') return !!o.attributes;
+    if (type === 'characterData') return !!o.characterData;
+    return !!o.childList;
+  }
+  function moInScope(obs, node) {
+    var t = obs.__target;
+    if (!t || !node) return false;
+    if (!obs.__opts.subtree) return node.__h === t.__h;
+    var n = node;
+    while (n && n.__h !== undefined) {
+      if (n.__h === t.__h) return true;
+      n = n.parentElement;
+    }
+    return false;
+  }
+  function recordMutation(target, rec) {
+    if (!moObservers.length || !target) return;
+    rec.target = target;
+    var n = 0;
+    for (var i = 0; i < moObservers.length; i++) {
+      var obs = moObservers[i];
+      if (!moWants(obs, rec.type)) continue;
+      if (!moInScope(obs, target)) continue;
+      obs.__queue.push(rec);
+      n++;
+    }
+    if (n) moQueue.push(rec);
+  }
+  function deliverMutations() {
+    if (moDelivering || !moQueue.length) return;
+    moDelivering = true;
+    for (var guard = 0; guard < 8 && moQueue.length; guard++) {
+      moQueue = [];
+      for (var k = 0; k < moObservers.length; k++) {
+        var o = moObservers[k];
+        if (!o.__queue.length) continue;
+        var recs = o.__queue; o.__queue = [];
+        try { o.__cb(recs, o); } catch (e) { __nw_log('MutationObserver: ' + e); }
+      }
+    }
+    moDelivering = false;
+  }
+  globalThis.MutationObserver = function (cb) {
+    var self = this;
+    this.__cb = cb; this.__queue = []; this.__target = null; this.__opts = {};
+    this.observe = function (target, opts) {
+      self.__target = target;
+      self.__opts = opts || {};
+      if (moObservers.indexOf(self) < 0) moObservers.push(self);
+    };
+    this.disconnect = function () {
+      self.__queue = []; self.__target = null;
+      var i = moObservers.indexOf(self);
+      if (i >= 0) moObservers.splice(i, 1);
+    };
+    this.takeRecords = function () { var r = self.__queue; self.__queue = []; return r; };
+  };
   globalThis.IntersectionObserver = function (cb) {
     var live = true, seen = [];
     this.observe = function (el) {

@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head><style>body { margin: 0; background: #fff; font: 14px monospace } .item { height: 20px }</style></head>
+<body>
+<div id="host"></div>
+<div id="log">no records</div>
+<script>
+  // Exercises the parts of the JS host that a renderer needs to stay in sync
+  // with the page: MutationObserver delivery, requestAnimationFrame, and the
+  // engine's virtual clock (performance.now() inside a frame is the timestamp
+  // the frame callback receives).
+  var host = document.getElementById('host');
+  var log = document.getElementById('log');
+  var seen = 0;
+  var mo = new MutationObserver(function (records) {
+    seen += records.length;
+    var d = document.createElement('div');
+    d.className = 'item';
+    d.id = 'from-observer';
+    d.textContent = 'built by observer';
+    host.appendChild(d);
+    log.textContent = 'records ' + seen;
+  });
+  mo.observe(host, { childList: true, subtree: true });
+
+  var seed = document.createElement('div');
+  seed.className = 'item';
+  seed.id = 'seeded';
+  seed.textContent = 'seeded';
+  host.appendChild(seed);
+
+  var frames = 0;
+  var raf = document.createElement('div');
+  raf.id = 'raf';
+  raf.textContent = 'no frame';
+  document.body.appendChild(raf);
+  requestAnimationFrame(function step(t) {
+    frames++;
+    document.getElementById('raf').textContent =
+        'frame ' + frames + ' t=' + t + ' clock=' + Math.round(performance.now());
+    if (frames < 2) requestAnimationFrame(step);
+  });
+</script>
+</body>
+</html>

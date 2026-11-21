@@ -53,14 +53,15 @@ ran, updated state, and the list grew by the item it appended:
 | JS | Page scripts run in QuickJS built with wasi-sdk and executed by WAMR — scripts never touch native code. Classic and ES module scripts, DOM shim with `getElementById`, `querySelector(All)`, `textContent`, `innerHTML`, `style.setProperty`, `addEventListener`, reflected attributes, timers, observers; page modules as large as Bootstrap's Pagefind search run to completion |
 | Events | Capture → target → bubble propagation with `target`/`currentTarget`/`preventDefault`/`stopImmediatePropagation`; listeners keyed by node handle rather than wrapper identity; `box_at()` hit testing so `--click`/`--hover` land on the element the render actually put there; `:hover`/`:focus` follow the synthetic pointer and its ancestors; `alert`/`confirm`/`prompt` answer to `--dialogs`, `<dialog>` paints `::backdrop`, form controls render as widgets (checkbox/radio/range/colour/select/progress/meter) |
 | Frameworks | React 18 (UMD) mounts, re-renders on a dispatched click and runs its scheduler: node wrappers are cached per handle, DOM constructors exist with `Symbol.hasInstance`, `ownerDocument` is real. Document-level delegation — what React's root container and Bootstrap's widgets use — dispatches correctly |
+| Tasks | Mutations invalidate layout; `MutationObserver` delivers real records (childList, attributes, characterData, subtree) on the microtask queue; timers carry due times on a virtual clock and fire in order; `requestAnimationFrame` runs once per frame with that clock as its timestamp; effects land after the event and layout re-runs |
 | Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
 Not implemented yet: no scroll model — `overflow: scroll/auto` clips instead of
 scrolling and `position: sticky` behaves like `relative`, with `--scroll` shifting
 painted content only; `<iframe srcdoc|src>` documents render but their scripts do
-not run, so third-party ad slots stay empty; CSS animations resolve to a fixed frame
-rather than running on a timeline; `MutationObserver` is a no-op and nothing
-re-lays out on its own when a script mutates late (geometry reads force a layout);
+not run, so third-party ad slots stay empty; CSS keyframes/transitions are sampled
+at `--anim-time` (the clock advances, but the cascade only re-runs when the DOM
+changes, so a pure-CSS animation does not walk frame by frame yet);
 page `WebAssembly.instantiate` rejects; a Worker shim exists but runs in the page's
 own JS context, so there is no isolation, no threads and no service workers.
 
@@ -147,6 +148,8 @@ Interaction and diagnostics:
 --click x,y      # dispatch a click after the script drain, through hit testing
 --hover x,y      # synthetic pointer; :hover/:focus follow it and its ancestors
 --scroll y       # paint offset for a scrolled view
+--time MS        # page time to run before the shot (timers, rAF, animation clock)
+--frames N       # same, counted in 16 ms frames (default: one)
 --dialogs M      # what alert/confirm/prompt answer: accept | dismiss
 --state S        # force pseudo-classes for a screenshot: hover,focus,active
 --anim-time T    # freeze CSS animations at T seconds

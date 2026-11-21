@@ -748,7 +748,12 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         const size_t at = shim_src.find("@NW_DIALOG_POLICY@");
         if (at != std::string::npos) shim_src.replace(at, std::strlen("@NW_DIALOG_POLICY@"), repl);
     }
-    eval_in_guest(inst.get(), shim_src.c_str(), "<nordwind-shim>", err);
+    if (!eval_in_guest(inst.get(), shim_src.c_str(), "<nordwind-shim>", err)) {
+        // A shim that throws halfway leaves the page with half a DOM API; say so
+        // instead of letting every script fail with a confusing later error.
+        std::fprintf(stderr, "nordwind: DOM shim failed: %s\n", err.c_str());
+        report.first_error = "DOM shim: " + err;
+    }
 
     std::vector<Node*> initial = scripts;
     for (Node* script : initial) {
@@ -827,6 +832,45 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
 // Public reflow API (outside the anonymous namespace so the CLI can register it).
 void set_reflow_hook(std::function<void()> fn) { g_reflow = std::move(fn); }
 void mark_layout_dirty() { g_layout_dirty = true; }
+bool layout_dirty() { return g_layout_dirty; }
+void clear_layout_dirty() { g_layout_dirty = false; }
+
+// One frame of page time: advance the shim's clock, run the timers that are due,
+// then the requestAnimationFrame callbacks registered before this frame. The DOM
+// may change; `layout_dirty()` says whether the caller has to re-cascade and
+// re-lay-out before anything reads geometry or paints.
+// One frame of page time: run everything the page had scheduled until `until_ms`
+// on the shim's clock (due timers, then the requestAnimationFrame callbacks), and
+// deliver MutationObserver records. The DOM may change; `layout_dirty()` says
+// whether the caller has to re-cascade and re-lay-out before anything reads
+// geometry or paints.
+bool js_frame(float until_ms) {
+    if (!js_available()) return false;
+    char code[64];
+    std::snprintf(code, sizeof(code), "__nw_frame(%g)", static_cast<double>(until_ms));
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_live_inst->call_with_strings("nw_js_eval", code, "<frame>", rc, err)) return false;
+    if (rc != 0) {
+        g_host->logs += "frame: " + guest_error() + "\n";
+        ++g_host->errors;
+        return false;
+    }
+    return true;
+}
+
+// Drains microtasks + MutationObserver records without moving the clock (end of
+// a task, before the next layout read).
+bool js_run_microtasks() {
+    if (!js_available()) return false;
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_live_inst->call_with_strings("nw_js_eval",
+                                        "typeof __nw_run_microtasks === 'function' && __nw_run_microtasks()",
+                                        "<microtasks>", rc, err))
+        return false;
+    return rc == 0;
+}
 
 bool js_available() { return g_live_inst != nullptr && g_host != nullptr; }
 

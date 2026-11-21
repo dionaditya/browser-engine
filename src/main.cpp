@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
     bool dump_hidden = false;
     std::string click_at, hover_at;
     float scroll_y = 0;
+    float page_time_ms = 16;   // one frame of page time by default
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -124,6 +125,12 @@ int main(int argc, char** argv) {
             hover_at = argv[++i];
         } else if (a == "--scroll" && i + 1 < argc) {
             scroll_y = static_cast<float>(std::atoi(argv[++i]));
+        } else if (a == "--time" && i + 1 < argc) {
+            // Page time to run before the screenshot: rAF frames, timers and
+            // animation sampling all follow this virtual clock (ms).
+            page_time_ms = static_cast<float>(std::atof(argv[++i]));
+        } else if (a == "--frames" && i + 1 < argc) {
+            page_time_ms = 16.0f * static_cast<float>(std::atoi(argv[++i]));
         } else if (a == "--dialogs" && i + 1 < argc) {
             // accept | dismiss: what alert/confirm/prompt answer.
             setenv("NW_DIALOGS", argv[++i], 1);
@@ -200,6 +207,34 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // ---- page time ----------------------------------------------------------
+    // The browser contract this engine now runs: mutations invalidate layout,
+    // effects land on microtasks, timers fire on the clock, requestAnimationFrame
+    // once per frame. `pump` advances the shim's clock in 16 ms steps and
+    // re-cascades + re-lays-out only when the DOM really changed, so a page that
+    // builds itself from a MutationObserver callback or an animation frame paints
+    // the result instead of the pre-script skeleton.
+    float page_now = 0;
+    auto pump = [&](float until_ms) {
+        for (int pass = 0; pass < 256 && page_now < until_ms + 16.0f; ++pass) {
+            if (!js_available()) break;
+            page_now += 16.0f;
+            if (!js_frame(page_now)) break;
+            {
+                const std::string secs = std::to_string(page_now / 1000.0f);
+                setenv("NW_ANIM_TIME", secs.c_str(), 1);
+            }
+            if (layout_dirty()) {
+                clear_layout_dirty();
+                apply_cascade(doc.get(), *sheet_ptr);
+                auto l = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
+                if (l && l->root) layout = std::move(l);
+            }
+            if (page_now >= until_ms && !layout_dirty()) break;
+        }
+    };
+    pump(page_time_ms);
+
     // ---- input: hover / click -------------------------------------------
     auto parse_xy = [](const std::string& spec, float& px, float& py) {
         const size_t comma = spec.find(',');
@@ -238,6 +273,7 @@ int main(int argc, char** argv) {
             std::printf("nordwind: click at %g,%g -> <%s class=\"%s\">\n", cx, cy,
                         target->tag.c_str(), target->get_attr("class").c_str());
             relayout_now();   // the handler may have mutated the DOM
+            pump(page_now + 16.0f);   // effects land on microtasks/rAF after it
         } else {
             std::printf("nordwind: click at %g,%g hit no element\n", cx, cy);
         }
