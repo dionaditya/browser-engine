@@ -1021,7 +1021,13 @@ const char* const kDomShim = R"NW_SHIM((function () {
       obs.__queue.push(rec);
       n++;
     }
-    if (n) moQueue.push(rec);
+    if (n) {
+      // Bound the queue: a page that mutates on every scroll would otherwise
+      // accumulate records faster than the microtask drain removes them, and
+      // each event got slower than the last.
+      if (moQueue.length > 4096) { moQueue.length = 0; for (var q = 0; q < moObservers.length; q++) moObservers[q].__queue.length = 0; }
+      moQueue.push(rec);
+    }
   }
   function deliverMutations() {
     if (moDelivering || !moQueue.length) return;

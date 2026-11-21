@@ -16,6 +16,7 @@
 #include <functional>
 #include <vector>
 #include <string>
+#include <chrono>
 
 using namespace nordwind;
 
@@ -193,8 +194,15 @@ int main(int argc, char** argv) {
     // the viewport scrollbar and window.scrollY all read the same number.
     doc->scroll_y = scroll_y;
 
+    auto now_ms = [] {
+        using namespace std::chrono;
+        return static_cast<long long>(
+            duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+    };
+    const long long t_css0 = now_ms();
     const std::string css_text = collect_css(doc.get(), page.base_url);
     StyleSheet sheet = StyleSheet::parse(css_text);
+    const long long t_css1 = now_ms();
     // Webfonts must be on disk before anything measures text.
     load_font_faces(sheet.font_faces, page.base_url);
     if (dump_none) {
@@ -257,10 +265,13 @@ int main(int argc, char** argv) {
 
     // Scripts may have injected stylesheets (a <style> element or a <link>) and
     // always leave the DOM changed: re-collect CSS, cascade and lay out again.
+    const long long t_cas0 = now_ms();
     *sheet_ptr = StyleSheet::parse(collect_css(doc.get(), page.base_url));
     load_font_faces(sheet_ptr->font_faces, page.base_url);
     apply_cascade(doc.get(), *sheet_ptr);
+    const long long t_cas1 = now_ms();
     auto layout = relayout();
+    const long long t_lay1 = now_ms();
     if (!layout || !layout->root) {
         std::fprintf(stderr, "nordwind: layout failed\n");
         return 1;
@@ -467,9 +478,17 @@ int main(int argc, char** argv) {
     const int paint_h = height > 0 ? std::min(height, max_height) : 1;
 
     const float paint_scroll = layout->root ? layout->root->scroll_y : scroll_y;
+    const long long t_paint0 = now_ms();
     if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll, zoom)) {
         std::fprintf(stderr, "nordwind: paint failed\n");
         return 1;
+    }
+    if (std::getenv("NW_DEBUG_TIME")) {
+        const long long t_paint1 = now_ms();
+        std::fprintf(stderr,
+                     "time: parse+css %.0fms | cascade %.0fms | layout %.0fms | paint %.0fms\n",
+                     (t_css1 - t_css0) / 1000.0, (t_cas1 - t_cas0) / 1000.0,
+                     (t_lay1 - t_cas1) / 1000.0, (t_paint1 - t_paint0) / 1000.0);
     }
     std::printf("nordwind: wrote %s (%dx%d%s)\n", out_png.c_str(), width, paint_h,
                 paint_h < height ? ", clipped" : "");
