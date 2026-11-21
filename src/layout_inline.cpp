@@ -43,6 +43,7 @@ struct Run {
     float line_height = 20;
     bool bold = false;
     bool br = false;             // <br>: force a line break after this run
+    bool literal = false;        // white-space: pre — spaces are content
     std::string color = "black";
     std::string family = "serif";
 };
@@ -53,6 +54,7 @@ struct Piece {
     std::string text;
     bool space_before = false;
     bool br = false;
+    bool literal = false;        // unbreakable at spaces (pre content)
     float font_size = 16;
     float line_height = 20;
     bool bold = false;
@@ -103,7 +105,14 @@ void collect_runs(const Box& box, std::vector<Run>& runs) {
         if (child->kind == BoxKind::Text) {
             Run r;
             const std::string raw = child->node ? child->node->text : std::string();
-            r.text = collapse(raw);
+            // `white-space: pre*` keeps the source spacing (code blocks, ASCII
+            // art); `pre-line` collapses spaces but keeps newlines.
+            std::string ws = child->style.white_space;
+            for (char& ch : ws) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            const bool pre = ws == "pre" || ws == "pre-wrap" || ws == "break-spaces";
+            const bool pre_line = ws == "pre-line";
+            r.literal = pre;
+            r.text = (pre || pre_line) ? raw : collapse(raw);
             if (!raw.empty()) {
                 r.space_before_text = is_space(raw.front());
                 r.space_after_text = is_space(raw.back());
@@ -171,6 +180,35 @@ void split_pieces(const std::vector<Run>& runs, std::vector<Piece>& pieces) {
             p.space_before = space_before;
             pieces.push_back(std::move(p));
             space_before = false;
+            continue;
+        }
+        if (r.literal || r.text.find('\n') != std::string::npos) {
+            // A `pre` run is content verbatim: newlines are forced breaks and
+            // spaces inside the line are not break opportunities.
+            std::string line;
+            auto flush = [&](bool br) {
+                if (!line.empty() || br) {
+                    Piece p;
+                    p.text = line;
+                    p.br = br;
+                    p.literal = r.literal;
+                    p.space_before = space_before;
+                    p.font_size = r.font_size;
+                    p.line_height = r.line_height;
+                    p.bold = r.bold;
+                    p.color = r.color;
+                    p.family = r.family;
+                    pieces.push_back(std::move(p));
+                    space_before = false;
+                }
+                line.clear();
+            };
+            for (char c : r.text) {
+                if (c == '\n') flush(true);
+                else line.push_back(c);
+            }
+            flush(false);
+            space_before = r.space_after_text;
             continue;
         }
         std::string word;
@@ -319,6 +357,13 @@ float layout_inline(Box& box, float x, float start_y, float width) {
         p.line_height = std::max(p.line_height, a->height);
     }
 
+    // `white-space: nowrap|pre` never wraps: every piece goes on one line and
+    // the line box is allowed to exceed the content width (which is what
+    // `text-overflow: ellipsis` then truncates).
+    std::string ws = box.style.white_space;
+    for (char& c : ws) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool nowrap = ws.find("nowrap") != std::string::npos || ws == "pre";
+
     float y = start_y;
     float total = 0;
     std::vector<Piece> line;
@@ -342,7 +387,7 @@ float layout_inline(Box& box, float x, float start_y, float width) {
             const float space_w0 = (line.empty() || !p.space_before)
                                        ? 0.0f
                                        : measure_text_width_family(" ", p.font_size, p.bold, p.family);
-            if (!line.empty() && line_width + space_w0 + p.atom_w > width) {
+            if (!nowrap && !line.empty() && line_width + space_w0 + p.atom_w > width) {
                 float h = 0;
                 emit_line(box, line, x + align_offset(line_width), y, h);
                 y += h;
@@ -361,7 +406,7 @@ float layout_inline(Box& box, float x, float start_y, float width) {
         const float space_w = (line.empty() || !p.space_before)
                                   ? 0.0f
                                   : measure_text_width_family(" ", p.font_size, p.bold, p.family);
-        const bool overflows = !line.empty() && line_width + space_w + word_w > width;
+        const bool overflows = !nowrap && !line.empty() && line_width + space_w + word_w > width;
         if (overflows) {
             float h = 0;
             emit_line(box, line, x + align_offset(line_width), y, h);
@@ -382,6 +427,40 @@ float layout_inline(Box& box, float x, float start_y, float width) {
         float h = 0;
         emit_line(box, line, x + align_offset(line_width), y, h);
         total += h;
+    }
+
+    // text-overflow: ellipsis — only meaningful on a single line that is
+    // clipped horizontally. Trim the last text run until "…" fits.
+    const std::string to = [&] {
+        std::string v = box.style.text_overflow;
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    }();
+    auto clips_h = [&](std::string v) {
+        return v.find("hidden") != std::string::npos || v.find("clip") != std::string::npos;
+    };
+    if (nowrap && to == "ellipsis" && (clips_h(box.style.overflow_x) || clips_h(box.style.overflow_y)) &&
+        width > 0) {
+        // Work on the run that crosses the right edge.
+        for (auto it = box.textboxes.rbegin(); it != box.textboxes.rend(); ++it) {
+            TextBox& tb = *it;
+            const float avail = width - (tb.x - x);
+            if (avail <= 0) {
+                tb.text.clear();
+                tb.advance = 0;
+                continue;
+            }
+            if (tb.advance <= avail) break;
+            std::string text = tb.text;
+            const std::string ell = "\xe2\x80\xa6";
+            while (!text.empty() &&
+                   measure_text_width_family(text + ell, tb.font_size, tb.bold, tb.family) > avail)
+                text.pop_back();
+            while (!text.empty() && text.back() == ' ') text.pop_back();
+            tb.text = text + ell;
+            tb.advance = measure_text_width_family(tb.text, tb.font_size, tb.bold, tb.family);
+            break;
+        }
     }
     return total;
 }

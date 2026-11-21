@@ -1,0 +1,118 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>nordwind css coverage</title>
+<style>
+  body { margin: 0; font-family: sans-serif; font-size: 14px; color: #111; }
+  .band { padding: 16px; border-bottom: 1px solid #ddd; position: relative; }
+  .title { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: #777; }
+
+  /* stacking + z-index: the later sibling paints under the earlier one */
+  .stack { position: relative; height: 90px; }
+  .box { position: absolute; width: 120px; height: 70px; border-radius: 8px; }
+  .under { left: 10px; top: 10px; background: #1e6fd9; z-index: 1; }
+  .over  { left: 70px; top: 30px; background: #e0452c; z-index: 5; }
+
+  /* fixed + sticky */
+  .fixedbar { position: fixed; bottom: 0; left: 0; right: 0; height: 28px; background: #222; color: #fff; }
+  .sticky { position: sticky; top: 0; background: #f3f6ff; padding: 4px 8px; }
+
+  /* relative offset */
+  .rel { position: relative; top: 12px; left: 24px; background: #ffe9a8; padding: 2px 6px; }
+
+  /* transform + shadow */
+  .rot { transform: rotate(-8deg) translate(10px, 0px); background: #7bd389; padding: 6px 10px; width: 180px; }
+  .centred { transform: translate(-50%, -50%); position: absolute; left: 50%; top: 50%;
+             background: #9b5de5; color: #fff; padding: 4px 8px; }
+  .shadow { width: 220px; height: 60px; background: #fff; border-radius: 10px;
+            box-shadow: 0 6px 14px rgba(0,0,0,.35); }
+
+  /* aspect-ratio + object-fit */
+  .media { width: 260px; aspect-ratio: 16 / 9; }
+  .media img { width: 260px; height: 146px; object-fit: cover; display: block; }
+
+  /* clip-path */
+  .tri { width: 160px; height: 90px; background: #f15bb5; clip-path: polygon(0 100%, 50% 0, 100% 100%); }
+  .round { width: 80px; height: 80px; background: #00bbf9; clip-path: circle(50% at 50% 50%); }
+
+  /* generated content + counters */
+  .numbered h3::before { counter-increment: sec; content: counter(sec) ". "; color: #e0452c; }
+  .quote p::before { content: "\201C"; font-size: 20px; color: #888; }
+  .quote p::after { content: "\201D"; font-size: 20px; color: #888; }
+
+  /* text-overflow + pre */
+  .ell { width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+         background: #eef; border: 1px solid #99c; }
+  pre { white-space: pre; font-family: monospace; background: #f6f6f6; margin: 0; padding: 8px; }
+
+  /* layers: base first, theme later, unlayered last */
+  @layer base, theme;
+  @layer base { .layered { color: #2a9d8f; } }
+  @layer theme { .layered { color: #e76f51; } }
+
+  /* container query: the card switches below 300px */
+  .cq-holder { container-type: inline-size; width: 260px; border: 1px dashed #bbb; }
+  .cq-holder .cq-item { padding: 4px; background: #e9f5e1; }
+  @container (max-width: 300px) { .cq-holder .cq-item { background: #ffe0e0; } }
+
+  /* animation frozen at t=0 */
+  @keyframes pulse { from { opacity: .25; } to { opacity: 1; } }
+  .pulse { animation: pulse 2s infinite; background: #57cc99; padding: 6px 10px; }
+
+  /* hover state, only with --state hover */
+  .hover { background: #ddd; padding: 4px 8px; }
+  .hover:hover { background: #222; color: #fff; }
+</style>
+</head>
+<body>
+  <div class="band stack">
+    <div class="title">z-index: red 5 over blue 1</div>
+    <div class="box under"></div>
+    <div class="box over"></div>
+  </div>
+
+  <div class="band">
+    <div class="title">relative + transform</div>
+    <span class="rel">relative +12/+24</span>
+    <div class="rot">rotate(-8deg) translate(10px)</div>
+    <div style="position:relative;height:70px">
+      <div class="centred">translate(-50%,-50%)</div>
+    </div>
+    <div class="shadow"></div>
+  </div>
+
+  <div class="band media">
+    <div class="title">aspect-ratio 16/9 + object-fit: cover</div>
+    <img src="asset.png" alt="">
+  </div>
+
+  <div class="band">
+    <div class="title">clip-path</div>
+    <div class="tri"></div>
+    <div class="round"></div>
+  </div>
+
+  <div class="band numbered">
+    <div class="title">generated content + counters + layers</div>
+    <h3>First</h3>
+    <h3>Second</h3>
+    <div class="quote"><p>generated quotes</p></div>
+    <div class="layered">layered: theme wins over base</div>
+  </div>
+
+  <div class="band">
+    <div class="title">text-overflow / pre / container</div>
+    <div class="ell">a very long label that must be cut with an ellipsis</div>
+    <pre>col 1   col 2
+  preformatted
+    keeps   spaces</pre>
+    <div class="cq-holder"><div class="cq-item">container query, 260px</div></div>
+    <div class="pulse">animation frozen at 0%</div>
+    <span class="hover">hover me</span>
+  </div>
+
+  <div class="sticky">sticky header stays in flow</div>
+  <div class="fixedbar">position: fixed footer</div>
+</body>
+</html>

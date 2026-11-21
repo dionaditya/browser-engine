@@ -51,11 +51,21 @@ struct Layout {
     Box* root = nullptr;
     std::string base_url;
     float viewport_width = 1280;
+    float viewport_height = 720;
     std::vector<std::unique_ptr<Box>> storage;
+    // Synthetic nodes for generated content (::before/::after text has no DOM
+    // node of its own).
+    std::vector<std::unique_ptr<Node>> synthetic;
+    // CSS counters, incremented in document order while boxes are made.
+    std::map<std::string, int> counters;
 
     Box* alloc() {
         storage.push_back(std::make_unique<Box>());
         return storage.back().get();
+    }
+    Node* alloc_node() {
+        synthetic.push_back(std::make_unique<Node>());
+        return synthetic.back().get();
     }
 };
 

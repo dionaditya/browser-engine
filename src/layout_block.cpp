@@ -229,6 +229,200 @@ float css_len(const std::string& value, float basis, float fallback) {
 
 namespace {
 
+std::string ltrim_all(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\n\r");
+    return a == std::string::npos ? std::string() : s.substr(a);
+}
+
+std::string rtrim_all(const std::string& s) {
+    size_t b = s.find_last_not_of(" \t\n\r");
+    return b == std::string::npos ? std::string() : s.substr(0, b + 1);
+}
+
+std::string strip_ws(const std::string& s) { return rtrim_all(ltrim_all(s)); }
+
+// ---- srcset --------------------------------------------------------------
+// Picks the smallest candidate that still covers the viewport (dpr 1). Width
+// descriptors (`400w`) compare against the viewport; density descriptors (`2x`)
+// against 1x. A srcset that cannot be parsed falls back to `src`.
+std::string pick_srcset(const std::string& src, const std::string& srcset, float viewport) {
+    if (srcset.empty()) return src;
+    struct Cand {
+        std::string url;
+        float w = -1;
+        float x = -1;
+    };
+    std::vector<Cand> cands;
+    size_t i = 0;
+    while (i < srcset.size()) {
+        size_t comma = srcset.find(',', i);
+        std::string item = strip_ws(srcset.substr(i, comma == std::string::npos ? std::string::npos : comma - i));
+        i = comma == std::string::npos ? srcset.size() : comma + 1;
+        if (item.empty()) continue;
+        std::string url, desc;
+        const size_t sp = item.find_first_of(" \t");
+        if (sp == std::string::npos) {
+            url = item;
+        } else {
+            url = item.substr(0, sp);
+            desc = strip_ws(item.substr(sp));
+        }
+        if (url.empty()) continue;
+        Cand c;
+        c.url = url;
+        if (!desc.empty() && desc.back() == 'w') c.w = std::atof(desc.c_str());
+        else if (!desc.empty() && desc.back() == 'x') c.x = std::atof(desc.c_str());
+        cands.push_back(std::move(c));
+    }
+    if (cands.empty()) return src;
+    const Cand* best = nullptr;
+    for (const Cand& c : cands) {
+        if (c.w > 0 && c.w >= viewport) {
+            if (!best || best->w < 0 || c.w < best->w) best = &c;
+        }
+    }
+    if (best) return best->url;
+    for (const Cand& c : cands) {
+        if (c.x > 0 && c.x >= 1.0f) {
+            if (!best || (best->x < 0) || c.x < best->x) best = &c;
+        }
+    }
+    if (best) return best->url;
+    for (const Cand& c : cands) {
+        if (c.w > 0 && (!best || best->w < c.w)) best = &c;
+    }
+    if (!best) best = &cands.back();
+    return best->url;
+}
+
+// ---- aspect-ratio --------------------------------------------------------
+// "16 / 9", "1.5", "auto 16/9". Returns w/h, 0 when not usable.
+float parse_aspect_ratio(const std::string& v) {
+    std::string s = strip_ws(v);
+    if (s.empty() || s == "auto") return 0;
+    const size_t auto_at = s.find("auto");
+    if (auto_at != std::string::npos) s = strip_ws(s.substr(auto_at + 4));
+    if (s.empty()) return 0;
+    const size_t slash = s.find('/');
+    if (slash == std::string::npos) {
+        const float r = static_cast<float>(std::atof(s.c_str()));
+        return r > 0 ? r : 0;
+    }
+    const float w = static_cast<float>(std::atof(strip_ws(s.substr(0, slash)).c_str()));
+    const float h = static_cast<float>(std::atof(strip_ws(s.substr(slash + 1)).c_str()));
+    return (w > 0 && h > 0) ? w / h : 0;
+}
+
+// ---- ::before/::after content --------------------------------------------
+// Resolves a `content` value into text: quoted strings, attr(), counter(),
+// counters(), open-quote/close-quote and "\A" line breaks.
+std::string resolve_generated_content(const std::string& raw, const Node* node,
+                                      const std::map<std::string, int>& counters) {
+    std::string out;
+    size_t i = 0;
+    // CSS string escapes: hex code points (\A is a newline, \a0 a no-break
+    // space, \201C a quote) plus the backslash-escaped punctuation forms.
+    // Treating \a0 as a newline put Wikipedia's "·" separators on their own
+    // lines.
+    auto unquote = [](const std::string& q) {
+        std::string s = q;
+        if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front())
+            s = s.substr(1, s.size() - 2);
+        std::string r;
+        for (size_t k = 0; k < s.size(); ++k) {
+            if (s[k] != '\\' || k + 1 >= s.size()) {
+                r.push_back(s[k]);
+                continue;
+            }
+            size_t j = k + 1;
+            std::string hex;
+            while (j < s.size() && hex.size() < 6 &&
+                   std::isxdigit(static_cast<unsigned char>(s[j])))
+                hex.push_back(s[j++]);
+            if (!hex.empty()) {
+                const unsigned long cp = std::strtoul(hex.c_str(), nullptr, 16);
+                if (cp == 0x0A) {
+                    r.push_back('\n');
+                } else if (cp < 0x80) {
+                    r.push_back(static_cast<char>(cp));
+                } else if (cp < 0x800) {
+                    r.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                    r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                } else {
+                    r.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                    r.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                    r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+                // A single space terminates the escape.
+                if (j < s.size() && s[j] == ' ') ++j;
+                k = j - 1;
+                continue;
+            }
+            r.push_back(s[j]);
+            k = j;
+        }
+        return r;
+    };
+    while (i < raw.size()) {
+        const char c = raw[i];
+        if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+        if (c == '"' || c == '\'') {
+            const size_t close = raw.find(c, i + 1);
+            out += unquote(raw.substr(i, close == std::string::npos ? std::string::npos : close - i + 1));
+            i = close == std::string::npos ? raw.size() : close + 1;
+            continue;
+        }
+        if (c == '/') {  // a stray separator
+            ++i;
+            continue;
+        }
+        std::string word;
+        while (i < raw.size() && !std::isspace(static_cast<unsigned char>(raw[i]))) word.push_back(raw[i++]);
+        const size_t open = word.find('(');
+        if (open != std::string::npos) {
+            std::string fn = word.substr(0, open);
+            for (char& ch : fn) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            // The argument may contain spaces, and `word` already stopped at
+            // one — rescan from the '(' with balanced parens, or the rest of
+            // the content is silently dropped.
+            const size_t paren = i - word.size() + open;
+            int depth = 0;
+            size_t close = paren;
+            for (; close < raw.size(); ++close) {
+                if (raw[close] == '(') ++depth;
+                else if (raw[close] == ')') {
+                    if (--depth == 0) break;
+                }
+            }
+            std::string arg = raw.substr(paren + 1,
+                                         close == std::string::npos ? std::string::npos : close - paren - 1);
+            i = close >= raw.size() ? raw.size() : close + 1;
+            arg = strip_ws(arg);
+            if (fn == "attr" && node) {
+                out += node->get_attr(strip_ws(arg));
+            } else if (fn == "counter" || fn == "counters") {
+                std::string name = arg;
+                const size_t comma = arg.find(',');
+                if (comma != std::string::npos) name = strip_ws(arg.substr(0, comma));
+                name = strip_ws(name);
+                auto it = counters.find(name);
+                out += std::to_string(it == counters.end() ? 0 : it->second);
+            } else if (fn == "var") {
+                // unresolvable here (custom properties are on the element)
+                out += node && node->custom_props.count(strip_ws(arg)) ? node->custom_props.at(strip_ws(arg)) : "";
+            }
+            continue;
+        }
+        std::string lt = word;
+        for (char& ch : lt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (lt == "open-quote") out += "\xe2\x80\x9c";
+        else if (lt == "close-quote") out += "\xe2\x80\x9d";
+        else if (lt == "none" || lt == "normal") return std::string();
+        // bare identifiers are ignored (content: none / normal / etc.)
+    }
+    return out;
+}
+
 bool is_inline_level(const Node* n) {
     if (n->type == NodeType::Text) return true;
     if (n->type != NodeType::Element) return false;
@@ -244,10 +438,128 @@ bool is_blank_text(const Node* n) {
     return true;
 }
 
+// counter-reset / counter-increment, applied in document order. Only integer
+// counters: `counter(x, upper-roman)` renders as a number, which is honest
+// about the scope.
+void apply_counters_from(Layout& layout, const std::map<std::string, std::string>& decls) {
+    auto get = [&](const char* key) {
+        auto it = decls.find(key);
+        return it == decls.end() ? std::string() : it->second;
+    };
+    auto tokens = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::string cur;
+        for (char c : s) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) out.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) out.push_back(cur);
+        return out;
+    };
+    const std::string reset = get("counter-reset");
+    if (!reset.empty() && reset != "none") {
+        const std::vector<std::string> t = tokens(reset);
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i] == "none") continue;
+            int value = 0;
+            if (i + 1 < t.size() && (std::isdigit(static_cast<unsigned char>(t[i + 1][0])) || t[i + 1][0] == '-')) {
+                value = std::atoi(t[i + 1].c_str());
+                ++i;
+            }
+            layout.counters[t[i]] = value;
+        }
+    }
+    const std::string inc = get("counter-increment");
+    if (!inc.empty() && inc != "none") {
+        const std::vector<std::string> t = tokens(inc);
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i] == "none") continue;
+            int value = 1;
+            if (i + 1 < t.size() && (std::isdigit(static_cast<unsigned char>(t[i + 1][0])) || t[i + 1][0] == '-')) {
+                value = std::atoi(t[i + 1].c_str());
+                ++i;
+            }
+            layout.counters[t[i]] += value;
+        }
+    }
+}
+
+void apply_counters(Layout& layout, const Node* node) {
+    apply_counters_from(layout, node->computed_style);
+}
+
+// Builds the `::before`/`::after` generated box. Only elements whose content is
+// inline (the anonymous wrapper, or an inline element itself) get one — a
+// generated inline box in a block container of mixed children would need a new
+// wrapper, and those cases are markers, not content.
+void add_generated_content(Layout& layout, Box* box, const Node* node, const std::string& which) {
+    auto it = node->pseudo_styles.find(which);
+    if (it == node->pseudo_styles.end()) return;
+    auto cit = it->second.find("content");
+    if (cit == it->second.end()) return;
+    // `counter-increment` lives on the pseudo rule, so it has to run here.
+    apply_counters_from(layout, it->second);
+    const std::string text = resolve_generated_content(cit->second, node, layout.counters);
+    if (text.empty()) return;
+    Box* target = nullptr;
+    if (box->kind == BoxKind::Inline) target = box;
+    else if (box->children.size() == 1 && box->children[0]->kind == BoxKind::Anonymous)
+        target = box->children[0];
+    else if (box->children.empty()) {
+        Box* anon = layout.alloc();
+        anon->kind = BoxKind::Anonymous;
+        anon->style = box->style;
+        anon->style.background = "transparent";
+        anon->style.background_image.clear();
+        anon->style.display = "block";
+        anon->style.width = anon->style.height = "auto";
+        anon->style.margin_top = anon->style.margin_bottom = "0";
+        anon->style.margin_left = anon->style.margin_right = "0";
+        anon->style.padding_top = anon->style.padding_bottom = "0";
+        anon->style.padding_left = anon->style.padding_right = "0";
+        anon->style.border_width = "0";
+        anon->style.position = "static";
+        box->children.push_back(anon);
+        target = anon;
+    } else {
+        return;
+    }
+    Node* sn = layout.alloc_node();
+    sn->type = NodeType::Text;
+    sn->text = text;
+    sn->parent = const_cast<Node*>(node);
+    Box* tb = layout.alloc();
+    tb->kind = BoxKind::Text;
+    tb->node = sn;
+    tb->style = box->style;
+    // Visual properties from the pseudo rule; the box keeps the element's
+    // inherited text properties otherwise.
+    for (const auto& kv : it->second) {
+        const std::string& k = kv.first;
+        const std::string& v = kv.second;
+        if (k == "color") tb->style.color = v;
+        else if (k == "font-size") tb->style.font_size = v;
+        else if (k == "font-family") tb->style.font_family = v;
+        else if (k == "font-weight") tb->style.font_weight = v;
+        else if (k == "font-style") tb->style.font_style = v;
+        else if (k == "letter-spacing") tb->style.letter_spacing = v;
+        else if (k == "text-transform") tb->style.text_transform = v;
+        else if (k == "line-height") tb->style.line_height = v;
+    }
+    if (which == "before") target->children.insert(target->children.begin(), tb);
+    else target->children.push_back(tb);
+}
+
 Box* make_box(Layout& layout, const Node* node) {
     Box* box = layout.alloc();
     box->node = node;
     box->style = style_of(node);
+    if (!box->style.z_index.empty() && box->style.z_index != "auto")
+        box->z_index = std::atoi(box->style.z_index.c_str());
     // Text nodes have no computed style of their own, so they take the
     // inherited text properties from the parent element (font-size above all —
     // otherwise every h1 renders at 16px).
@@ -269,13 +581,20 @@ Box* make_box(Layout& layout, const Node* node) {
     // <img> is replaced content: always a block-level box of its own so the
     // layout pass can give it a real width/height from the bitmap.
     if (node->type == NodeType::Element && node->tag == "img") {
-        const std::string src = node->get_attr("src");
+        std::string src = node->get_attr("src");
+        // srcset: choose the smallest variant that still covers the viewport;
+        // `src` remains the fallback when the list is unparseable.
+        const std::string srcset = node->get_attr("srcset");
+        if (!srcset.empty()) src = pick_srcset(src, srcset, g_viewport_width);
         if (!src.empty()) {
             box->kind = BoxKind::Block;
             box->image_url = url_join(layout.base_url, src);
             return box;
         }
     }
+    // CSS counters advance in document order; run before the children so a
+    // ::before on this element sees its own increment.
+    if (node->type == NodeType::Element) apply_counters(layout, node);
     box->margin_top = css_px(box->style.margin_top, 0);
     box->margin_bottom = css_px(box->style.margin_bottom, 0);
     box->margin_left = css_px(box->style.margin_left, 0);
@@ -341,6 +660,10 @@ Box* make_box(Layout& layout, const Node* node) {
                 if (c->type == NodeType::Element && c->tag == "dialog" && c->get_attr("open").empty()) continue;
                 box->children.push_back(make_box(layout, c.get()));
             }
+            if (node->type == NodeType::Element) {
+                add_generated_content(layout, box, node, "before");
+                add_generated_content(layout, box, node, "after");
+            }
         }
         return box;
     }
@@ -394,6 +717,8 @@ Box* make_box(Layout& layout, const Node* node) {
             box->children.push_back(make_box(layout, child));
         }
     }
+    add_generated_content(layout, box, node, "before");
+    add_generated_content(layout, box, node, "after");
     return box;
 }
 
@@ -1208,15 +1533,21 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
 
     if (!box->image_url.empty()) {
         const Image* img = load_image(box->image_url);
-        float w = css_px(box->style.width, 0);
+        // Percentage widths resolve against the available inline size, which is
+        // how `img { width: 100% }` fills a card.
+        float w = css_len(box->style.width, width, 0);
         if (w <= 0) w = css_px(box->node->get_attr("width"), 0);
         float h = css_px(box->style.height, 0);
         if (h <= 0) h = css_px(box->node->get_attr("height"), 0);
         // One specified dimension keeps the intrinsic aspect ratio. Sizing the
         // free axis from the natural size instead squashed logos: a 250x100 mark
         // in a `height:30px; width:auto` slot painted 250x30.
+        const float ar_css = parse_aspect_ratio(box->style.aspect_ratio);
         if (img && img->width > 0 && img->height > 0) {
-            const float ar = static_cast<float>(img->width) / static_cast<float>(img->height);
+            // `aspect-ratio` overrides the bitmap's own ratio for the free axis
+            // (object-fit still decides how the pixels fill that box).
+            const float ar = ar_css > 0 ? ar_css
+                                        : static_cast<float>(img->width) / static_cast<float>(img->height);
             if (w > 0 && h <= 0) h = w / ar;
             else if (h > 0 && w <= 0) w = h * ar;
         }
@@ -1379,6 +1710,14 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
     // to fill the viewport); `min-height` floors it.
     const float dh = declared_height(box);
     if (dh >= 0) box->height = dh;
+    else {
+        // `aspect-ratio` sizes the axis that was left `auto`.
+        const float ar = parse_aspect_ratio(box->style.aspect_ratio);
+        // aspect-ratio applies to the content box under box-sizing: content-box.
+        const float inner_w = bw - box->padding_left - box->padding_right - 2 * box->border_width;
+        if (ar > 0 && inner_w > 0) box->height = inner_w / ar + box->padding_top + box->padding_bottom +
+                                                  2 * box->border_width;
+    }
     if (!box->style.max_height.empty() && box->style.max_height != "none") {
         const float h = css_len(box->style.max_height, g_viewport_height, -1);
         if (h > 0) box->height = std::min(box->height, h);
@@ -1408,25 +1747,81 @@ static float cb_len(const std::string& v, float ref, float fallback) {
     return css_px(v, fallback);
 }
 
-// Place one out-of-flow box inside its containing block and lay it out there.
-static void place_absolute(Box* c, float cbx, float cby, float cbw) {
-    float w = cb_len(c->style.width, cbw, 0);
-    if (w <= 0) w = intrinsic_width(*c);
-    float x = cbx + cb_len(c->style.left, cbw, 0) + css_px(c->style.margin_left, 0);
-    float y = cby + cb_len(c->style.top, cbw, 0) + css_px(c->style.margin_top, 0);
-    layout_block(c, x, y, std::max(0.0f, w), true);
+// Offsets a finished subtree in place (relative positioning and bottom/right
+// anchoring). Text boxes carry their own absolute x/y, so they move too.
+static void shift_subtree(Box* b, float dx, float dy) {
+    if (dx == 0 && dy == 0) return;
+    b->x += dx;
+    b->y += dy;
+    for (TextBox& tb : b->textboxes) {
+        tb.x += dx;
+        tb.y += dy;
+        tb.max_x += dx;
+    }
+    for (Box* c : b->children) shift_subtree(c, dx, dy);
 }
 
-// Walk the finished tree: every abs/fixed child is positioned against the
-// nearest positioned ancestor's *content* box (viewport when there is none).
-static void place_absolutes(Box* b, float cbx, float cby, float cbw) {
+// Place one out-of-flow box inside its containing block and lay it out there.
+// `left`/`top` win when both sides are given; otherwise the box is anchored to
+// `right`/`bottom`, which is how fixed footers and side drawers are written.
+static void place_absolute(Box* c, float cbx, float cby, float cbw, float cbh) {
+    float w = cb_len(c->style.width, cbw, 0);
+    if (w <= 0) w = intrinsic_width(*c);
+    float x = cbx;
+    const bool has_left = !c->style.left.empty() && c->style.left != "auto";
+    const bool has_right = !c->style.right.empty() && c->style.right != "auto";
+    // `left:0; right:0` with `width:auto` fills the containing block — that is
+    // how fixed bars and stretched overlays are written.
+    const bool width_auto = c->style.width.empty() || c->style.width == "auto";
+    if (width_auto && has_left && has_right) {
+        w = std::max(0.0f, cbw - cb_len(c->style.left, cbw, 0) - cb_len(c->style.right, cbw, 0) -
+                               css_px(c->style.margin_left, 0) - css_px(c->style.margin_right, 0));
+    }
+    if (has_left) x = cbx + cb_len(c->style.left, cbw, 0) + css_px(c->style.margin_left, 0);
+    else if (has_right) x = cbx + cbw - cb_len(c->style.right, cbw, 0) - w - css_px(c->style.margin_right, 0);
+
+    const bool has_top = !c->style.top.empty() && c->style.top != "auto";
+    const bool has_bottom = !c->style.bottom.empty() && c->style.bottom != "auto";
+    float y = cby + (has_top ? cb_len(c->style.top, cbh, 0) : 0) + css_px(c->style.margin_top, 0);
+    layout_block(c, x, y, std::max(0.0f, w), true);
+    if (!has_top && has_bottom) {
+        // The height was only known after layout, so anchor now.
+        const float target = cby + cbh - cb_len(c->style.bottom, cbh, 0) - c->height -
+                             css_px(c->style.margin_bottom, 0);
+        shift_subtree(c, 0, target - c->y);
+    }
+}
+
+// `position: relative`: the box keeps its flow slot and its painted subtree is
+// offset by left/top (or the negation of right/bottom).
+static void apply_relative_offset(Box* c) {
+    float dx = 0, dy = 0;
+    const ComputedStyle& s = c->style;
+    if (!s.left.empty() && s.left != "auto") dx = css_len(s.left, c->width, 0);
+    else if (!s.right.empty() && s.right != "auto") dx = -css_len(s.right, c->width, 0);
+    if (!s.top.empty() && s.top != "auto") dy = css_len(s.top, g_viewport_height, 0);
+    else if (!s.bottom.empty() && s.bottom != "auto") dy = -css_len(s.bottom, g_viewport_height, 0);
+    shift_subtree(c, dx, dy);
+}
+
+// Walk the finished tree: every abs child is positioned against the nearest
+// positioned ancestor's *content* box; `fixed` is positioned against the
+// viewport itself. `sticky` stays in flow (a static render is scroll 0, where a
+// sticky box has not been pushed yet) and is only noted, never displaced.
+static void place_absolutes(Box* b, float cbx, float cby, float cbw, float cbh) {
     for (Box* c : b->children) {
-        if (is_abs_pos(c)) place_absolute(c, cbx, cby, cbw);
+        if (c->style.position == "fixed") {
+            place_absolute(c, 0, 0, g_viewport_width,
+                           g_viewport_height > 0 ? g_viewport_height : b->height);
+        } else if (is_abs_pos(c)) {
+            place_absolute(c, cbx, cby, cbw, cbh);
+        }
+        if (c->style.position == "relative") apply_relative_offset(c);
         if (is_positioned(c)) {
             place_absolutes(c, c->x + c->border_left, c->y + c->border_top,
-                            c->width - 2 * c->border_width);
+                            c->width - 2 * c->border_width, c->height - 2 * c->border_width);
         } else {
-            place_absolutes(c, cbx, cby, cbw);
+            place_absolutes(c, cbx, cby, cbw, cbh);
         }
     }
 }
@@ -1472,7 +1867,8 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     layout->root = make_box(*layout, root_node);
     collapse_through(layout->root);
     layout_block(layout->root, 0, 0, viewport_width);
-    place_absolutes(layout->root, 0, 0, viewport_width);
+    layout->viewport_height = g_viewport_height;
+    place_absolutes(layout->root, 0, 0, viewport_width, g_viewport_height);
     return layout;
 }
 

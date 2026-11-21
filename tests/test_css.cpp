@@ -1,6 +1,8 @@
 #include "css.h"
 #include "css_color.h"
 #include "dom.h"
+#include "layout.h"
+#include "text.h"
 
 #include <cmath>
 #include <cstdio>
@@ -197,6 +199,15 @@ int main() {
         check(doc7->find_by_id("hv")->computed_style["color"] == "rgb(4, 4, 4)",
               "NW_STATE=hover makes :hover match");
         unsetenv("NW_STATE");
+    }
+
+    // @font-face: a registered family must be used for measurement instead of
+    // falling through to the generic serif face.
+    {
+        const float serif_w = measure_text_width_family("iiiii", 20.0f, false, "serif");
+        register_font_face("TestFace", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", false);
+        const float face_w = measure_text_width_family("iiiii", 20.0f, false, "TestFace");
+        check(std::fabs(face_w - serif_w) > 1.0f, "@font-face family drives text measurement");
     }
 
     if (failures == 0) std::printf("test_css: all checks passed\n");

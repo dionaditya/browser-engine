@@ -107,6 +107,12 @@ int main(int argc, char** argv) {
             dump_hidden = true;
         } else if ((a == "-w" || a == "--width") && i + 1 < argc) {
             width = std::atoi(argv[++i]);
+        } else if (a == "--state" && i + 1 < argc) {
+            // Fake interactive states for a screenshot: hover,focus,active.
+            setenv("NW_STATE", argv[++i], 1);
+        } else if (a == "--anim-time" && i + 1 < argc) {
+            // Freeze CSS animations at N seconds (default 0 = first frame).
+            setenv("NW_ANIM_TIME", argv[++i], 1);
         } else if ((a == "--vh" || a == "--viewport-height") && i + 1 < argc) {
             // `vh` units need a real viewport height to resolve against; without
             // this a page laid out for a 1200px-tall window is measured against
@@ -140,6 +146,8 @@ int main(int argc, char** argv) {
 
     const std::string css_text = collect_css(doc.get(), page.base_url);
     StyleSheet sheet = StyleSheet::parse(css_text);
+    // Webfonts must be on disk before anything measures text.
+    load_font_faces(sheet.font_faces, page.base_url);
     if (dump_none) {
         for (const Rule& r : sheet.rules) {
             for (const Declaration& d : r.decls) {

@@ -30,10 +30,34 @@ std::string lower_ascii(std::string s) {
 
 }  // namespace
 
+namespace {
+// @font-face families, "lowercased family|bold" -> file path.
+std::map<std::string, std::string> g_faces_reg;
+std::string face_key(const std::string& family, bool bold) {
+    std::string f = lower_ascii(family);
+    // A CSS font-family list: the first name is the one a @font-face defines.
+    const size_t comma = f.find(',');
+    if (comma != std::string::npos) f = f.substr(0, comma);
+    while (!f.empty() && (f.front() == ' ' || f.front() == '"' || f.front() == '\'')) f.erase(f.begin());
+    while (!f.empty() && (f.back() == ' ' || f.back() == '"' || f.back() == '\'')) f.pop_back();
+    return f + "|" + (bold ? "b" : "r");
+}
+}  // namespace
+
+void register_font_face(const std::string& family, const std::string& path, bool bold) {
+    if (family.empty() || path.empty()) return;
+    g_faces_reg[face_key(family, bold)] = path;
+}
+
 const char* default_regular_font() { return kRegular; }
 const char* default_bold_font() { return kBold; }
 
 const char* font_path_for_family(const std::string& family, bool bold) {
+    // A @font-face for this family wins over the generic mapping; a regular
+    // face also serves bold when no bold face was declared.
+    auto it = g_faces_reg.find(face_key(family, bold));
+    if (it == g_faces_reg.end() && bold) it = g_faces_reg.find(face_key(family, false));
+    if (it != g_faces_reg.end()) return it->second.c_str();
     const std::string f = lower_ascii(family);
     if (f.find("mono") != std::string::npos || f.find("courier") != std::string::npos)
         return bold ? kMonoBold : kMono;

@@ -1,8 +1,12 @@
 #include "page.h"
 
+#include "text.h"
+
 #include <curl/curl.h>
 
 #include <cctype>
+#include <cstring>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -45,6 +49,12 @@ std::string origin_of(const std::string& url) {
 std::string lowercase(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+std::string strip_quotes(std::string v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '"' || v.front() == '\'')) v.erase(v.begin());
+    while (!v.empty() && (v.back() == ' ' || v.back() == '"' || v.back() == '\'')) v.pop_back();
+    return v;
 }
 
 bool wants_stylesheet(const Node* n) {
@@ -214,6 +224,56 @@ std::string collect_css(const Node* doc, const std::string& base_url) {
     std::map<std::string, std::string> cache;
     walk_css(doc, base_url, out, cache);
     return out;
+}
+
+void load_font_faces(const std::vector<FontFace>& faces, const std::string& base_url) {
+    if (faces.empty()) return;
+    const char* home = std::getenv("HOME");
+    const std::string dir = std::string(home ? home : ".") + "/.hermes/cache/fonts";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    for (const FontFace& face : faces) {
+        const size_t at = lowercase(face.src).find("url(");
+        if (at == std::string::npos) continue;
+        const size_t close = face.src.find(')', at);
+        if (close == std::string::npos) continue;
+        const std::string ref = strip_quotes(face.src.substr(at + 4, close - at - 4));
+        if (ref.empty() || ref.rfind("data:", 0) == 0) continue;
+        std::string url = ref;
+        if (!is_http(url)) url = is_http(base_url) ? url_join(base_url, ref) : ref;
+
+        std::string body;
+        if (is_http(url)) {
+            std::string err;
+            if (!fetch_url(url, body, err) || body.empty()) continue;
+        } else {
+            body = read_file(url);
+            if (body.empty()) continue;
+        }
+        if (body.size() < 64) continue;
+
+        std::string ext = ".ttf";
+        const std::string lu = lowercase(url);
+        for (const char* e : {".woff2", ".woff", ".otf", ".ttf"}) {
+            const size_t n = std::strlen(e);
+            if (lu.size() > n && lu.compare(lu.size() - n, n, e) == 0) { ext = e; break; }
+        }
+        const std::string path = dir + "/" + std::to_string(std::hash<std::string>{}(url)) + ext;
+        {
+            std::ofstream out(path, std::ios::binary);
+            if (!out) continue;
+            out.write(body.data(), static_cast<std::streamsize>(body.size()));
+        }
+        // Only register a face FreeType can actually open: a registered path
+        // that fails to load would paint no glyphs at all.
+        if (!load_font(path, 16.0f)) continue;
+
+        std::string weight = lowercase(face.weight);
+        const bool bold = weight.find("bold") != std::string::npos ||
+                          (!weight.empty() && std::atoi(weight.c_str()) >= 600);
+        register_font_face(face.family, path, bold);
+    }
 }
 
 }  // namespace nordwind

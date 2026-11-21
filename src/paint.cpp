@@ -493,9 +493,60 @@ void paint_image(cairo_t* cr, const Box* box) {
         if (surf) cairo_surface_destroy(surf);
         return;
     }
+    // object-fit decides the drawn size inside the box, object-position where
+    // the leftover space goes. `fill` (the default) stretches, which is what the
+    // plain blit has always done.
+    const std::string fit = lowered(box->style.object_fit);
+    const double iw = img->width, ih = img->height;
+    double dw = box->width, dh = box->height;
+    if (fit == "contain" || fit == "cover") {
+        const double s = fit == "contain" ? std::min(box->width / iw, box->height / ih)
+                                          : std::max(box->width / iw, box->height / ih);
+        dw = iw * s;
+        dh = ih * s;
+    } else if (fit == "none") {
+        dw = iw;
+        dh = ih;
+    } else if (fit == "scale-down") {
+        const double s = std::min(1.0, std::min(box->width / iw, box->height / ih));
+        dw = iw * s;
+        dh = ih * s;
+    }
+    double fx = 0.5, fy = 0.5;
+    {
+        // object-position: "50% 50%", "left top", "10px 20px".
+        std::vector<std::string> toks;
+        std::string cur;
+        for (char c : box->style.object_position) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) toks.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) toks.push_back(cur);
+        auto axis = [](const std::string& s, double box_size, double draw_size) {
+            const std::string v = lowered(s);
+            if (v == "center") return 0.5;
+            if (v == "left" || v == "top") return 0.0;
+            if (v == "right" || v == "bottom") return 1.0;
+            if (!v.empty() && v.back() == '%') return std::atof(v.c_str()) / 100.0;
+            // A length positions the edge; convert to the fractional offset.
+            if (draw_size - box_size == 0) return 0.0;
+            return css_px(v, 0) / (draw_size - box_size);
+        };
+        if (!toks.empty()) fx = axis(toks[0], box->width, dw);
+        if (toks.size() > 1) fy = axis(toks[1], box->height, dh);
+    }
+    const double ox = (box->width - dw) * fx;
+    const double oy = (box->height - dh) * fy;
     cairo_save(cr);
-    cairo_translate(cr, box->x, box->y);
-    cairo_scale(cr, box->width / img->width, box->height / img->height);
+    // Every fit crops to the box: `cover`/`none` draw larger than the box.
+    cairo_rectangle(cr, box->x, box->y, box->width, box->height);
+    cairo_clip(cr);
+    cairo_translate(cr, box->x + ox, box->y + oy);
+    cairo_scale(cr, dw / iw, dh / ih);
     cairo_set_source_surface(cr, surf, 0, 0);
     cairo_paint(cr);
     cairo_restore(cr);
@@ -853,6 +904,314 @@ void paint_svg(cairo_t* cr, const Box* box) {
                       vx, vy, 0);
 }
 
+// ---- transform -----------------------------------------------------------
+// translate()/translateX()/translateY()/scale()/rotate()/matrix(), applied as
+// cairo transforms around the element's transform-origin. Skew and 3D are
+// ignored (2D approximation), as are percentage translates resolving against
+// the border box — which is what CSS says they resolve against.
+bool apply_transform(cairo_t* cr, const Box* box) {
+    std::string t = lowered(trimmed(box->style.transform));
+    if (t.empty() || t == "none") return false;
+
+    // transform-origin: "50% 50%", "0 0", "center top", "left 20px".
+    double ox = box->width / 2.0, oy = box->height / 2.0;
+    {
+        std::vector<std::string> toks;
+        std::string cur;
+        for (char c : box->style.transform_origin) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) toks.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!cur.empty()) toks.push_back(cur);
+        auto axis = [](const std::string& s, double size, bool vertical) -> double {
+            const std::string v = lowered(s);
+            if (v == "center") return size / 2.0;
+            if (v == "left" || v == "top") return 0.0;
+            if (v == "right" || v == "bottom") return size;
+            if (!v.empty() && v.back() == '%') return size * std::atof(v.c_str()) / 100.0;
+            return css_px(v, vertical ? size / 2.0 : size / 2.0);
+        };
+        if (!toks.empty()) ox = axis(toks[0], box->width, false);
+        if (toks.size() > 1) oy = axis(toks[1], box->height, true);
+        else if (toks.size() == 1 && (lowered(toks[0]) == "top" || lowered(toks[0]) == "bottom"))
+            ox = box->width / 2.0;  // single vertical keyword: x stays centred
+    }
+
+    cairo_save(cr);
+    cairo_translate(cr, box->x + ox, box->y + oy);
+
+    size_t at = 0;
+    while ((at = t.find('(', at)) != std::string::npos) {
+        size_t fn_start = at;
+        while (fn_start > 0 && (std::isalpha(static_cast<unsigned char>(t[fn_start - 1])) ||
+                                t[fn_start - 1] == '-'))
+            --fn_start;
+        const std::string fn = t.substr(fn_start, at - fn_start);
+        const size_t close = t.find(')', at);
+        if (close == std::string::npos) break;
+        const std::string body = t.substr(at + 1, close - at - 1);
+        std::vector<std::string> args;
+        {
+            std::string cur;
+            for (char c : body) {
+                if (c == ',' || std::isspace(static_cast<unsigned char>(c))) {
+                    if (!cur.empty()) args.push_back(cur);
+                    cur.clear();
+                    continue;
+                }
+                cur.push_back(c);
+            }
+            if (!cur.empty()) args.push_back(cur);
+        }
+        auto len = [&](const std::string& v, double basis) {
+            if (!v.empty() && v.back() == '%') return basis * std::atof(v.c_str()) / 100.0;
+            return static_cast<double>(css_px(v, 0));
+        };
+        auto scalar = [](const std::string& v) { return std::atof(v.c_str()); };
+        if (fn == "translate" && !args.empty()) {
+            cairo_translate(cr, len(args[0], box->width), args.size() > 1 ? len(args[1], box->height) : 0.0);
+        } else if (fn == "translatex" && !args.empty()) {
+            cairo_translate(cr, len(args[0], box->width), 0);
+        } else if (fn == "translatey" && !args.empty()) {
+            cairo_translate(cr, 0, len(args[0], box->height));
+        } else if (fn == "scale" && !args.empty()) {
+            const double sx = scalar(args[0]);
+            cairo_scale(cr, sx, args.size() > 1 ? scalar(args[1]) : sx);
+        } else if (fn == "scalex" && !args.empty()) {
+            cairo_scale(cr, scalar(args[0]), 1);
+        } else if (fn == "scaley" && !args.empty()) {
+            cairo_scale(cr, 1, scalar(args[0]));
+        } else if (fn == "rotate" && !args.empty()) {
+            double deg = std::atof(args[0].c_str());
+            if (args[0].find("turn") != std::string::npos) deg *= 360.0;
+            else if (args[0].find("grad") != std::string::npos) deg *= 0.9;
+            else if (args[0].find("rad") != std::string::npos) deg *= 180.0 / M_PI;
+            cairo_rotate(cr, deg * M_PI / 180.0);
+        } else if (fn == "matrix" && args.size() >= 6) {
+            cairo_matrix_t m;
+            cairo_matrix_init(&m, scalar(args[0]), scalar(args[1]), scalar(args[2]),
+                              scalar(args[3]), scalar(args[4]), scalar(args[5]));
+            cairo_transform(cr, &m);
+        }
+        at = close + 1;
+    }
+    cairo_translate(cr, -(box->x + ox), -(box->y + oy));
+    return true;
+}
+
+// One outer box-shadow layer: "x y blur spread colour". Painted as a stack of
+// rounded rects with a quadratic alpha ramp, which reads as a soft edge at
+// screenshot scale without a full gaussian pass.
+void paint_box_shadow(cairo_t* cr, const Box* box, double radius) {
+    const std::string raw = lowered(box->style.box_shadow);
+    if (raw.find("inset") != std::string::npos) return;
+    // Split the layer list on top-level commas and paint the last one first.
+    std::vector<std::string> layers;
+    {
+        std::string cur;
+        int depth = 0;
+        for (char c : raw) {
+            if (c == '(') ++depth;
+            if (c == ')') --depth;
+            if (c == ',' && depth == 0) {
+                layers.push_back(trimmed(cur));
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!trimmed(cur).empty()) layers.push_back(trimmed(cur));
+    }
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+        std::vector<std::string> toks;
+        {
+            std::string cur;
+            int depth = 0;
+            for (char c : *it) {
+                if (c == '(') ++depth;
+                if (c == ')') --depth;
+                if (std::isspace(static_cast<unsigned char>(c)) && depth == 0) {
+                    if (!cur.empty()) toks.push_back(cur);
+                    cur.clear();
+                    continue;
+                }
+                cur.push_back(c);
+            }
+            if (!cur.empty()) toks.push_back(cur);
+        }
+        std::vector<double> nums;
+        Rgb colour{0, 0, 0, 0.25, true};
+        for (const std::string& tok : toks) {
+            const size_t lp = tok.find('(');
+            const std::string head = lp == std::string::npos ? tok : tok.substr(0, lp);
+            if (head.rfind("rgb", 0) == 0 || head.rfind("hsl", 0) == 0 ||
+                head.rfind("color", 0) == 0 || head.rfind("oklch", 0) == 0 ||
+                head.rfind("oklab", 0) == 0 || head.rfind("var", 0) == 0 ||
+                parse_color(tok).ok) {
+                const Rgb c = parse_color(tok);
+                if (c.ok) colour = c;
+                continue;
+            }
+            if (tok == "inset") continue;
+            const double v = tok.back() == '%' ? std::atof(tok.c_str()) * 0.0 : css_px(tok, 0);
+            if (tok.back() == '%') continue;
+            nums.push_back(v);
+        }
+        if (nums.size() < 2) continue;
+        const double dx = nums[0], dy = nums[1];
+        const double blur = nums.size() > 2 ? nums[2] : 0.0;
+        const double spread = nums.size() > 3 ? nums[3] : 0.0;
+        const double bx = box->x + dx - spread, by = box->y + dy - spread;
+        const double bw = box->width + 2 * spread, bh = box->height + 2 * spread;
+        if (bw <= 0 || bh <= 0) continue;
+        const double r = std::max(0.0, radius + spread);
+        if (blur <= 0.5) {
+            cairo_save(cr);
+            set_source_color(cr, colour);
+            rounded_rect(cr, bx, by, bw, bh, r);
+            cairo_fill(cr);
+            cairo_restore(cr);
+            continue;
+        }
+        const int steps = std::max(3, std::min(14, static_cast<int>(blur / 2)));
+        for (int i = 0; i < steps; ++i) {
+            const double t = static_cast<double>(i) / (steps - 1);  // 0 = outer
+            const double grow = blur * (1.0 - t);
+            const double a = colour.a * (1.0 - t) * (1.0 - t) / steps * 2.0;
+            if (a <= 0.001) continue;
+            cairo_save(cr);
+            cairo_set_source_rgba(cr, colour.r, colour.g, colour.b, std::min(1.0, a));
+            rounded_rect(cr, bx - grow, by - grow, bw + 2 * grow, bh + 2 * grow,
+                         std::max(0.0, r + grow));
+            cairo_fill(cr);
+            cairo_restore(cr);
+        }
+    }
+}
+
+// ---- clip-path -----------------------------------------------------------
+// inset() / circle() / ellipse() / polygon(), in that order of usefulness.
+// Percentages resolve against the border box. `path()` and url() are skipped.
+bool apply_clip_path(cairo_t* cr, const Box* box) {
+    const std::string cp = lowered(trimmed(box->style.clip_path));
+    if (cp.empty() || cp == "none") return false;
+    const double x = box->x, y = box->y, w = box->width, h = box->height;
+    if (w <= 0 || h <= 0) return false;
+    auto len = [](const std::string& v, double basis) {
+        if (!v.empty() && v.back() == '%') return basis * std::atof(v.c_str()) / 100.0;
+        return static_cast<double>(css_px(v, 0));
+    };
+    cairo_new_path(cr);
+    if (cp.rfind("inset(", 0) == 0) {
+        const size_t close = cp.rfind(')');
+        std::string body = cp.substr(6, close == std::string::npos ? std::string::npos : close - 6);
+        const size_t round_at = body.find("round");
+        if (round_at != std::string::npos) body = body.substr(0, round_at);
+        std::vector<std::string> v;
+        {
+            std::string cur;
+            for (char c : body) {
+                if (std::isspace(static_cast<unsigned char>(c))) {
+                    if (!cur.empty()) v.push_back(cur);
+                    cur.clear();
+                    continue;
+                }
+                cur.push_back(c);
+            }
+            if (!cur.empty()) v.push_back(cur);
+        }
+        if (v.empty()) return false;
+        const double top = len(v[0], h);
+        const double right = len(v.size() > 1 ? v[1] : v[0], w);
+        const double bottom = len(v.size() > 2 ? v[2] : v[0], h);
+        const double left = len(v.size() > 3 ? v[3] : (v.size() > 1 ? v[1] : v[0]), w);
+        cairo_rectangle(cr, x + left, y + top, std::max(0.0, w - left - right),
+                        std::max(0.0, h - top - bottom));
+    } else if (cp.rfind("circle(", 0) == 0) {
+        const size_t close = cp.rfind(')');
+        std::string body = cp.substr(7, close == std::string::npos ? std::string::npos : close - 7);
+        const size_t at = body.find(" at ");
+        double cx = x + w / 2, cy = y + h / 2, r = std::min(w, h) / 2;
+        if (at != std::string::npos) {
+            double fx = 0.5, fy = 0.5;
+            parse_position(trimmed(body.substr(at + 4)), w, h, fx, fy);
+            cx = x + fx * w;
+            cy = y + fy * h;
+            body = body.substr(0, at);
+        }
+        if (!trimmed(body).empty()) r = len(trimmed(body), std::max(w, h));
+        cairo_arc(cr, cx, cy, std::max(0.5, r), 0, 2 * M_PI);
+    } else if (cp.rfind("ellipse(", 0) == 0) {
+        const size_t close = cp.rfind(')');
+        std::string body = cp.substr(8, close == std::string::npos ? std::string::npos : close - 8);
+        const size_t at = body.find(" at ");
+        double fx = 0.5, fy = 0.5;
+        if (at != std::string::npos) {
+            parse_position(trimmed(body.substr(at + 4)), w, h, fx, fy);
+            body = body.substr(0, at);
+        }
+        std::vector<std::string> v;
+        {
+            std::string cur;
+            for (char c : body) {
+                if (std::isspace(static_cast<unsigned char>(c))) {
+                    if (!cur.empty()) v.push_back(cur);
+                    cur.clear();
+                    continue;
+                }
+                cur.push_back(c);
+            }
+            if (!cur.empty()) v.push_back(cur);
+        }
+        const double rx = v.empty() ? w / 2 : len(v[0], w);
+        const double ry = v.size() > 1 ? len(v[1], h) : rx;
+        cairo_save(cr);
+        cairo_translate(cr, x + fx * w, y + fy * h);
+        cairo_scale(cr, std::max(0.5, rx), std::max(0.5, ry));
+        cairo_arc(cr, 0, 0, 1, 0, 2 * M_PI);
+        cairo_restore(cr);
+    } else if (cp.rfind("polygon(", 0) == 0) {
+        const size_t close = cp.rfind(')');
+        std::string body = cp.substr(8, close == std::string::npos ? std::string::npos : close - 8);
+        bool first = true;
+        std::string cur;
+        auto point = [&](const std::string& pair) {
+            size_t sp = pair.find_first_of(" \t");
+            if (sp == std::string::npos) return;
+            const double px = len(trimmed(pair.substr(0, sp)), w);
+            const double py = len(trimmed(pair.substr(sp + 1)), h);
+            if (first) {
+                cairo_move_to(cr, x + px, y + py);
+                first = false;
+            } else {
+                cairo_line_to(cr, x + px, y + py);
+            }
+        };
+        int depth = 0;
+        for (size_t i = 0; i <= body.size(); ++i) {
+            const char c = i < body.size() ? body[i] : ',';
+            if (c == '(') ++depth;
+            if (c == ')') --depth;
+            if (c == ',' && depth == 0) {
+                if (!trimmed(cur).empty()) point(trimmed(cur));
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        cairo_close_path(cr);
+        if (first) return false;
+    } else {
+        return false;
+    }
+    cairo_clip(cr);
+    return true;
+}
+
 void paint_box(cairo_t* cr, const Box* box) {
     if (!box) return;
 
@@ -867,7 +1226,21 @@ void paint_box(cairo_t* cr, const Box* box) {
     cairo_save(cr);
     if (grouped) cairo_push_group(cr);
 
+    // `transform` wraps the element *and* its subtree. Applied around
+    // transform-origin in page coordinates; cairo post-multiplies the CTM, so a
+    // sequence of translate/scale/rotate ops reproduces CSS's left-to-right
+    // function list.
+    const bool transformed = apply_transform(cr, box);
+    // clip-path clips the element's whole painting, background and shadow
+    // included, so it goes on before any of it is drawn.
+    apply_clip_path(cr, box);
+
     const double radius = corner_radius(box);
+
+    // box-shadow paints behind the box: outer shadows only (inset ones are
+    // rare and would need the box's own fill as a mask).
+    if (!box->style.box_shadow.empty() && lowered(box->style.box_shadow) != "none")
+        paint_box_shadow(cr, box, radius);
 
     if (!box->background.empty() || !box->background_image.empty() || radius > 0.5) {
         // An empty background is transparent, NOT the element's text colour:
@@ -934,17 +1307,31 @@ void paint_box(cairo_t* cr, const Box* box) {
     // `overflow: hidden|clip|scroll|auto` clips the box's content to its
     // padding box. Bootstrap's `.visually-hidden` is a 1px box with
     // `overflow:hidden`; without clipping its label ("Toggle theme") painted
-    // across the navbar.
-    const std::string ov = lowered(box->style.overflow);
-    const bool clips = ov.find("hidden") != std::string::npos || ov.find("clip") != std::string::npos ||
-                       ov.find("scroll") != std::string::npos || ov.find("auto") != std::string::npos;
+    // across the navbar. `overflow-x`/`overflow-y` clip one axis only, which is
+    // how a text row gets a scrollbar without losing its vertical overflow.
+    const std::string ovx = lowered(box->style.overflow_x);
+    const std::string ovy = lowered(box->style.overflow_y);
+    auto clips_axis = [](const std::string& v) {
+        return v.find("hidden") != std::string::npos || v.find("clip") != std::string::npos ||
+               v.find("scroll") != std::string::npos || v.find("auto") != std::string::npos;
+    };
+    const bool clip_x = clips_axis(ovx);
+    const bool clip_y = clips_axis(ovy);
+    const bool clips = clip_x || clip_y;
     if (clips && box->width > 0 && box->height > 0) {
         cairo_save(cr);
-        cairo_rectangle(cr, box->x + box->border_left, box->y + box->border_top,
-                        box->width - 2 * box->border_width, box->height - 2 * box->border_width);
+        const double cx0 = box->x + box->border_left, cy0 = box->y + box->border_top;
+        const double cw = std::max(0.0, static_cast<double>(box->width - 2 * box->border_width));
+        const double chh = std::max(0.0, static_cast<double>(box->height - 2 * box->border_width));
+        if (clip_x && clip_y) {
+            cairo_rectangle(cr, cx0, cy0, cw, chh);
+        } else if (clip_x) {
+            cairo_rectangle(cr, cx0, -1e6, cw, 2e6);
+        } else {
+            cairo_rectangle(cr, -1e6, cy0, 2e6, chh);
+        }
         cairo_clip(cr);
     }
-
     if (!box->image_url.empty()) paint_image(cr, box);
     if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") paint_svg(cr, box);
     for (const TextBox& tb : box->textboxes) draw_text(cr, tb);
@@ -975,8 +1362,32 @@ void paint_box(cairo_t* cr, const Box* box) {
         }
     }
 
-    for (const Box* child : box->children) paint_box(cr, child);
+    // Stacking order. A positioned box with a z-index paints above/below its
+    // siblings by that number instead of by document order; that is what puts
+    // dropdowns and modals on top and keeps decorative negative-z layers
+    // behind the text. Equal z-values keep document order.
+    auto z_of = [](const Box* c) {
+        if (c->style.position == "static" || c->style.position.empty()) return 0;
+        return c->z_index;
+    };
+    std::vector<const Box*> negative, positive;
+    for (const Box* child : box->children) {
+        const int z = z_of(child);
+        if (z < 0) negative.push_back(child);
+        else if (z > 0) positive.push_back(child);
+    }
+    auto by_z = [&](const Box* a, const Box* b) { return z_of(a) < z_of(b); };
+    std::stable_sort(negative.begin(), negative.end(), by_z);
+    std::stable_sort(positive.begin(), positive.end(), by_z);
+
+    for (const Box* child : negative) paint_box(cr, child);
+    for (const Box* child : box->children)
+        if (z_of(child) == 0) paint_box(cr, child);
+    for (const Box* child : positive) paint_box(cr, child);
     if (clips && box->width > 0 && box->height > 0) cairo_restore(cr);
+    // apply_transform() saved the CTM around its translate/rotate/scale ops;
+    // leaving it open leaked the transform into every later sibling.
+    if (transformed) cairo_restore(cr);
 
     if (grouped) {
         cairo_pop_group_to_source(cr);

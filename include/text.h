@@ -36,6 +36,11 @@ Font* load_font(const std::string& path, float size_px);
 const char* font_path_for_family(const std::string& family, bool bold);
 Font* load_font_for(const std::string& family, float size_px, bool bold);
 
+// Registers a webfont face from @font-face: `family` is matched before the
+// generic mapping in font_path_for_family(). The file must be a local path the
+// loader has already downloaded.
+void register_font_face(const std::string& family, const std::string& path, bool bold);
+
 // `normal` line-height contribution as a multiple of font-size, from the face's
 // ascent/descent/line-gap the way browsers compute it.
 float normal_line_height_ratio(const std::string& family, bool bold);
