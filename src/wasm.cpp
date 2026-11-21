@@ -173,9 +173,14 @@ bool WasmInstance::call(const char* name, const std::vector<uint32_t>& args, uin
         err = std::string("no export '") + name + "'";
         return false;
     }
-    // 1 MB of wasm operand stack: QuickJS's runtime setup and parser recurse
-    // deeply, and an undersized stack surfaces as a bare "unreachable" trap.
-    auto* exec_env = wasm_runtime_create_exec_env(inst, 1024 * 1024);
+    // The exec-env stack is the operand stack the guest actually runs on, and it
+    // is independent of the instance stack passed to wasm_runtime_instantiate.
+    // 1 MB was too small for a 163 KB minified ES module; WAMR reports
+    // "wasm operand stack overflow" when it runs out, no matter how large the
+    // instantiate-time stack is, so raise it here. (The overflow that first
+    // surfaced this was really an infinite loop in the shim — fix the loop, then
+    // give the module honest headroom.)
+    auto* exec_env = wasm_runtime_create_exec_env(inst, 8 * 1024 * 1024);
     if (!exec_env) {
         err = "cannot create exec env";
         return false;
@@ -261,7 +266,7 @@ bool WasmInstance::run_wasi(const std::string& export_name, const std::vector<st
     dup2(pipefd[1], 2);
     close(pipefd[1]);
 
-    auto* exec_env = wasm_runtime_create_exec_env(inst, 256 * 1024);
+    auto* exec_env = wasm_runtime_create_exec_env(inst, 8 * 1024 * 1024);
     bool ok = false;
     if (!exec_env) {
         err = "cannot create exec env";

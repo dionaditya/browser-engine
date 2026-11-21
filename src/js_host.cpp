@@ -298,6 +298,17 @@ void nat_set_attr(wasm_exec_env_t, int32_t h, char* key, char* val) {
     }
 }
 
+void nat_remove_attr(wasm_exec_env_t, int32_t h, char* key) {
+    Node* n = node_for(h);
+    if (!n || !key) return;
+    for (auto it = n->attrs.begin(); it != n->attrs.end(); ++it) {
+        if (it->first == key) {
+            n->attrs.erase(it);
+            break;
+        }
+    }
+}
+
 int32_t nat_get_text(wasm_exec_env_t, int32_t h, char* buf, int32_t max) {
     Node* n = node_for(h);
     return copy_out(n ? text_of(n) : std::string(), buf, max);
@@ -429,6 +440,7 @@ NativeSymbol kSymbols[] = {
     {"nw_has_attr", reinterpret_cast<void*>(nat_has_attr), "(i$)i", nullptr},
     {"nw_attr", reinterpret_cast<void*>(nat_get_attr), "(i$*~)i", nullptr},
     {"nw_attr_set", reinterpret_cast<void*>(nat_set_attr), "(i$$)", nullptr},
+    {"nw_attr_remove", reinterpret_cast<void*>(nat_remove_attr), "(i$)", nullptr},
     {"nw_text", reinterpret_cast<void*>(nat_get_text), "(i*~)i", nullptr},
     {"nw_text_set", reinterpret_cast<void*>(nat_set_text), "(i$)", nullptr},
     {"nw_html_set", reinterpret_cast<void*>(nat_set_html), "(i$)", nullptr},

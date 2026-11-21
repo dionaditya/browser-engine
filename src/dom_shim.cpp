@@ -113,6 +113,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
   var ElementProto = {};
   function makeElement(h) {
     if (h === null || h === undefined) return null;
+    // Handle 0 means "no node" — the natives return it for a miss. It used to
+    // fall through to the document wrapper, so getElementById(nonexistent)
+    // returned a truthy object: Pagefind's unique-id generator loops
+    // `do { id += rand() } while (getElementById(id))` and spun forever.
+    if (!h) return null;
     var tag = '';
     try { tag = __nw_tag(h); } catch (e) { return null; }
     if (!tag || tag === '#document') return document;
@@ -205,7 +210,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
     },
     setAttribute: function (k, v) { __nw_attr_set(this.__h, String(k), String(v)); },
     hasAttribute: function (k) { return !!__nw_has_attr(this.__h, String(k)); },
-    removeAttribute: function (k) { __nw_attr_set(this.__h, String(k), ''); },
+    removeAttribute: function (k) { __nw_attr_remove(this.__h, String(k)); },
     toggleAttribute: function (k, force) {
       var has = this.hasAttribute(k);
       var on = force === undefined ? !has : !!force;
@@ -335,8 +340,23 @@ const char* const kDomShim = R"NW_SHIM((function () {
   });
 
 
-  Object.keys(shared).forEach(function (k) {
+  // getOwnPropertyNames, not keys: the reflected-property accessors above are
+  // defined with Object.defineProperty (non-enumerable), so Object.keys skipped
+  // them and `el.hidden = false` quietly set a plain JS property while the
+  // attribute — and therefore `[hidden]{display:none}` — stayed put.
+  // Object.keys misses accessors installed with defineProperty (they are
+  // non-enumerable), so `el.hidden = false` used to set a plain JS property and
+  // leave the attribute in place. Copy the enumerable methods plus the boolean
+  // reflected properties explicitly — copying every accessor made the wasm heap
+  // explode on real pages.
+  var methodKeys = Object.keys(shared);
+  ['hidden', 'disabled', 'checked', 'required', 'readOnly', 'multiple', 'selected',
+   'open', 'autofocus', 'defer', 'async'].forEach(function (k) {
+    if (methodKeys.indexOf(k) < 0) methodKeys.push(k);
+  });
+  methodKeys.forEach(function (k) {
     var d = Object.getOwnPropertyDescriptor(shared, k);
+    if (!d) return;
     try { Object.defineProperty(ElementProto, k, d); } catch (e) {}
   });
   globalThis.Element = function Element() {};
