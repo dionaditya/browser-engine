@@ -290,8 +290,15 @@ bool eval_feature(const MediaFeature& f, const MediaEnv& env) {
     else if (name == "min-height") return env.height >= feature_px(value);
     else if (name == "max-height") return env.height <= feature_px(value);
     else if (name == "orientation") return value == "landscape" ? env.width >= env.height : env.width < env.height;
-    else if (name == "prefers-color-scheme") return value == "light" || value == "no-preference";
-    else if (name == "prefers-reduced-motion") return value == "reduce" || value == "no-preference";
+    else if (name == "prefers-color-scheme") return value == "light";
+    // We emulate a normal-motion, fine-pointer desktop: `reduce` and `dark` must
+    // NOT match, or a framework's reduced-motion block (which came later in the
+    // sheet and therefore wins) overrides the animated one — that is what made
+    // Bootstrap 6's `::backdrop` transparent, so the search modal had no overlay.
+    else if (name == "prefers-reduced-motion") return value == "no-preference";
+    else if (name == "prefers-contrast") return value == "no-preference";
+    else if (name == "prefers-reduced-transparency") return value == "no-preference";
+    else if (name == "prefers-reduced-data") return value == "no-preference";
     else if (name == "hover" || name == "any-hover") return value == "hover";
     else if (name == "pointer" || name == "any-pointer") return value == "fine";
     else if (name == "color") return true;

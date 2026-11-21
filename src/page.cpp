@@ -127,7 +127,21 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "nordwind/0.1 (+https://example.invalid)");
+    // The UA decides which document a site serves. With `nordwind/0.1` Google
+    // answered with a stripped 90 KB variant whose stylesheet URL returns an empty
+    // 200 — no CSS to lay out, which reads as "the CSS engine is broken". A
+    // browser-shaped UA gets the 215 KB document and live CSS (2.8 KB+ per sheet).
+    // NW_UA overrides it for tests that need the honest string.
+    const char* ua = std::getenv("NW_UA");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                     ua ? ua
+                        : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Accept: text/html,application/xhtml+xml,"
+                                         "application/xml;q=0.9,text/css,*/*;q=0.8");
+    headers = curl_slist_append(headers, "Accept-Language: en-US,en;q=0.9");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
@@ -158,6 +172,7 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
     const CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK) {

@@ -311,7 +311,15 @@ void parse_rules(Ctx& ctx, size_t begin, size_t end, Pre pre) {
                 Pre inner = pre;
                 inner.container = pre.container.empty() ? prelude : pre.container + " and " + prelude;
                 parse_rules(ctx, brace + 1, body_end, inner);
-            } else if (name == "scope" || name == "starting-style") {
+            } else if (name == "starting-style") {
+                // `@starting-style` describes the state *before* a transition
+                // starts; a still frame is the end state, so its declarations must
+                // not enter the cascade. Bootstrap 6 hides its dialog backdrop with
+                // `@starting-style{.dialog::backdrop{background-color:#0000}}`, and
+                // treating that as a normal rule blanked the modal's overlay.
+                i = (close == std::string::npos ? end : close) + 1;
+                continue;
+            } else if (name == "scope") {
                 parse_rules(ctx, brace + 1, body_end, pre);
             } else if (name == "font-face") {
                 Rule tmp;

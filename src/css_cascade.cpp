@@ -1,4 +1,5 @@
 #include "css.h"
+#include "js.h"
 #include "dom.h"
 #include "js.h"
 
@@ -408,7 +409,8 @@ bool match_pseudo(const Node* n, const Pseudo& p) {
     // pseudo-classes; without this they matched nothing, so Carbon's
     // `...-wrap-bg:after{backdrop-filter:blur(8px)}` never reached the element
     // and the photo-backed ad card stayed a hard, unreadable photo.
-    if (name == "before" || name == "after" || name == "first-line" || name == "first-letter")
+    if (name == "before" || name == "after" || name == "first-line" || name == "first-letter" ||
+        name == "backdrop")
         return true;
     if (name == "root") return n->parent == nullptr || n->parent->type != NodeType::Element;
     if (name == "host" || name == "host-context") return true;
@@ -1723,8 +1725,12 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
             pseudo_matched.push_back(cand);
             pseudo_names.push_back(pseudo);
             // A generated box paints its own background; without one the paint
-            // properties still ride on the element.
-            if (!generating && pseudo_paint_prop(d.name)) matched.push_back(cand);
+            // properties still ride on the element. `::backdrop` is the exception:
+            // its background belongs to the backdrop layer only, and letting it
+            // through made the dialog itself transparent (Bootstrap 6's
+            // `::backdrop{background-color:#0000}` blanked the whole modal).
+            if (!generating && pseudo != "backdrop" && pseudo_paint_prop(d.name))
+                matched.push_back(cand);
         }
     }
     // Cascade order: !important, then layer (unlayered last = highest), then
@@ -2143,6 +2149,27 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
     if (dirty.empty()) {
         // No mutation was recorded: the caller changed something else (hover,
         // focus, a viewport change), which can match any node in the document.
+        // But when none of those actually changed either, re-cascading is pure
+        // waste: on getbootstrap.com a document-wide pass is 2.7-3.7 *seconds*,
+        // and a click that opened a dialog paid it twice (once for the recorded
+        // mutation, once for this empty call) — the frame the user was waiting
+        // for arrived ~3.4s after the press, which reads as a dead button. The
+        // inputs that legitimately need a re-cascade here are the pointer state,
+        // NW_STATE's forced states and the viewport width; anything else marks
+        // its nodes dirty.
+        static const Node* last_hover = nullptr;
+        static std::string last_forced;
+        static float last_width = -1;
+        static const Node* last_doc = nullptr;
+        const char* forced_env = std::getenv("NW_STATE");
+        const std::string forced = forced_env ? forced_env : "";
+        if (doc == last_doc && hover_node_for_cascade() == last_hover &&
+            forced == last_forced && std::fabs(viewport_width - last_width) < 0.01f)
+            return;
+        last_hover = hover_node_for_cascade();
+        last_forced = forced;
+        last_width = viewport_width;
+        last_doc = doc;
         full("nothing recorded");
         return;
     }
@@ -2305,7 +2332,17 @@ ComputedStyle style_of(const Node* n) {
 }
 
 // Synthetic pointer state (public: the CLI hit-tests and sets it).
-void set_hover_node(const Node* n) { g_hover_node = n; }
+void set_hover_node(const Node* n) {
+    // A hover change can only restyle the new/old hovered element and their
+    // subtrees (`.btn:hover`, `.card:hover .title`), so record those as dirty and
+    // let the incremental cascade walk two subtrees instead of the document. The
+    // full document pass this replaces costs 2.7-3.7s on getbootstrap.com, which
+    // is why a mousemove over a hover-styled page felt frozen.
+    const Node* old = g_hover_node;
+    g_hover_node = n;
+    if (old && old != n) mark_node_dirty(const_cast<Node*>(old));
+    if (n) mark_node_dirty(const_cast<Node*>(n));
+}
 const Node* hover_node() { return g_hover_node; }
 
 }  // namespace nordwind
