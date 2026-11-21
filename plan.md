@@ -8,10 +8,10 @@ JS-driven pages lay out correctly after mutation.
 
 | Metric | Value |
 |---|---|
-| Fidelity vs Chromium, 1280x1200 | **53.2 / 100** (`tools/fidelity.py`) |
+| Fidelity vs Chromium, 1280x1200 | **61.3 / 100** (`tools/fidelity.py`) |
 | Page height | 1420 px vs Chromium's 1425 (0.35%) |
-| Text bands matching ±4 px y / ±8 px x | 1 / 11 (the type scale pushes the hero bands out) |
-| Fixture regression suite | 5 / 5 at 100.0 against blessed baselines |
+| Text bands matching ±4 px y / ±8 px x | 3 / 11 (the 6 px-shorter navbar and the un-reserved scrollbar shift them) |
+| Fixture regression suite | 6 / 6 at 100.0 against blessed baselines |
 | CTest | 6 / 6 green (`html css layout shaping paint js`) |
 | Source size | ~10.4k lines of `src/` C++ |
 
@@ -48,12 +48,12 @@ Implemented (verified in source):
 
 Still wrong, in the order it hurts the gate:
 
-1. **`text-balance` is not implemented** and the hero type scale is off: the h1
-   balances onto different lines and the lead paragraph is set in a narrower
-   measure than Chromium's. This is the single biggest remaining score item and
-   the reason band match stays at 1/11.
-2. **Navbar is 59 px tall vs Chromium's 65** (missing the 1 px keyline plus a 5 px
+1. **Navbar is 59 px tall vs Chromium's 65** (missing the 1 px keyline plus a 5 px
    content difference), which shifts every band by ~6 px.
+2. **The scrollbar is not reserved**: Chromium lays the 1280-wide viewport out at
+   1265, so horizontally centred content sits ~7 px off. `text-balance` is in and
+   the hero heading breaks onto the same two lines, so the type scale is no longer
+   the band-gate blocker.
 3. **`MutationObserver` is still a no-op** and nothing re-lays out on its own
    after the script drain finishes; geometry reads force a layout, but a widget
    that waits for its own insertion callback never sees one.
@@ -70,13 +70,12 @@ Still wrong, in the order it hurts the gate:
 
 ---
 
-## 1. Next: typography and the navbar (closes the band gate)
+## 1. Next: the navbar and the scrollbar (closes the band gate)
 
-1.1 `text-balance` / `text-wrap: balance` for block containers: greedy line
-breaking, then a balance pass that minimises the width of the last line by
-redistributing words across lines (bounded to ≤4 lines, like Chromium).
-1.2 Verify heading/lead font sizes and measures against Chromium's computed
-styles at 1280x1200 (`gt.py`-style probe), not against the published scale.
+1.1 ~~`text-balance` / `text-wrap: balance`~~ — done (minimax line balance plus a
+DP that measures each word once); the hero h1 is 48 px on two lines like Chromium's.
+1.2 Keep verifying heading/lead sizes against Chromium's computed styles at
+1280x1200 (`gt.py`-style probe), not against the published scale.
 1.3 Navbar: fix the 6 px height (keyline border + line box height in `.nav-link`)
 so every band below it shifts down into place.
 1.4 Re-run the loop in §8 after each of the three; expect band match to jump.
@@ -124,7 +123,7 @@ read-docs btn   x=818  y=613    w=165 h=46      footer         y=1188 h=237
 ## 5. Non-goals
 
 - No scrolling / fixed-position viewport simulation until a scroll model exists.
-- No iframe engine; ad slots stay empty.
+- No iframe *script* execution; framed documents render, ad slots stay empty.
 - No animation timeline (keyframes are sampled at a fixed time).
 - No workers, service workers, or native JS execution — scripts stay in wasm.
 - Table layout beyond the block approximation; pages that depend on real table

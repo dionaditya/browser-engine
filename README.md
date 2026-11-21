@@ -31,6 +31,13 @@ post-processing:
 
 ![JS demo](docs/screenshots/js-demo.png)
 
+Frameworks sit on the same DOM shim. `samples/react.html` loads React 18's UMD
+builds, mounts into `#root`, and this is the render after a click was dispatched
+into the canvas at the button's coordinates (`--click 55,72`) — React's handler
+ran, updated state, and the list grew by the item it appended:
+
+![React 18 demo](docs/screenshots/react.png)
+
 ## What works
 
 | Area | State |
@@ -44,13 +51,18 @@ post-processing:
 | Text | HarfBuzz shaping + FreeType rasterisation, fontconfig family matching, bold/italic and generic-family fallbacks, `@font-face` webfonts |
 | Paint | Backgrounds (solid, gradients, `url()` layers), borders, border-radius, box-shadow, `clip-path`, `transform`, stacking contexts, text decoration, `overflow` clipping, `backdrop-filter: blur()` (emulated in place), cairo rasterisation, PNG via stb_image_write |
 | JS | Page scripts run in QuickJS built with wasi-sdk and executed by WAMR — scripts never touch native code. Classic and ES module scripts, DOM shim with `getElementById`, `querySelector(All)`, `textContent`, `innerHTML`, `style.setProperty`, `addEventListener`, reflected attributes, timers, observers; page modules as large as Bootstrap's Pagefind search run to completion |
+| Events | Capture → target → bubble propagation with `target`/`currentTarget`/`preventDefault`/`stopImmediatePropagation`; listeners keyed by node handle rather than wrapper identity; `box_at()` hit testing so `--click`/`--hover` land on the element the render actually put there; `:hover`/`:focus` follow the synthetic pointer and its ancestors; `alert`/`confirm`/`prompt` answer to `--dialogs`, `<dialog>` paints `::backdrop`, form controls render as widgets (checkbox/radio/range/colour/select/progress/meter) |
+| Frameworks | React 18 (UMD) mounts, re-renders on a dispatched click and runs its scheduler: node wrappers are cached per handle, DOM constructors exist with `Symbol.hasInstance`, `ownerDocument` is real. Document-level delegation — what React's root container and Bootstrap's widgets use — dispatches correctly |
 | Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
-Not implemented yet: no iframe rendering (third-party ad slots stay empty),
-`overflow: scroll` clips instead of scrolling (there is no scroll offset),
-CSS animations resolve to a fixed frame rather than running on a timeline,
-`:hover`/`:focus` states only appear when forced, and there are no workers or
-service workers.
+Not implemented yet: no scroll model — `overflow: scroll/auto` clips instead of
+scrolling and `position: sticky` behaves like `relative`, with `--scroll` shifting
+painted content only; `<iframe srcdoc|src>` documents render but their scripts do
+not run, so third-party ad slots stay empty; CSS animations resolve to a fixed frame
+rather than running on a timeline; `MutationObserver` is a no-op and nothing
+re-lays out on its own when a script mutates late (geometry reads force a layout);
+page `WebAssembly.instantiate` rejects; a Worker shim exists but runs in the page's
+own JS context, so there is no isolation, no threads and no service workers.
 
 ## Measuring fidelity instead of eyeballing it
 
@@ -65,32 +77,33 @@ which reports vertical band alignment, block-colour delta, ink ratio and a
 combined score. `tools/gt_boxes.py` extracts ground-truth geometry from
 Chromium via Playwright so layout trees can be diffed box by box, and
 `tools/run_fixtures.sh` renders the regression fixtures in `tests/fixtures/`
-against their blessed baselines (all five at 100.0, so any drop is a regression):
+against their blessed baselines (all six at 100.0, so any drop is a regression):
 
 ```
-flex-col: score=100.0 (baseline 100.0)
-flex-row: score=100.0 (baseline 100.0)
-float:    score=100.0 (baseline 100.0)
-inline:   score=100.0 (baseline 100.0)
-table:    score=100.0 (baseline 100.0)
+flex-col:     score=100.0 (baseline 100.0)
+flex-row:     score=100.0 (baseline 100.0)
+float:        score=100.0 (baseline 100.0)
+inline:       score=100.0 (baseline 100.0)
+table:        score=100.0 (baseline 100.0)
+text-balance: score=100.0 (baseline 100.0)
 ```
 
 Against Chromium at 1280x1200 the live pages currently score:
 
 ```
-getbootstrap.com   53.1   page height 1420 vs Chromium's 1425
+getbootstrap.com   61.3   page height 1420 vs Chromium's 1425
 en.wikipedia.org   35.4
-www.python.org     17.9
+www.python.org     17.7
 ```
 
 Bootstrap's docs homepage is the reference target and the one to look at first:
 navbar, grid hero, gradient band, SVG icons, buttons and footer land in the right
 places at the right size: the hero is centred in its `100vh` grid band, the
-navbar's right cluster is flush with the container edge, and the button shadows
-are the faint `oklch(from …)` stacks Bootstrap declares. What still costs points
-is the type scale — the hero heading balances onto different lines and the
-paragraph measure is narrower than Chromium's — plus a 6px-shorter navbar, which
-shifts every band below it.
+`text-balance` heading now breaks onto the same two lines as Chromium's, and the
+button shadows are the faint `oklch(from …)` stacks Bootstrap declares. What still
+costs points is the 6 px-shorter navbar, which shifts every band below it, and the
+scrollbar nordwind does not reserve (Chromium lays the 1280-wide viewport out at
+1265, so the centred hero sits 7 px further right here).
 
 ## Build
 
@@ -121,15 +134,22 @@ failing the build.
 ./build/nordwind https://getbootstrap.com/ -w 1280 --vh 1200 -o out/bs.png
 ./build/nordwind samples/layout-rich.html -w 1000 -o out/layout.png
 ./build/nordwind samples/js-demo.html -w 900            # prints js 3/3 scripts ran
+./build/nordwind samples/react.html -w 500 --click 55,72 -o out/react.png
 ```
 
 `--vh` sets the viewport height that `vh` units and `100vh` resolve against;
 match it to the Chromium capture you are scoring against (the reference render
 in `out/baseline/` is 1280x1200).
 
-Diagnostics:
+Interaction and diagnostics:
 
 ```
+--click x,y      # dispatch a click after the script drain, through hit testing
+--hover x,y      # synthetic pointer; :hover/:focus follow it and its ancestors
+--scroll y       # paint offset for a scrolled view
+--dialogs M      # what alert/confirm/prompt answer: accept | dismiss
+--state S        # force pseudo-classes for a screenshot: hover,focus,active
+--anim-time T    # freeze CSS animations at T seconds
 --dump-boxes     # layout tree: depth, tag/classes, display, x/y/w/h, margins, padding
 --dump-hidden    # nodes suppressed by display:none / visibility
 --run-wasm FILE  # execute a wasm/WASI binary directly

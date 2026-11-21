@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; background: #fff; font: 16px sans-serif; }
+  #root { padding: 16px; }
+  h2 { margin: 0 0 12px; font-size: 24px; }
+  button { padding: 8px 12px; font: 16px sans-serif; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+  <div id="root"></div>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script>
+    var e = React.createElement;
+    function App() {
+      var s = React.useState(0); var n = s[0], setN = s[1];
+      var items = React.useState(['alpha', 'beta']); var list = items[0], setList = items[1];
+      return e('div', null,
+        e('h2', null, 'React counter: ' + n),
+        e('button', { id: 'inc', onClick: function () { setN(n + 1); setList(list.concat(['item' + (n + 1)])); } }, 'Add'),
+        e('ul', null, list.map(function (t, i) { return e('li', { key: i }, t); }))
+      );
+    }
+    ReactDOM.createRoot(document.getElementById('root')).render(e(App));
+  </script>
+</body>
+</html>
