@@ -1603,7 +1603,8 @@ namespace {
 // live view server re-renders whenever the DOM or the scroll offset changed, and
 // a cached surface that is painted over twice would smear the previous frame.
 cairo_surface_t* render_surface(const Layout& layout, int width, int height,
-                                const std::string& background, float scroll_y) {
+                                const std::string& background, float scroll_y,
+                                float scale = 1.0f) {
     cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surface);
@@ -1618,6 +1619,9 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
         cairo_paint(cr);
     }
 
+    // Zoom is a device scale: layout happens at viewport/scale CSS pixels and
+    // the whole tree is painted through one CTM, exactly like a browser zoom.
+    if (scale != 1.0f) cairo_scale(cr, scale, scale);
     // Scroll offset: the page is painted at absolute coordinates, so scrolling
     // is a translation of everything except `position: fixed` (which is anchored
     // to the viewport and therefore already correct for the scrolled window).
@@ -1681,9 +1685,9 @@ cairo_status_t write_png_chunk(void* closure, const unsigned char* data, unsigne
 }  // namespace
 
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
-                  const std::string& background, float scroll_y) {
+                  const std::string& background, float scroll_y, float scale) {
     if (width < 1 || height < 1) return false;
-    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y);
+    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y, scale);
     if (!surface) return false;
     const cairo_status_t st = cairo_surface_write_to_png(surface, out_path.c_str());
     cairo_surface_destroy(surface);
@@ -1695,9 +1699,9 @@ bool paint_to_png(const Layout& layout, const std::string& out_path, int width, 
 }
 
 bool paint_to_png_buffer(const Layout& layout, std::string& out, int width, int height,
-                         const std::string& background, float scroll_y) {
+                         const std::string& background, float scroll_y, float scale) {
     if (width < 1 || height < 1) return false;
-    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y);
+    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y, scale);
     if (!surface) return false;
     out.clear();
     PngBuffer buf{&out};

@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
     std::string focus_sel, type_text;
     std::vector<std::string> key_specs;
     int serve_port = 0;
+    float zoom = 1.0f;   // device scale: layout at width/zoom, paint scaled
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -135,6 +136,12 @@ int main(int argc, char** argv) {
             page_time_ms = static_cast<float>(std::atof(argv[++i]));
         } else if (a == "--frames" && i + 1 < argc) {
             page_time_ms = 16.0f * static_cast<float>(std::atoi(argv[++i]));
+        } else if (a == "--zoom" && i + 1 < argc) {
+            // Browser-style zoom: the viewport stays `width` device px, the page
+            // is laid out at width/zoom CSS px and painted through one CTM.
+            zoom = static_cast<float>(std::atof(argv[++i]));
+            if (zoom < 0.2f) zoom = 0.2f;
+            if (zoom > 8.0f) zoom = 8.0f;
         } else if (a == "--serve" && i + 1 < argc) {
             // Live view: keep the page loaded, serve it over HTTP and accept the
             // viewer's input as synthetic events (the "real browser" mode).
@@ -213,9 +220,9 @@ int main(int argc, char** argv) {
     // Reserving can only make the page taller, so one correction pass converges.
     bool doc_scrollbar = false;
     auto build_layout = [&](bool reserve) {
-        const float lw = reserve ? std::max(1.0f, static_cast<float>(width) - 15.0f)
-                                 : static_cast<float>(width);
-        return compute_layout(doc.get(), lw, page.base_url);
+        float lw = static_cast<float>(width) / zoom;
+        if (reserve) lw -= 15.0f;
+        return compute_layout(doc.get(), std::max(1.0f, lw), page.base_url);
     };
     auto relayout = [&]() {
         auto l = build_layout(doc_scrollbar);
@@ -444,7 +451,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    const int height = static_cast<int>(std::ceil(layout->root->height));
+    const int height = static_cast<int>(std::ceil(layout->root->height * zoom));
     int lines = 0;
     size_t chars = 0;
     count_text(layout->root, lines, chars);
@@ -460,7 +467,7 @@ int main(int argc, char** argv) {
     const int paint_h = height > 0 ? std::min(height, max_height) : 1;
 
     const float paint_scroll = layout->root ? layout->root->scroll_y : scroll_y;
-    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll)) {
+    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll, zoom)) {
         std::fprintf(stderr, "nordwind: paint failed\n");
         return 1;
     }

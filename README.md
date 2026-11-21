@@ -61,6 +61,8 @@ ran, updated state, and the list grew by the item it appended:
 | Tasks | Mutations invalidate layout; `MutationObserver` delivers real records (childList, attributes, characterData, subtree) on the microtask queue; timers carry due times on a virtual clock and fire in order; `requestAnimationFrame` runs once per frame with that clock as its timestamp; effects land after the event and layout re-runs |
 | Input | Synthetic pointer (move/press/click) and keyboard: `keydown` → `keypress` → `input` → `keyup` per character, `key`/`code`/`keyCode`/`which`/modifier flags, focus + `focusin`/`blur`, Tab/Shift-Tab traversal, Enter/Space activating buttons and links, Escape closing modals, Backspace editing a field, `--type`/`--key`/`--focus` on the CLI and the same events over HTTP in live view |
 | Live view | `--serve PORT`: page loaded once, timers/rAF ticking on the clock, repaint on change, `/frame.png` + `/state` + `/event`; the viewer maps pointer coordinates back to page pixels, so clicking the image is a real click in the engine |
+| Scrolling | Scroll ports (`overflow-y: scroll|auto` + definite height) keep their content extent, reserve the classic 15px scrollbar and re-flow at the narrower width; the document reserves the same gutter when it overflows (a 1280 window lays out at 1265, like Chromium); `position: sticky` follows the offset of its scroll port or the document; scrollbars are painted; `scrollTop`/`scrollHeight`/`clientHeight`/`scrollTo` and `window.scrollY` are real |
+| Zoom | `--zoom 1.5` lays the page out at width/zoom CSS pixels and paints through one CTM — the same model a browser zoom uses, so text reflows instead of being scaled |
 | Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
 Not implemented yet: no scroll model — `overflow: scroll/auto` clips instead of
@@ -173,6 +175,7 @@ Interaction and diagnostics:
 --focus SEL      # focus the first match, so typed input has a target
 --type TEXT      # type TEXT into the focused field (one keystroke per character)
 --key NAME       # one named key: Enter, Tab, Escape, ArrowDown, ctrl+Enter (repeatable)
+--zoom F         # browser-style zoom: layout at width/F, paint at F
 --serve PORT     # live view: keep the page loaded and serve it over HTTP
 --time MS        # page time to run before the shot (timers, rAF, animation clock)
 --frames N       # same, counted in 16 ms frames (default: one)
