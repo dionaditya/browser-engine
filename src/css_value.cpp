@@ -446,7 +446,10 @@ bool supports_matches(const std::string& condition) {
     static const char* known[] = {"display", "grid", "flex", "gap", "color", "background",
                                   "border", "border-radius", "width", "height", "position",
                                   "transform", "transition", "opacity", "margin", "padding",
-                                  "font", "text", "box-shadow", "aspect-ratio", "inset"};
+                                  "font", "text", "box-shadow", "aspect-ratio", "inset",
+                                  "container", "clip-path", "object-fit", "animation",
+                                  "overflow", "isolation", "filter", "backdrop-filter",
+                                  "white-space", "counter-reset", "counter-increment"};
     for (std::string& t : terms) {
         std::string s = trim(t);
         if (s.empty()) continue;
