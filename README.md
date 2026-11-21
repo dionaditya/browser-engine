@@ -206,6 +206,18 @@ src/server.cpp                                live view: HTTP frame stream + inp
 tools/fidelity.py  gt_boxes.py                Chromium-scored regression harness
 ```
 
+## Session state
+
+The engine keeps nothing on disk and nothing between runs. There is no profile,
+no history, no cache directory, no cookie jar outside the process:
+
+- `localStorage`/`sessionStorage` are plain objects in the page's JS context.
+- `document.cookie` works (set / read / `Max-Age=0` deletes) but the jar is an
+  in-memory map that dies with the process.
+- The live view keeps the DOM, the box tree and the last frame in memory only.
+
+Close the process and there is no user state left anywhere.
+
 ## License
 
 No license file yet — all rights reserved by the author.

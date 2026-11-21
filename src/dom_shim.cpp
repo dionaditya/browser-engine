@@ -813,6 +813,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
 
 
   // ---- document -----------------------------------------------------------
+  var cookieJar = {};
   var document = {
     __h: DOC,
     nodeType: 9,
@@ -853,8 +854,26 @@ const char* const kDomShim = R"NW_SHIM((function () {
     get activeElement() { return focusedH ? makeElement(focusedH) : document.body; },
     get visibilityState() { return 'visible'; },
     get hidden() { return false; },
-    get cookie() { return ''; },
-    set cookie(v) {}
+    // Cookies are SESSION-ONLY and live in this JS context: nothing is written
+    // to disk, no profile, no jar outside the process. Set and read work so a
+    // page that round-trips a cookie functions; closing the tab/process drops
+    // every one of them.
+    get cookie() {
+      var out = [];
+      for (var k in cookieJar) out.push(k + '=' + cookieJar[k]);
+      return out.join('; ');
+    },
+    set cookie(v) {
+      var s = String(v);
+      var eq = s.indexOf('=');
+      if (eq <= 0) return;
+      var name = s.slice(0, eq).trim();
+      var value = s.slice(eq + 1).split(';')[0].trim();
+      if (!name) return;
+      // `Max-Age=0` / an expiry in the past deletes it.
+      if (/max-age=0/i.test(s)) { delete cookieJar[name]; return; }
+      cookieJar[name] = value;
+    }
   };
   globalThis.document = document;
   globalThis.window = globalThis;
