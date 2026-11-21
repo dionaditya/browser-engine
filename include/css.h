@@ -78,6 +78,7 @@ struct ComputedStyle {
     std::string color = "black";
     std::string background = "transparent";
     std::string background_image;      // "" for none
+    std::string backdrop_filter;       // e.g. "blur(8px)" from ::after rules
     std::string font_size = "16px";    // always resolved to px by the cascade
     std::string font_family = "serif";
     std::string font_weight = "normal";

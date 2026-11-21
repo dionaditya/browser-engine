@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -395,6 +396,12 @@ bool has_descendant_match(const Node* n, const std::string& arg) {
 bool match_pseudo(const Node* n, const Pseudo& p) {
     const std::string& name = p.name;
     if (p.element) return true;  // ::before/::after/... approximated on the element
+    // Legacy single-colon pseudo-elements (`:after`, `:before`) are parsed as
+    // pseudo-classes; without this they matched nothing, so Carbon's
+    // `...-wrap-bg:after{backdrop-filter:blur(8px)}` never reached the element
+    // and the photo-backed ad card stayed a hard, unreadable photo.
+    if (name == "before" || name == "after" || name == "first-line" || name == "first-letter")
+        return true;
     if (name == "root") return n->parent == nullptr || n->parent->type != NodeType::Element;
     if (name == "host" || name == "host-context") return true;
     if (name == "first-child" || name == "last-child" || name == "only-child" ||
@@ -1012,6 +1019,26 @@ std::string resolve_line_height(const std::string& value, const std::string& fon
 
 // ---- cascade --------------------------------------------------------------
 
+// `X::before` / `X:after` rules describe a generated box we do not build. We
+// approximate them on the element itself, but only for properties that paint:
+// applying their `position`/`inset` to the element collapses real layouts
+// (bootstrap.com lost 58px of page height when content/position leaked through).
+static bool pseudo_element_selector(const std::string& text) {
+    static const char* tails[] = {":before", "::before", ":after", "::after", ":first-line",
+                                  ":first-letter"};
+    for (const char* t : tails) {
+        const size_t n = std::strlen(t);
+        if (text.size() > n && text.compare(text.size() - n, n, t) == 0) return true;
+    }
+    return false;
+}
+
+static bool pseudo_paint_prop(const std::string& name) {
+    return name.rfind("background", 0) == 0 || name == "backdrop-filter" ||
+           name == "-webkit-backdrop-filter" || name == "filter" || name == "opacity" ||
+           name == "border-radius" || name == "box-shadow";
+}
+
 struct Candidate {
     int spec = 0;
     size_t order = 0;
@@ -1275,15 +1302,23 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     matched.reserve(rules.size());
     for (const Rule* rule : rules) {
         int best = -1;
+        bool pseudo_el = false;
         for (const ComplexSelector& cs : rule->selectors) {
             const Parts& parts = cached_complex(cs.text);
             if (parts.empty()) continue;
             if (!match_parts(n, parts, parts.size() - 1)) continue;
-            best = std::max(best, parts.empty() ? cs.specificity : std::max(cs.specificity, spec_of_parts(parts)));
+            const int spec = parts.empty() ? cs.specificity : std::max(cs.specificity, spec_of_parts(parts));
+            if (spec > best) {
+                best = spec;
+                pseudo_el = pseudo_element_selector(cs.text);
+            }
         }
         if (best < 0) continue;
         const char* seltext = rule->selectors.empty() ? "" : rule->selectors.front().text.c_str();
-        for (const Declaration& d : rule->decls) matched.push_back({best, rule->order, d.important, &d, rule, seltext});
+        for (const Declaration& d : rule->decls) {
+            if (pseudo_el && !pseudo_paint_prop(d.name)) continue;
+            matched.push_back({best, rule->order, d.important, &d, rule, seltext});
+        }
     }
     std::stable_sort(matched.begin(), matched.end(), [](const Candidate& a, const Candidate& b) {
         if (a.important != b.important) return !a.important;
@@ -1506,6 +1541,7 @@ ComputedStyle style_of(const Node* n) {
     s.color = get("color", s.color);
     s.background = get("background-color", get("background", s.background));
     s.background_image = get("background-image", "");
+    s.backdrop_filter = get("backdrop-filter", get("-webkit-backdrop-filter", ""));
     s.font_size = get("font-size", s.font_size);
     s.font_family = get("font-family", s.font_family);
     s.font_weight = get("font-weight", s.font_weight);

@@ -39,7 +39,8 @@ struct Box {
     float radius_tl = 0, radius_tr = 0, radius_br = 0, radius_bl = 0;
     float opacity = 1;
     std::string background;  // "" or "transparent" = nothing to paint
-    std::string background_image;  // css gradient text ("" = none)
+    std::string background_image;  // css gradient/url text ("" = none)
+    float backdrop_blur = 0;       // px, from backdrop-filter: blur()
     std::string image_url;   // replaced content (<img>)
     int z_index = 0;
     std::vector<Box*> children;

@@ -288,7 +288,30 @@ Box* make_box(Layout& layout, const Node* node) {
         box->background = box->style.background;
     }
     if (!box->style.background_image.empty() && box->style.background_image != "none") {
-        box->background_image = box->style.background_image;
+        // url() layers are fetched, so they must be absolute before paint. A
+        // background photo is how Carbon's wider ad formats draw their image
+        // behind the text.
+        std::string bg = box->style.background_image;
+        size_t at = 0;
+        while ((at = bg.find("url(", at)) != std::string::npos) {
+            size_t open = at + 4, close = bg.find(')', open);
+            if (close == std::string::npos) break;
+            std::string ref = bg.substr(open, close - open);
+            while (!ref.empty() && (ref.front() == ' ' || ref.front() == '"' || ref.front() == '\'')) ref.erase(ref.begin());
+            while (!ref.empty() && (ref.back() == ' ' || ref.back() == '"' || ref.back() == '\'')) ref.pop_back();
+            const std::string abs = url_join(layout.base_url, ref);
+            bg.replace(at, close - at + 1, "url(\"" + abs + "\")");
+            at += abs.size() + 6;
+        }
+        box->background_image = bg;
+    }
+    // `backdrop-filter: blur()` on a ::before/::after layer is how Carbon's
+    // photo-backed ad card stays readable; we have no pseudo boxes, so the blur
+    // radius rides on the element that owns the photo.
+    if (!box->style.backdrop_filter.empty()) {
+        const std::string& bf = box->style.backdrop_filter;
+        const size_t at = bf.find("blur(");
+        if (at != std::string::npos) box->backdrop_blur = css_px(bf.substr(at + 5, bf.find(')', at) - at - 5), 0);
     }
     box->border_width = css_px(box->style.border_width, 0);
     if (box->border_width > 0 && !box->style.border_color.empty()) {

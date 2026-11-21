@@ -1,5 +1,7 @@
 #include "paint.h"
 
+#include <cstring>
+
 #include "css_color.h"
 
 #include "text.h"
@@ -462,11 +464,14 @@ void draw_text(cairo_t* cr, const TextBox& tb) {
 
 // Replaced content: blit the decoded bitmap, scaled into the box. cairo's
 // ARGB32 wants BGRA byte order on little-endian hosts, so swap once per URL.
-void paint_image(cairo_t* cr, const Box* box) {
-    const Image* img = load_image(box->image_url);
-    if (!img || img->rgba.empty() || box->width <= 0 || box->height <= 0) return;
+// Cairo surface for a decoded bitmap, swapped to BGRA once per URL. Returns
+// nullptr when the fetch or decode failed; `*out` is still set to the Image.
+static cairo_surface_t* image_surface(const std::string& url, const Image** out) {
     static std::map<std::string, std::vector<unsigned char>> converted;
-    auto it = converted.find(box->image_url);
+    const Image* img = load_image(url);
+    if (out) *out = img;
+    if (!img || img->rgba.empty()) return nullptr;
+    auto it = converted.find(url);
     if (it == converted.end()) {
         std::vector<unsigned char> bgra(img->rgba.size(), 0);
         for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
@@ -475,10 +480,19 @@ void paint_image(cairo_t* cr, const Box* box) {
             bgra[i + 2] = img->rgba[i + 0];
             bgra[i + 3] = img->rgba[i + 3];
         }
-        it = converted.emplace(box->image_url, std::move(bgra)).first;
+        it = converted.emplace(url, std::move(bgra)).first;
     }
-    cairo_surface_t* surf = cairo_image_surface_create_for_data(
-        it->second.data(), CAIRO_FORMAT_ARGB32, img->width, img->height, img->width * 4);
+    return cairo_image_surface_create_for_data(it->second.data(), CAIRO_FORMAT_ARGB32,
+                                              img->width, img->height, img->width * 4);
+}
+
+void paint_image(cairo_t* cr, const Box* box) {
+    const Image* img = nullptr;
+    cairo_surface_t* surf = image_surface(box->image_url, &img);
+    if (!surf || box->width <= 0 || box->height <= 0) {
+        if (surf) cairo_surface_destroy(surf);
+        return;
+    }
     cairo_save(cr);
     cairo_translate(cr, box->x, box->y);
     cairo_scale(cr, box->width / img->width, box->height / img->height);
@@ -486,6 +500,74 @@ void paint_image(cairo_t* cr, const Box* box) {
     cairo_paint(cr);
     cairo_restore(cr);
     cairo_surface_destroy(surf);
+}
+
+// Box blur of an already-painted rectangle, used to approximate
+// `backdrop-filter: blur()` (Carbon's ad card blurs the photo behind its text).
+// Works in place on the ARGB32 image surface; premultiplied samples average
+// correctly, so a straight channel mean is the right filter here.
+static void blur_rect(cairo_surface_t* surf, int bx, int by, int bw, int bh, int radius) {
+    if (!surf || radius <= 0 || cairo_surface_get_type(surf) != CAIRO_SURFACE_TYPE_IMAGE) return;
+    const int sw = cairo_image_surface_get_width(surf), sh = cairo_image_surface_get_height(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    bx = std::max(0, bx); by = std::max(0, by);
+    bw = std::min(bw, sw - bx); bh = std::min(bh, sh - by);
+    if (bw <= 0 || bh <= 0) return;
+    cairo_surface_flush(surf);
+    unsigned char* data = cairo_image_surface_get_data(surf);
+    std::vector<unsigned char> tmp(static_cast<size_t>(bw) * bh * 4);
+    const int r = std::max(1, radius);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                int sum[4] = {0, 0, 0, 0}, n = 0;
+                for (int k = -r; k <= r; ++k) {
+                    const int sx = pass == 0 ? std::clamp(x + k, 0, bw - 1) : x;
+                    const int sy = pass == 0 ? y : std::clamp(y + k, 0, bh - 1);
+                    const unsigned char* s = data + static_cast<size_t>(by + sy) * stride + (bx + sx) * 4;
+                    for (int c = 0; c < 4; ++c) sum[c] += s[c];
+                    ++n;
+                }
+                unsigned char* d = tmp.data() + (static_cast<size_t>(y) * bw + x) * 4;
+                for (int c = 0; c < 4; ++c) d[c] = static_cast<unsigned char>(sum[c] / n);
+            }
+        }
+        for (int y = 0; y < bh; ++y)
+            std::memcpy(data + static_cast<size_t>(by + y) * stride + bx * 4, tmp.data() + static_cast<size_t>(y) * bw * 4, static_cast<size_t>(bw) * 4);
+    }
+    cairo_surface_mark_dirty(surf);
+}
+
+// background-image: url(...) — painted `cover`, clipped to the box. Carbon's
+// wider ad formats put the photo behind the text this way; only gradient()
+// layers used to be painted, so such a card came out as its flat
+// background-color (a translucent grey) with the picture missing.
+void paint_background_image(cairo_t* cr, const Box* box, const std::string& layer) {
+    const size_t open = layer.find("url(");
+    if (open == std::string::npos || box->width <= 0 || box->height <= 0) return;
+    size_t close = layer.find(')', open + 4);
+    if (close == std::string::npos) close = layer.size();
+    std::string url = layer.substr(open + 4, close - (open + 4));
+    while (!url.empty() && (url.front() == ' ' || url.front() == '"' || url.front() == '\'')) url.erase(url.begin());
+    while (!url.empty() && (url.back() == ' ' || url.back() == '"' || url.back() == '\'')) url.pop_back();
+    const Image* img = nullptr;
+    cairo_surface_t* surf = image_surface(url, &img);
+    if (!surf) return;
+    const double bw = box->width, bh = box->height;
+    const double s = std::max(bw / img->width, bh / img->height);  // cover
+    const double dw = img->width * s, dh = img->height * s;
+    cairo_save(cr);
+    cairo_rectangle(cr, box->x, box->y, bw, bh);
+    cairo_clip(cr);
+    cairo_translate(cr, box->x + (bw - dw) / 2.0, box->y + (bh - dh) / 2.0);
+    cairo_scale(cr, s, s);
+    cairo_set_source_surface(cr, surf, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_surface_destroy(surf);
+    if (box->backdrop_blur > 0)
+        blur_rect(cairo_get_target(cr), static_cast<int>(box->x), static_cast<int>(box->y),
+                  static_cast<int>(bw), static_cast<int>(bh), static_cast<int>(box->backdrop_blur));
 }
 
 // --- inline <svg> -------------------------------------------------------
@@ -808,14 +890,12 @@ void paint_box(cairo_t* cr, const Box* box) {
             fprintf(stderr, "BG <%s> %s | %s\n", box->node ? box->node->tag.c_str() : "?",
                     box->node ? box->node->get_attr("class").c_str() : "",
                     box->background_image.substr(0, 140).c_str());
-        const std::string img = lowered(box->background_image);
-        if (img.find("gradient(") != std::string::npos) {
-            std::vector<std::string> layers = split_top_commas(box->background_image);
-            for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
-                if (getenv("NW_DEBUG_BG")) fprintf(stderr, "  layer n=%zu '%s'\n", layers.size(), it->substr(0,90).c_str());
-                if (lowered(*it).find("gradient(") == std::string::npos) continue;
-                paint_gradient(cr, box, *it);
-            }
+        std::vector<std::string> layers = split_top_commas(box->background_image);
+        for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+            const std::string layer = lowered(*it);
+            if (getenv("NW_DEBUG_BG")) fprintf(stderr, "  layer n=%zu '%s'\n", layers.size(), it->substr(0,90).c_str());
+            if (layer.find("gradient(") != std::string::npos) paint_gradient(cr, box, *it);
+            else if (layer.find("url(") != std::string::npos) paint_background_image(cr, box, *it);
         }
     }
 
