@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace nordwind {
 
@@ -29,6 +30,16 @@ void mark_layout_dirty();
 // True when a script mutated the DOM since the last layout pass.
 bool layout_dirty();
 void clear_layout_dirty();
+
+// Records that `root`'s subtree needs re-cascading because the DOM changed.
+// `root` is the widest element whose *computed style* can be affected: the
+// mutated element's parent when its attributes changed (sibling combinators,
+// :nth-child), the container when children were inserted/removed, the element
+// itself for text/innerHTML/inline-style changes.
+void mark_node_dirty(Node* root);
+// Hands the recorded roots to the cascade and clears the set. The cascade
+// consumes it through apply_cascade_incremental(); exposed for tests.
+std::vector<Node*> take_dirty_nodes();
 
 // One animation frame of page time: runs timers due by `until_ms`, the
 // requestAnimationFrame callbacks, and delivers MutationObserver records. The

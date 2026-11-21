@@ -81,7 +81,7 @@ struct Session {
         load_font_faces(sheet->font_faces, base_url);
         apply_cascade(doc, *sheet);
         set_reflow_hook([this] {
-            apply_cascade(doc, *sheet);
+            apply_cascade_incremental(doc, *sheet);
             auto l = compute_layout(doc, static_cast<float>(width), base_url);
             if (l && l->root) layout = std::move(l);
         });
@@ -95,7 +95,7 @@ struct Session {
     }
 
     bool relayout() {
-        apply_cascade(doc, *sheet);
+        apply_cascade_incremental(doc, *sheet);
         auto l = compute_layout(doc, static_cast<float>(width), base_url);
         if (!l || !l->root) return false;
         layout = std::move(l);

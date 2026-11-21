@@ -3,21 +3,52 @@
 #include <hb-ft.h>
 
 #include <cctype>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
+#include <unistd.h>
 
 namespace nordwind {
 namespace {
 
 FT_Library g_ft = nullptr;
 std::map<std::string, std::unique_ptr<Font>> g_cache;
-const char* const kRegular = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf";
-const char* const kBold = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf";
-const char* const kSans = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-const char* const kSansBold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
-const char* const kMono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
-const char* const kMonoBold = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
+
+// Font files are resolved at first use: NW_FONT_DIR first (the macOS package
+// ships DejaVu next to the binary so text metrics match the Linux renders),
+// then the usual Linux and Homebrew locations. The last entry is the historical
+// hard-coded path, kept so a missing install fails the same way it always did.
+std::string find_font_file(const char* name) {
+    std::vector<std::string> dirs;
+    if (const char* env = std::getenv("NW_FONT_DIR"); env && *env) dirs.emplace_back(env);
+    dirs.emplace_back("/usr/share/fonts/truetype/dejavu");
+    dirs.emplace_back("/usr/local/share/fonts/dejavu");
+    dirs.emplace_back("/usr/share/fonts/dejavu");
+    dirs.emplace_back("/opt/homebrew/share/fonts/dejavu");
+    dirs.emplace_back("/Library/Fonts");
+    for (const std::string& dir : dirs) {
+        const std::string path = dir + "/" + name;
+        if (access(path.c_str(), R_OK) == 0) return path;
+    }
+    return std::string("/usr/share/fonts/truetype/dejavu/") + name;
+}
+
+const char* font_file(const char* name) {
+    static std::map<std::string, std::string> resolved;
+    auto it = resolved.find(name);
+    if (it != resolved.end()) return it->second.c_str();
+    return resolved.emplace(name, find_font_file(name)).first->second.c_str();
+}
+
+const char* kRegular() { return font_file("DejaVuSerif.ttf"); }
+const char* kBold() { return font_file("DejaVuSerif-Bold.ttf"); }
+const char* kSans() { return font_file("DejaVuSans.ttf"); }
+const char* kSansBold() { return font_file("DejaVuSans-Bold.ttf"); }
+const char* kMono() { return font_file("DejaVuSansMono.ttf"); }
+const char* kMonoBold() { return font_file("DejaVuSansMono-Bold.ttf"); }
 
 std::string key_of(const std::string& path, float size_px) {
     return path + "|" + std::to_string(static_cast<int>(size_px * 64));
@@ -49,8 +80,8 @@ void register_font_face(const std::string& family, const std::string& path, bool
     g_faces_reg[face_key(family, bold)] = path;
 }
 
-const char* default_regular_font() { return kRegular; }
-const char* default_bold_font() { return kBold; }
+const char* default_regular_font() { return kRegular(); }
+const char* default_bold_font() { return kBold(); }
 
 const char* font_path_for_family(const std::string& family, bool bold) {
     // A @font-face for this family wins over the generic mapping; a regular
@@ -60,16 +91,16 @@ const char* font_path_for_family(const std::string& family, bool bold) {
     if (it != g_faces_reg.end()) return it->second.c_str();
     const std::string f = lower_ascii(family);
     if (f.find("mono") != std::string::npos || f.find("courier") != std::string::npos)
-        return bold ? kMonoBold : kMono;
+        return bold ? kMonoBold() : kMono();
     if (f.find("sans") != std::string::npos || f.find("arial") != std::string::npos ||
         f.find("helvetica") != std::string::npos || f.find("verdana") != std::string::npos ||
         f.find("roboto") != std::string::npos || f.find("inter") != std::string::npos ||
         f.find("segoe") != std::string::npos || f.find("system") != std::string::npos ||
         f.find("ui-") != std::string::npos)
-        return bold ? kSansBold : kSans;
+        return bold ? kSansBold() : kSans();
     // Everything else (serif, times, georgia, and the default) uses the serif
     // face, which is what a browser picks for unstyled documents.
-    return bold ? kBold : kRegular;
+    return bold ? kBold() : kRegular();
 }
 
 Font* load_font_for(const std::string& family, float size_px, bool bold) {

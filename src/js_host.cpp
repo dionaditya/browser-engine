@@ -17,6 +17,11 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <cstdlib>
+#endif
+
 #include "wasm_export.h"
 
 namespace nordwind {
@@ -58,6 +63,14 @@ struct Host {
 };
 
 Host* g_host = nullptr;
+
+// Subtree roots whose computed styles went stale. The cascade is the expensive
+// stage (a framework-sized sheet matches hundreds of rules per node), so a
+// mutation records *where* it happened instead of forcing a document-wide
+// re-cascade. Nodes live as long as the page (the document owns them, removed
+// ones are parked in Host::detached), so these pointers stay valid; the cascade
+// drops any root that is no longer attached.
+std::vector<Node*> g_dirty_nodes;
 
 int intern(Node* n) {
     if (!n) return 0;
@@ -295,6 +308,7 @@ int32_t nat_append(wasm_exec_env_t, int32_t parent_h, int32_t child_h) {
     Node* c = node_for(child_h);
     if (!p || !c || p == c) return 0;
     attach(p, c);
+    mark_node_dirty(p);
     mark_layout_dirty();
     return 1;
 }
@@ -303,6 +317,9 @@ void nat_remove(wasm_exec_env_t, int32_t h) {
     Node* n = node_for(h);
     if (!n || !n->parent) return;
     mark_layout_dirty();
+    // The container's child list changed: that is the subtree whose styles can
+    // differ (its own :empty/:first-child, its remaining children's :nth-child).
+    mark_node_dirty(n->parent);
     std::function<void(Node*)> detach_from = [&](Node* p) {
         for (auto it = p->children.begin(); it != p->children.end(); ++it) {
             if (it->get() == n) {
@@ -335,6 +352,9 @@ void nat_set_attr(wasm_exec_env_t, int32_t h, char* key, char* val) {
     Node* n = node_for(h);
     if (!n || !key) return;
     mark_layout_dirty();
+    // Attributes drive selectors, so the element's *siblings* can change matches
+    // too (`+`, `~`, `:nth-child`); the parent's subtree is the safe unit.
+    mark_node_dirty(n->parent ? n->parent : n);
     const char* value = val ? val : "";
     if (std::strcmp(key, "class") == 0 || true) {
         for (auto& a : n->attrs) {
@@ -351,6 +371,7 @@ void nat_remove_attr(wasm_exec_env_t, int32_t h, char* key) {
     Node* n = node_for(h);
     if (!n || !key) return;
     mark_layout_dirty();
+    mark_node_dirty(n->parent ? n->parent : n);
     for (auto it = n->attrs.begin(); it != n->attrs.end(); ++it) {
         if (it->first == key) {
             n->attrs.erase(it);
@@ -368,6 +389,7 @@ void nat_set_text(wasm_exec_env_t, int32_t h, char* val) {
     Node* n = node_for(h);
     if (!n) return;
     mark_layout_dirty();
+    mark_node_dirty(n);
     n->children.clear();
     auto t = std::make_unique<Node>();
     t->type = NodeType::Text;
@@ -380,6 +402,7 @@ void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
     Node* n = node_for(h);
     if (!n || !html) return;
     mark_layout_dirty();
+    mark_node_dirty(n);
     auto parsed = parse_html(html);
     // A fragment that *starts* with <style> is placed under the implied <head>
     // by the tree builder, so taking only body children dropped it. Carbon's ad
@@ -439,6 +462,7 @@ void nat_set_style(wasm_exec_env_t, int32_t h, char* prop, char* val) {
             return;
         }
         n->style_override[prop] = val;
+        mark_node_dirty(n);
         mark_layout_dirty();
     }
 }
@@ -599,14 +623,27 @@ bool register_natives(std::string& err) {
 std::string engine_path() {
     if (const char* env = std::getenv("NW_QJS_WASM")) return env;
     char buf[4096];
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     std::string dir = ".";
+#ifdef __APPLE__
+    // /proc/self/exe does not exist on macOS; _NSGetExecutablePath writes the
+    // path of the running binary (possibly with .. components, hence realpath).
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) == 0) {
+        char resolved[4096];
+        const char* exe = realpath(buf, resolved) ? resolved : buf;
+        const std::string exe_str(exe);
+        const size_t slash = exe_str.find_last_of('/');
+        if (slash != std::string::npos) dir = exe_str.substr(0, slash);
+    }
+#else
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = 0;
         const std::string exe(buf);
         const size_t slash = exe.find_last_of('/');
         if (slash != std::string::npos) dir = exe.substr(0, slash);
     }
+#endif
     // The binary lives in nordwind/build or nordwind/build-dbg; the engine sits
     // next to the nordwind tree. Try a few roots so tests and the CLI both work.
     for (const std::string& cand : {dir + "/../../quickjs-wasm/nw_js.wasm",
@@ -891,6 +928,21 @@ void mark_layout_dirty() { g_layout_dirty = true; }
 bool layout_dirty() { return g_layout_dirty; }
 void clear_layout_dirty() { g_layout_dirty = false; }
 
+void mark_node_dirty(Node* root) {
+    if (!root) return;
+    // A pathological script can mutate thousands of nodes in one task; past a
+    // few hundred subtrees a document cascade is cheaper than the bookkeeping,
+    // so the list is capped and the cascade falls back to full.
+    if (g_dirty_nodes.size() >= 512) return;
+    g_dirty_nodes.push_back(root);
+}
+
+std::vector<Node*> take_dirty_nodes() {
+    std::vector<Node*> out;
+    out.swap(g_dirty_nodes);
+    return out;
+}
+
 // One frame of page time: advance the shim's clock, run the timers that are due,
 // then the requestAnimationFrame callbacks registered before this frame. The DOM
 // may change; `layout_dirty()` says whether the caller has to re-cascade and
@@ -1024,6 +1076,9 @@ void js_shutdown() {
     g_live_inst.reset();
     g_host = nullptr;
     g_host_owner.reset();
+    // The document those nodes belong to dies with the host; a later page must
+    // not inherit roots from the previous one.
+    g_dirty_nodes.clear();
 }
 
 }  // namespace nordwind

@@ -1,12 +1,15 @@
 #include "css.h"
 #include "css_color.h"
 #include "dom.h"
+#include "js.h"
 #include "layout.h"
 #include "text.h"
 
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -208,6 +211,114 @@ int main() {
         register_font_face("TestFace", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", false);
         const float face_w = measure_text_width_family("iiiii", 20.0f, false, "TestFace");
         check(std::fabs(face_w - serif_w) > 1.0f, "@font-face family drives text measurement");
+    }
+
+    // Incremental cascade: after DOM mutations the live view re-cascades only the
+    // recorded subtrees. That is only safe if it lands on exactly the styles a
+    // document-wide cascade would: the fixture keeps the traps (a var() chain
+    // declared on an ancestor, sibling combinators, :nth-child, a custom
+    // property redefined on an intermediate element, a generated pseudo box)
+    // and the mutation set touches a class, a text node, a child list and an
+    // inline style at once.
+    {
+        const std::string css_inc =
+            ":root { --brand: #3366cc; --pad: 6px; }\n"
+            "body { color: var(--brand); font-size: 18px; }\n"
+            ".panel { --brand: #cc3366; padding: var(--pad); }\n"
+            ".panel .title { color: var(--brand); margin: var(--pad); }\n"
+            ".item + .item { margin-top: 10px; }\n"
+            ".list > li:nth-child(2) { background-color: #eeeeee; }\n"
+            ".on { outline: 2px solid #000000; }\n"
+            ".on + .item { margin-top: 33px; }\n"
+            ".item::after { content: \" \\00b7\"; color: #888888; }\n";
+        const std::string html_inc =
+            "<html><body><div class=\"panel\" id=\"panel\">"
+            "<h2 class=\"title\" id=\"t\">Title</h2></div>"
+            "<ul class=\"list\" id=\"list\"><li class=\"item\" id=\"a\">a</li>"
+            "<li class=\"item\" id=\"b\">b</li></ul>"
+            "<p id=\"p\">Some text</p>"
+            "</body></html>";
+
+        // The same edits a page script makes, recording the roots the mutation
+        // natives record.
+        auto mutate = [](Node* root) {
+            Node* panel = root->find_by_id("panel");
+            Node* t = root->find_by_id("t");
+            t->set_attr("class", "title on");
+            mark_node_dirty(t->parent);   // nat_set_attr: the parent's subtree
+
+            Node* list = root->find_by_id("list");
+            Node* b = root->find_by_id("b");
+            b->set_attr("class", "item on");   // sibling combinator depends on this
+            mark_node_dirty(list);
+
+            Node* p = root->find_by_id("p");
+            p->children.clear();
+            auto text = std::make_unique<Node>();
+            text->type = NodeType::Text;
+            text->text = "Changed";
+            text->parent = p;
+            p->children.push_back(std::move(text));
+            mark_node_dirty(p);
+
+            auto item = std::make_unique<Node>();
+            item->type = NodeType::Element;
+            item->tag = "li";
+            item->set_attr("class", "item");
+            auto label = std::make_unique<Node>();
+            label->type = NodeType::Text;
+            label->text = "c";
+            label->parent = item.get();
+            item->children.push_back(std::move(label));
+            item->parent = list;
+            list->children.push_back(std::move(item));
+            mark_node_dirty(list);
+
+            panel->style_override["background-color"] = "rgb(1, 2, 3)";
+            mark_node_dirty(panel);
+        };
+
+        std::function<void(const Node*, std::string&)> snap = [&](const Node* n, std::string& out) {
+            out += "[" + std::to_string(static_cast<int>(n->type)) + n->tag;
+            for (const auto& a : n->attrs) out += " " + a.first + "=" + a.second;
+            out += "|";
+            for (const auto& kv : n->computed_style) out += kv.first + ":" + kv.second + ";";
+            out += "|custom|";
+            for (const auto& kv : n->custom_props) out += kv.first + ":" + kv.second + ";";
+            out += "|pseudo|";
+            for (const auto& kv : n->pseudo_styles) {
+                out += kv.first + "{";
+                for (const auto& d : kv.second) out += d.first + ":" + d.second + ";";
+                out += "}";
+            }
+            out += "]\n";
+            for (const auto& c : n->children) snap(c.get(), out);
+        };
+
+        StyleSheet sheet_inc = StyleSheet::parse(css_inc);
+        auto full_doc = parse_html(html_inc);
+        apply_cascade(full_doc.get(), sheet_inc);
+        mutate(full_doc.get());
+        apply_cascade(full_doc.get(), sheet_inc);
+        std::string expected;
+        snap(full_doc.get(), expected);
+
+        auto inc_doc = parse_html(html_inc);
+        apply_cascade(inc_doc.get(), sheet_inc);
+        mutate(inc_doc.get());
+        apply_cascade_incremental(inc_doc.get(), sheet_inc);
+        std::string actual;
+        snap(inc_doc.get(), actual);
+
+        check(!expected.empty(), "incremental fixture produced styles");
+        check(expected == actual, "incremental cascade equals a document cascade");
+        if (expected != actual) {
+            size_t i = 0;
+            while (i < expected.size() && i < actual.size() && expected[i] == actual[i]) ++i;
+            std::printf("  first diff at %zu\n  full: %.120s\n  inc : %.120s\n", i,
+                        expected.substr(i).c_str(), actual.substr(i).c_str());
+        }
+        check(take_dirty_nodes().empty(), "incremental cascade consumes the dirty set");
     }
 
     if (failures == 0) std::printf("test_css: all checks passed\n");

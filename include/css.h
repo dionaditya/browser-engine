@@ -193,6 +193,21 @@ struct ComputedStyle {
 // media queries and vw units.
 void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width = 1280.0f);
 
+// Re-cascades one subtree. `root`'s ancestors must already carry computed styles
+// (any cascade run does that): their inherited values and custom properties are
+// read from the tree, so `var(--bs-*)` chains below the root still resolve.
+// The root may be an element or the document; a document root is a full cascade.
+void apply_cascade_subtree(Node* root, const StyleSheet& sheet, float viewport_width = 1280.0f);
+
+// Re-cascade after DOM mutations: consumes take_dirty_nodes() (from js.h) and
+// re-cascades only the recorded subtrees, dropping roots that a recorded
+// ancestor already covers and roots that were removed from the document. Falls
+// back to a full apply_cascade() when nothing was recorded (so callers can use
+// it wherever a style may have changed) or when the set is too large to be a
+// win.
+void apply_cascade_incremental(Node* doc, const StyleSheet& sheet,
+                               float viewport_width = 1280.0f);
+
 ComputedStyle style_of(const Node* n);
 
 // Resolves one specified value (var()/calc() left as text by the cascade)

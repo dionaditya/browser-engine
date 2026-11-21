@@ -133,13 +133,26 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
-    // conda-forge's libcurl ships its own CA bundle; use it when present.
+    // CA bundle: an explicit override wins, then the bundle that ships with the
+    // local conda/brew libcurl, then the platform defaults (macOS ships its own
+    // trust store at /etc/ssl/cert.pem; Homebrew's curl uses openssl@3).
     const char* ca = std::getenv("NORDWIND_CAINFO");
-    const std::string env_ca = "/home/hermes/browser_engine/env/ssl/cacert.pem";
+    const char* const candidates[] = {
+        "/home/hermes/browser_engine/env/ssl/cacert.pem",
+        "/etc/ssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+        "/usr/local/etc/openssl@3/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    };
     if (ca && *ca) {
         curl_easy_setopt(curl, CURLOPT_CAINFO, ca);
-    } else if (access(env_ca.c_str(), R_OK) == 0) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, env_ca.c_str());
+    } else {
+        for (const char* path : candidates) {
+            if (access(path, R_OK) == 0) {
+                curl_easy_setopt(curl, CURLOPT_CAINFO, path);
+                break;
+            }
+        }
     }
 
     const CURLcode rc = curl_easy_perform(curl);

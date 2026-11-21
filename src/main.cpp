@@ -248,9 +248,11 @@ int main(int argc, char** argv) {
     };
 
     // Re-run cascade + layout on demand: a script that mutates the DOM and then
-    // reads offsetWidth/getBoundingClientRect gets real numbers back.
+    // reads offsetWidth/getBoundingClientRect gets real numbers back. Only the
+    // subtrees the mutation natives recorded are re-cascaded; the hook falls
+    // back to a document cascade when nothing was recorded.
     set_reflow_hook([&] {
-        apply_cascade(doc.get(), *sheet_ptr);
+        apply_cascade_incremental(doc.get(), *sheet_ptr);
         auto l = relayout();
         (void)l;
     });
@@ -300,7 +302,7 @@ int main(int argc, char** argv) {
             }
             if (layout_dirty()) {
                 clear_layout_dirty();
-                apply_cascade(doc.get(), *sheet_ptr);
+                apply_cascade_incremental(doc.get(), *sheet_ptr);
                 auto l = relayout();
                 if (l && l->root) layout = std::move(l);
             }
@@ -335,7 +337,7 @@ int main(int argc, char** argv) {
         return true;
     };
     auto relayout_now = [&] {
-        apply_cascade(doc.get(), *sheet_ptr);
+        apply_cascade_incremental(doc.get(), *sheet_ptr);
         auto l = relayout();
         if (l && l->root) layout = std::move(l);
     };

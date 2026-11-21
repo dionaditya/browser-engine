@@ -1,8 +1,10 @@
 #include "css.h"
 #include "dom.h"
+#include "js.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <cmath>
 #include <cstdio>
@@ -1296,6 +1298,8 @@ struct CascadeCtx {
     // all ~1300 nodes.
     std::map<std::string, bool> pseudo_generates;
     bool has_custom_scope = false;
+    // Optional element counter (NW_DEBUG_TIME reports subtree sizes).
+    int* elements = nullptr;
 };
 
 using PropScope = std::map<std::string, std::string>;
@@ -1645,6 +1649,7 @@ std::string animation_name_of(const std::string& shorthand, const std::string& l
 
 void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
                      CascadeCtx& ctx) {
+    if (ctx.elements) ++*ctx.elements;
     std::vector<const Rule*> rules;
     collect_candidates(n, *ctx.index, rules);
 
@@ -1934,6 +1939,100 @@ float root_font_size(const Node* doc) {
     return l.px;
 }
 
+// ---------------------------------------------------------------------------
+// Cascade setup and subtree re-cascading
+// ---------------------------------------------------------------------------
+// Everything the per-element pass needs that depends only on the stylesheet and
+// the viewport: the rule index, the media/supports filter, and which pseudo
+// layers generate boxes. A subtree re-cascade shares one setup across all dirty
+// roots, and a document cascade builds exactly one.
+struct CascadeSetup {
+    Index index;
+    std::map<std::string, bool> pseudo_generates;
+    const std::vector<KeyframeBlock>* keyframes = nullptr;
+};
+
+CascadeSetup build_setup(const StyleSheet& sheet, float viewport_width) {
+    CascadeSetup setup;
+    MediaEnv env;
+    env.width = viewport_width;
+    env.height = viewport_width * 9.0f / 16.0f;
+
+    setup.index.rules.reserve(sheet.rules.size());
+    for (const Rule& rule : sheet.rules) {
+        if (!rule.media.empty() && !media_matches(rule.media, env)) continue;
+        if (!rule.supports.empty() && !supports_matches(rule.supports)) continue;
+        setup.index.rules.push_back(&rule);
+    }
+    for (size_t i = 0; i < setup.index.rules.size(); ++i) index_rule(setup.index, i, *setup.index.rules[i]);
+
+    // One pass over the sheet: which pseudo layers generate boxes.
+    for (const Rule& rule : sheet.rules) {
+        for (const ComplexSelector& cs : rule.selectors) {
+            const std::string pname = pseudo_name_of(cs.text);
+            if (pname.empty()) continue;
+            for (const Declaration& d : rule.decls) {
+                if (d.name != "content") continue;
+                const std::string v = lower(trim(d.value));
+                if (!v.empty() && v != "none" && v != "normal") setup.pseudo_generates[pname] = true;
+            }
+        }
+    }
+    setup.keyframes = &sheet.keyframes;
+    return setup;
+}
+
+// The custom-property stack a document-wide pass would have carried into `root`:
+// every ancestor element's own scope, outermost first. Elements that declare no
+// properties are skipped — an empty frame can never answer a lookup.
+//
+// This is what makes a subtree cascade safe on Bootstrap: `--bs-body-color` and
+// friends are declared on :root/html and inherited, so re-cascading a deep node
+// without the stack resolves every var() to nothing and strips its colours.
+std::vector<const PropScope*> ancestor_scope(const Node* root) {
+    std::vector<const PropScope*> stack;
+    std::vector<const Node*> chain;
+    for (const Node* a = root->parent; a; a = a->parent)
+        if (a->type == NodeType::Element) chain.push_back(a);
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        if (!(*it)->custom_props.empty()) stack.push_back(&(*it)->custom_props);
+    return stack;
+}
+
+// Re-cascades `root` and its descendants. Returns the number of elements visited.
+int cascade_subtree_with(Node* root, const CascadeSetup& setup, float viewport_width, float root_font) {
+    CascadeCtx ctx;
+    ctx.index = &setup.index;
+    ctx.pseudo_generates = setup.pseudo_generates;
+    ctx.root_font = root_font;
+    ctx.viewport = viewport_width;
+    ctx.keyframes = setup.keyframes;
+    int elements = 0;
+    ctx.elements = &elements;
+
+    std::vector<const PropScope*> props = ancestor_scope(root);
+    ComputedStyle parent_style = style_of(root->parent);
+    // The document node has no style of its own; a document-wide pass starts at
+    // the initial 16px root font.
+    if (!root->parent || root->parent->type == NodeType::Document) parent_style.font_size = "16px";
+    walk(root, parent_style, props, ctx);
+    return elements;
+}
+
+// Is `n` still reachable from the document? A removed subtree is parked in the
+// JS host's detached list, so its pointers stay valid but it no longer paints.
+bool attached_to(const Node* n, const Node* doc) {
+    for (const Node* a = n; a; a = a->parent)
+        if (a == doc) return true;
+    return false;
+}
+
+const Node* document_of(const Node* n) {
+    const Node* top = n;
+    for (const Node* a = n; a; a = a->parent) top = a;
+    return top;
+}
+
 }  // namespace
 
 bool ComplexSelector::matches(const Node* n) const {
@@ -1951,43 +2050,18 @@ int selector_specificity(const std::string& selector) {
 }
 
 void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
-    MediaEnv env;
-    env.width = viewport_width;
-    env.height = viewport_width * 9.0f / 16.0f;
-
-    Index index;
-    index.rules.reserve(sheet.rules.size());
-    for (const Rule& rule : sheet.rules) {
-        if (!rule.media.empty() && !media_matches(rule.media, env)) continue;
-        if (!rule.supports.empty() && !supports_matches(rule.supports)) continue;
-        index.rules.push_back(&rule);
-    }
-    for (size_t i = 0; i < index.rules.size(); ++i) index_rule(index, i, *index.rules[i]);
+    CascadeSetup setup = build_setup(sheet, viewport_width);
 
     ComputedStyle root_style;
     root_style.font_size = "16px";
 
-    // One pass over the sheet: which pseudo layers generate boxes.
-    std::map<std::string, bool> pseudo_generates;
-    for (const Rule& rule : sheet.rules) {
-        for (const ComplexSelector& cs : rule.selectors) {
-            const std::string pname = pseudo_name_of(cs.text);
-            if (pname.empty()) continue;
-            for (const Declaration& d : rule.decls) {
-                if (d.name != "content") continue;
-                const std::string v = lower(trim(d.value));
-                if (!v.empty() && v != "none" && v != "normal") pseudo_generates[pname] = true;
-            }
-        }
-    }
-
     auto pass = [&](float root_font) {
         CascadeCtx ctx;
-        ctx.index = &index;
-        ctx.pseudo_generates = pseudo_generates;
+        ctx.index = &setup.index;
+        ctx.pseudo_generates = setup.pseudo_generates;
         ctx.root_font = root_font;
         ctx.viewport = viewport_width;
-        ctx.keyframes = &sheet.keyframes;
+        ctx.keyframes = setup.keyframes;
         std::vector<const PropScope*> props;
         walk(doc, root_style, props, ctx);
     };
@@ -1995,6 +2069,102 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
     pass(16.0f);
     const float detected = root_font_size(doc);
     if (std::fabs(detected - 16.0f) > 0.01f && detected > 4.0f && detected < 64.0f) pass(detected);
+    // A document-wide pass leaves every recorded subtree fresh, so the pending
+    // mutation list is stale by definition. Without this, a page that mutates
+    // heavily while its scripts run would carry those roots into the first live
+    // reflow and fall back to a full cascade on it.
+    take_dirty_nodes();
+}
+
+void apply_cascade_subtree(Node* root, const StyleSheet& sheet, float viewport_width) {
+    if (!root) return;
+    if (root->type == NodeType::Document) {
+        apply_cascade(root, sheet, viewport_width);
+        return;
+    }
+    // The root font is a property of <html>, which a subtree re-cascade never
+    // touches (its own root is below it), so it is read, not re-detected.
+    const Node* doc = document_of(root);
+    const CascadeSetup setup = build_setup(sheet, viewport_width);
+    cascade_subtree_with(root, setup, viewport_width, doc ? root_font_size(doc) : 16.0f);
+}
+
+void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewport_width) {
+    std::vector<Node*> dirty = take_dirty_nodes();
+    const bool debug = std::getenv("NW_DEBUG_TIME") != nullptr;
+    if (!doc) return;
+
+    auto full = [&](const char* why) {
+        const auto t0 = std::chrono::steady_clock::now();
+        apply_cascade(doc, sheet, viewport_width);
+        if (debug) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms =
+                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.0;
+            std::fprintf(stderr, "reflow: full cascade (%s), %.1fms\n", why, ms);
+        }
+    };
+
+    if (dirty.empty()) {
+        // No mutation was recorded: the caller changed something else (hover,
+        // focus, a viewport change), which can match any node in the document.
+        full("nothing recorded");
+        return;
+    }
+    // Escape hatch for the fidelity gate: render a page with this set and the
+    // frames must be byte-identical to the incremental path.
+    if (std::getenv("NW_NO_SUBTREE_CASCADE")) {
+        full("NW_NO_SUBTREE_CASCADE");
+        return;
+    }
+    if (dirty.size() > 64) {
+        full("too many mutated nodes");
+        return;
+    }
+
+    std::unordered_set<Node*> recorded(dirty.begin(), dirty.end());
+    std::vector<Node*> roots;
+    for (Node* n : recorded) {
+        if (!n || n->type == NodeType::Text) continue;
+        if (n == doc) {
+            full("document mutated");
+            return;
+        }
+        if (!attached_to(n, doc)) continue;   // mutated a detached subtree
+        // Drop a root that an already-recorded ancestor covers: cascading the
+        // ancestor re-cascades this node anyway, and doing both would run the
+        // same element twice (the second pass would read the first pass's
+        // output as "inherited").
+        bool covered = false;
+        for (Node* a = n->parent; a && a != doc; a = a->parent) {
+            if (recorded.count(a)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) roots.push_back(n);
+    }
+    if (roots.empty()) {
+        if (debug) std::fprintf(stderr, "reflow: %zu mutation(s), all detached\n", dirty.size());
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const CascadeSetup setup = build_setup(sheet, viewport_width);
+    const auto t1 = std::chrono::steady_clock::now();
+    const float root_font = root_font_size(doc);
+    int elements = 0;
+    for (Node* r : roots) elements += cascade_subtree_with(r, setup, viewport_width, root_font);
+    if (debug) {
+        const auto t2 = std::chrono::steady_clock::now();
+        auto ms = [](auto a, auto b) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count() / 1000.0;
+        };
+        std::fprintf(stderr,
+                     "reflow: incremental %zu subtree(s), %d element(s), %.1fms "
+                     "(setup %.1fms + walk %.1fms)\n",
+                     roots.size(), elements, ms(t0, t2), ms(t0, t1), ms(t1, t2));
+    }
 }
 
 ComputedStyle style_of(const Node* n) {
