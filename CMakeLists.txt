@@ -39,13 +39,11 @@ list(REMOVE_ITEM NW_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
 set(NW_WAMR "${CMAKE_SOURCE_DIR}/../wamr" CACHE PATH "wasm-micro-runtime checkout")
 set(NW_WAMR_LIB "${NW_WAMR}/product-mini/platforms/${NW_WAMR_PLATFORM}/build-wasi/libiwasm.a")
 
-# Rasteriser backend. `skity` compiles the painter against a cairo-shaped shim
-# over Skity's software canvas (src/raster/skity); `cairo` keeps the old
-# cairo + pixman path. `auto` (default) picks Skity when a built tree exists and
-# falls back to cairo — so a checkout without Skity (the macOS package) still
-# builds. Same geometry either way, which is what makes an A/B pixel diff
-# meaningful instead of a rewrite.
-set(NW_RASTER "auto" CACHE STRING "rasteriser backend: auto, cairo or skity")
+# Rasteriser backend. `cairo` (default) uses cairo + pixman; `skity` compiles
+# the painter against a cairo-shaped shim over Skity's software canvas
+# (src/raster/skity). Skity is measurably slower on text- and path-heavy pages
+# here (see README), so it stays an opt-in A/B rather than the default.
+set(NW_RASTER "cairo" CACHE STRING "rasteriser backend: cairo or skity")
 set(NW_SKITY_DIR "/home/hermes/browser_engine/skity/out/sw" CACHE PATH
     "Skity build tree (must contain libskity.so)")
 if(NW_RASTER STREQUAL "auto")
