@@ -57,4 +57,9 @@ const char* default_regular_font();
 const char* default_bold_font();
 
 std::vector<Glyph> shape_text(const Font& font, const std::string& utf8);
+
+// The file a FreeType face was loaded from. Backends that build their own font
+// objects need this (Skity's typefaces come from a path, while a cairo font face
+// is created from the FT_Face itself). Empty when the face is unknown.
+std::string font_path_for_face(FT_Face face);
 }

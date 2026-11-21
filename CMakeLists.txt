@@ -39,9 +39,35 @@ list(REMOVE_ITEM NW_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
 set(NW_WAMR "${CMAKE_SOURCE_DIR}/../wamr" CACHE PATH "wasm-micro-runtime checkout")
 set(NW_WAMR_LIB "${NW_WAMR}/product-mini/platforms/${NW_WAMR_PLATFORM}/build-wasi/libiwasm.a")
 
-set(NW_INCLUDES ${NW_ENV}/include ${NW_ENV}/include/cairo ${NW_ENV}/include/freetype2
-                ${NW_ENV}/include/harfbuzz ${NW_ENV}/include/libpng16
-                ${NW_ENV}/include/pixman-1)
+# Rasteriser backend. `skity` compiles the painter against a cairo-shaped shim
+# over Skity's software canvas (src/raster/skity); `cairo` keeps the old
+# cairo + pixman path. `auto` (default) picks Skity when a built tree exists and
+# falls back to cairo — so a checkout without Skity (the macOS package) still
+# builds. Same geometry either way, which is what makes an A/B pixel diff
+# meaningful instead of a rewrite.
+set(NW_RASTER "auto" CACHE STRING "rasteriser backend: auto, cairo or skity")
+set(NW_SKITY_DIR "/home/hermes/browser_engine/skity/out/sw" CACHE PATH
+    "Skity build tree (must contain libskity.so)")
+if(NW_RASTER STREQUAL "auto")
+  if(EXISTS "${NW_SKITY_DIR}/libskity.so")
+    set(NW_RASTER "skity")
+  else()
+    set(NW_RASTER "cairo")
+  endif()
+endif()
+if(NW_RASTER STREQUAL "skity")
+  file(GLOB NW_RASTER_SOURCES CONFIGURE_DEPENDS src/raster/skity/*.cpp)
+  list(APPEND NW_SOURCES ${NW_RASTER_SOURCES})
+  if(NOT EXISTS "${NW_SKITY_DIR}/libskity.so")
+    message(FATAL_ERROR "nordwind: -DNW_RASTER=skity needs a built Skity at ${NW_SKITY_DIR}")
+  endif()
+endif()
+
+set(NW_INCLUDES ${NW_ENV}/include ${NW_ENV}/include/freetype2
+                ${NW_ENV}/include/harfbuzz ${NW_ENV}/include/libpng16)
+if(NOT NW_RASTER STREQUAL "skity")
+  list(APPEND NW_INCLUDES ${NW_ENV}/include/cairo ${NW_ENV}/include/pixman-1)
+endif()
 
 # Prefer the prefix we were given; fall back to the platform search path (so a
 # plain `brew install cairo freetype harfbuzz libpng libcurl` on a Mac works even
@@ -65,6 +91,20 @@ add_library(nw_core STATIC ${NW_SOURCES})
 target_include_directories(nw_core PUBLIC include third_party ${NW_INCLUDES}
                           ${NW_WAMR}/core/iwasm/include)
 target_link_libraries(nw_core PUBLIC ${NW_LIBS} Threads::Threads)
+
+if(NW_RASTER STREQUAL "skity")
+  # The shim's headers must win over the real cairo ones, so they go in BEFORE
+  # every other include path (NW_ENV/include no longer exposes cairo/).
+  target_include_directories(nw_core BEFORE PUBLIC ${CMAKE_SOURCE_DIR}/src/raster/skity)
+  target_include_directories(nw_core PUBLIC ${NW_SKITY_DIR}/include
+                             ${CMAKE_SOURCE_DIR}/../skity/include)
+  target_link_directories(nw_core PUBLIC ${NW_SKITY_DIR})
+  target_link_libraries(nw_core PUBLIC skity)
+  target_compile_definitions(nw_core PUBLIC NW_RASTER_SKITY=1)
+  message(STATUS "rasteriser: skity (${NW_SKITY_DIR})")
+else()
+  message(STATUS "rasteriser: cairo")
+endif()
 
 if(EXISTS "${NW_WAMR_LIB}")
   target_link_libraries(nw_core PUBLIC "${NW_WAMR_LIB}")

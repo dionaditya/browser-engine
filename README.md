@@ -142,6 +142,35 @@ match. Renders are also byte-identical on `samples/mutation.html`, the Bootstrap
 docs markup, python.org and Wikipedia — set `NW_NO_SUBTREE_CASCADE=1` to force the
 full path and diff the PNGs.
 
+## Rasteriser backends
+
+The painter (`src/paint.cpp`) is compiled unchanged against either rasteriser:
+
+- **skity** (default when a built tree exists) — `src/raster/skity/` is a
+  cairo-shaped shim (`cairo_image_surface_*`, paths, clip, gradients, groups,
+  glyphs, PNG) implemented over `skity::Canvas::MakeSoftwareCanvas`. Skity lives
+  at `../skity` (repo `lynx-family/skity`; the old `skity-io/skity` URL is 404).
+- **cairo** — the original cairo + pixman path, kept as the reference.
+
+`-DNW_RASTER=auto|cairo|skity` selects it (auto = skity when
+`NW_SKITY_DIR/libskity.so` exists, else cairo, so the macOS package still builds).
+Both produce byte-compatible frames: the shim writes Skity's `kBGRA` +
+`kPremul_AlphaType` straight into the buffer the live view, scroll blit and
+`CGImage` already expect.
+
+Measured at 1280x900:
+
+```
+                         cairo      skity
+raster fixture (480x550)  reference  mean |diff| 0.21/255, max 2   (0% pixels >8)
+getbootstrap.com          reference  mean |diff| 4.73/255, 5.2% >8  (text AA only)
+  paint_box               384 ms     800 ms   (gradients 316->591, text 30->136)
+```
+
+So Skity is a *correctness* alternative here, not a speed win: its software
+gradient and glyph rasterisation are ~1.9x and ~4.5x slower than
+cairo+pixman on this page. The cascade (1.5 s) still dominates a load.
+
 ## Build
 
 Prerequisites:

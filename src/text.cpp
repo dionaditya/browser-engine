@@ -16,6 +16,9 @@ namespace {
 
 FT_Library g_ft = nullptr;
 std::map<std::string, std::unique_ptr<Font>> g_cache;
+// FT_Face -> source file, for paint backends that cannot derive a font object
+// from a face (see font_path_for_face in text.h).
+std::map<const void*, std::string> g_face_paths;
 
 // Font files are resolved at first use: NW_FONT_DIR first (the macOS package
 // ships DejaVu next to the binary so text metrics match the Linux renders),
@@ -146,6 +149,7 @@ Font* load_font(const std::string& path, float size_px) {
         return nullptr;
     }
     font->face = face;
+    g_face_paths[face] = path;
     // Shaping face: same file, same size, never handed to cairo.
     FT_Face shape_face = nullptr;
     if (FT_New_Face(g_ft, path.c_str(), 0, &shape_face) == 0) {
@@ -155,6 +159,7 @@ Font* load_font(const std::string& path, float size_px) {
         }
     }
     font->shape_face = shape_face;
+    if (shape_face) g_face_paths[shape_face] = path;
     font->ascent = static_cast<float>(face->size->metrics.ascender) / 64.0f;
     font->descent = static_cast<float>(face->size->metrics.descender) / 64.0f;
     Font* raw = font.get();
@@ -196,6 +201,11 @@ std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
     hb_buffer_destroy(buf);
     hb_font_destroy(hbfont);
     return out;
+}
+
+std::string font_path_for_face(FT_Face face) {
+    auto it = g_face_paths.find(face);
+    return it == g_face_paths.end() ? std::string() : it->second;
 }
 
 }  // namespace nordwind
