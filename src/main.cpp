@@ -108,6 +108,8 @@ int main(int argc, char** argv) {
     int serve_port = 0;
     bool windowed = false;
     float zoom = 1.0f;   // device scale: layout at width/zoom, paint scaled
+    int device = 1;      // backing scale: layout unchanged, paint at N device px
+
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -146,6 +148,13 @@ int main(int argc, char** argv) {
             zoom = static_cast<float>(std::atof(argv[++i]));
             if (zoom < 0.2f) zoom = 0.2f;
             if (zoom > 8.0f) zoom = 8.0f;
+        } else if ((a == "--scale" || a == "--dsf") && i + 1 < argc) {
+            // Backing scale, the way a Retina window paints: layout stays in CSS
+            // px, the PNG comes out width*device. Reproduces Retina-only defects
+            // (text metrics, pixel snapping) without a Mac.
+            device = std::atoi(argv[++i]);
+            if (device < 1) device = 1;
+            if (device > 4) device = 4;
         } else if (a == "--serve" && i + 1 < argc) {
             // Live view: keep the page loaded, serve it over HTTP and accept the
             // viewer's input as synthetic events (the "real browser" mode).
@@ -530,7 +539,7 @@ int main(int argc, char** argv) {
 
     const float paint_scroll = layout->root ? layout->root->scroll_y : scroll_y;
     const long long t_paint0 = now_ms();
-    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll, zoom)) {
+    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll, zoom, device)) {
         std::fprintf(stderr, "nordwind: paint failed\n");
         return 1;
     }

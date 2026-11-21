@@ -1771,9 +1771,10 @@ cairo_status_t write_png_chunk(void* closure, const unsigned char* data, unsigne
 }  // namespace
 
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
-                  const std::string& background, float scroll_y, float scale) {
+                  const std::string& background, float scroll_y, float scale, int device) {
     if (width < 1 || height < 1) return false;
-    cairo_surface_t* surface = render_surface(layout, width, height, background, scroll_y, scale);
+    cairo_surface_t* surface =
+        render_surface(layout, width, height, background, scroll_y, scale, device);
     if (!surface) return false;
     const cairo_status_t st = cairo_surface_write_to_png(surface, out_path.c_str());
     cairo_surface_destroy(surface);

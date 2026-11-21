@@ -8,8 +8,12 @@ namespace nordwind {
 
 // Rasterises a laid-out page into a PNG file via cairo's image surface.
 // `width`/`height` are the viewport size in CSS pixels (1 unit = 1 px).
+// `device` is the backing scale (2 on Retina): the PNG is width*device pixels
+// wide and the whole tree is painted through one CTM, exactly like the native
+// window, so a Retina-only defect can be reproduced headlessly.
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
-                  const std::string& background = "#ffffff", float scroll_y = 0, float scale = 1.0f);
+                  const std::string& background = "#ffffff", float scroll_y = 0,
+                  float scale = 1.0f, int device = 1);
 
 // Same render, encoded into memory. The live view server needs a frame without
 // touching the filesystem on every repaint.

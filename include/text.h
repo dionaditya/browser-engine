@@ -12,6 +12,13 @@ namespace nordwind {
 
 struct Font {
     FT_Face face = nullptr;
+    // A second face over the same file, used only by HarfBuzz. Cairo's FT font
+    // face rescales the *face it was given* to the device pixel size while
+    // painting (20px becomes 40px at 2x); shaping through that same face then
+    // returns device-scaled advances, which is how text came out letter-spaced
+    // and re-spaced on every repaint on a Retina display. Shaping gets its own
+    // face so nothing outside can move its metrics.
+    FT_Face shape_face = nullptr;
     std::string path;
     float size_px = 0;
     float ascent = 0;   // px

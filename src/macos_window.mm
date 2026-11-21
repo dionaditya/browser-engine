@@ -203,13 +203,13 @@ using namespace nordwind;
 - (void)scrollWheel:(NSEvent*)e {
     CGFloat dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 10.0;
     if (dy == 0) return;
-    // Fast-scroll path: 1x while the wheel is moving, restored when it stops
-    // (checked by the frame timer).
-    if (_fullScale > 1.01) {
-        view_set_scale(_page, 1.0f);
-        _lowResScroll = YES;
-    }
     _lastScroll = [NSDate timeIntervalSinceReferenceDate];
+    // The frame is painted at the display's own scale, always. The old
+    // fast-scroll path dropped to 1x while the wheel moved and restored 2x when
+    // it stopped — but a 1x↔2x switch re-rasterises every glyph, and this
+    // engine's first frame at a new scale does not match the frames after it, so
+    // each wheel tick re-spaced the page's text. A slower, stable frame is worth
+    // more than a 4x cheaper one (measured: 137ms vs 509ms on getbootstrap).
     // AppKit reports a positive delta when content should move down (scroll up).
     [self repaintIfChanged:view_scroll(_page, (float)(-dy))];
 }

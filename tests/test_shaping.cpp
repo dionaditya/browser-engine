@@ -1,6 +1,9 @@
 #include "layout.h"
 #include "text.h"
 
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -54,5 +57,20 @@ int main() {
     check(!shape_text(*font, "\xE2\x86\x92").empty(), "UTF-8 arrow shapes to a glyph");
 
     if (failures == 0) std::printf("test_shaping: all checks passed\n");
-    return failures == 0 ? 0 : 1;
+        // Device scale must not move the advances. cairo's FT font face rescales the
+    // *same* FT_Face to the device pixel size while painting (a 20px font becomes
+    // 40px at 2x); shaping used to go through that face, so a Retina frame came
+    // out letter-spaced and every repaint re-spaced it — text 2x wide over a 1x
+    // layout, which is also why clicks landed on nothing. Shaping owns its own
+    // face, and this is the invariant that keeps it that way.
+    auto before = shape_text(*font, "Hello");
+    if (font->face) FT_Set_Char_Size(font->face, 0, 96 * 64, 72, 72);   // what cairo does at 2x
+    auto after = shape_text(*font, "Hello");
+    bool same = before.size() == after.size();
+    for (size_t i = 0; same && i < before.size(); ++i)
+        same = std::fabs(before[i].x - after[i].x) < 0.001f &&
+               std::fabs(before[i].advance - after[i].advance) < 0.001f;
+    check(same, "shaping advances do not follow the paint device scale");
+
+return failures == 0 ? 0 : 1;
 }

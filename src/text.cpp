@@ -146,6 +146,15 @@ Font* load_font(const std::string& path, float size_px) {
         return nullptr;
     }
     font->face = face;
+    // Shaping face: same file, same size, never handed to cairo.
+    FT_Face shape_face = nullptr;
+    if (FT_New_Face(g_ft, path.c_str(), 0, &shape_face) == 0) {
+        if (FT_Set_Char_Size(shape_face, 0, static_cast<FT_F26Dot6>(size_px * 64.0f), 72, 72) != 0) {
+            FT_Done_Face(shape_face);
+            shape_face = nullptr;
+        }
+    }
+    font->shape_face = shape_face;
     font->ascent = static_cast<float>(face->size->metrics.ascender) / 64.0f;
     font->descent = static_cast<float>(face->size->metrics.descender) / 64.0f;
     Font* raw = font.get();
@@ -155,14 +164,17 @@ Font* load_font(const std::string& path, float size_px) {
 
 std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
     std::vector<Glyph> out;
-    if (!font.face || utf8.empty()) return out;
+    // Never shape through `face`: cairo owns its size and moves it per device
+    // scale. `shape_face` is ours and stays at the design size.
+    FT_Face face = font.shape_face ? font.shape_face : font.face;
+    if (!face || utf8.empty()) return out;
 
     hb_buffer_t* buf = hb_buffer_create();
     hb_buffer_add_utf8(buf, utf8.c_str(), static_cast<int>(utf8.size()), 0,
                        static_cast<int>(utf8.size()));
     hb_buffer_guess_segment_properties(buf);
 
-    hb_font_t* hbfont = hb_ft_font_create_referenced(font.face);
+    hb_font_t* hbfont = hb_ft_font_create_referenced(face);
     hb_shape(hbfont, buf, nullptr, 0);
 
     unsigned int count = 0;
