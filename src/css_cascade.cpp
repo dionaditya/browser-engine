@@ -1872,6 +1872,7 @@ ComputedStyle style_of(const Node* n) {
     s.justify_content = get("justify-content", s.justify_content);
     s.align_items = get("align-items", s.align_items);
     s.justify_items = get("justify-items", s.justify_items);
+    s.align_content = get("align-content", s.align_content);
     s.align_self = get("align-self", s.align_self);
     s.flex_grow = get("flex-grow", s.flex_grow);
     s.flex_shrink = get("flex-shrink", s.flex_shrink);

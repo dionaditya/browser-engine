@@ -197,6 +197,142 @@ Rgba to_oklab(const Rgba& c) {
             0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_, c.a, true};
 }
 
+// ---- relative colours -----------------------------------------------------
+// `oklch(from <base> l c h / a)` and the oklab/rgb equivalents. A keyword
+// component (`l c h`, `l a b`, `r g b`) is taken from the base colour, a
+// literal overrides it. Bootstrap 6 builds every box-shadow this way
+// (`oklch(from var(--bs-sc) l c h / calc(.04 * …))`), so without it the layer
+// colour fails to parse and the shadow falls back to flat black.
+
+Rgba parse(const std::string& value, int depth);
+
+// Depth-aware split of the relative body on `/` and whitespace, so a nested
+// colour function such as `oklch(56% .26 288)` stays one token.
+std::vector<std::string> rel_parts(const std::string& body) {
+    std::vector<std::string> out;
+    std::string cur;
+    int depth = 0;
+    for (char c : body) {
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        if (depth == 0 && (c == '/' || std::isspace(static_cast<unsigned char>(c)))) {
+            if (!trim(cur).empty()) out.push_back(trim(cur));
+            cur.clear();
+            if (c == '/') out.push_back("/");
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!trim(cur).empty()) out.push_back(trim(cur));
+    return out;
+}
+
+// Numbers, `%`, `*`, `/`, `+`, `-` and parentheses: enough for
+// `calc(.04 * var(--x, 1))`, which is all a shadow alpha ever needs.
+double rel_factor(const std::string& s, size_t& i);
+
+double rel_product(const std::string& s, size_t& i) {
+    double v = rel_factor(s, i);
+    for (;;) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size() || (s[i] != '*' && s[i] != '/')) return v;
+        const char op = s[i++];
+        const double rhs = rel_factor(s, i);
+        v = op == '*' ? v * rhs : (rhs != 0.0 ? v / rhs : 0.0);
+    }
+}
+
+double rel_sum(const std::string& s, size_t& i) {
+    double v = rel_product(s, i);
+    for (;;) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size() || (s[i] != '+' && s[i] != '-')) return v;
+        const char op = s[i++];
+        const double rhs = rel_product(s, i);
+        v = op == '+' ? v + rhs : v - rhs;
+    }
+}
+
+double rel_factor(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i < s.size() && s[i] == '(') {
+        ++i;
+        const double v = rel_sum(s, i);
+        if (i < s.size() && s[i] == ')') ++i;
+        return v;
+    }
+    const size_t start = i;
+    while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '.' ||
+                            ((s[i] == '-' || s[i] == '+') && i == start)))
+        ++i;
+    const double v = i > start ? std::atof(s.substr(start, i - start).c_str()) : 0.0;
+    if (i < s.size() && s[i] == '%') {
+        ++i;
+        return v / 100.0;
+    }
+    return v;
+}
+
+// The alpha slot: a bare number, a percentage, or calc().
+double rel_alpha(const std::string& raw) {
+    std::string s = trim(raw);
+    if (s.empty()) return 1.0;
+    if (s.rfind("calc(", 0) == 0 && s.back() == ')') s = s.substr(5, s.size() - 6);
+    size_t i = 0;
+    return clamp01(rel_sum(s, i));
+}
+
+Rgba parse_relative(const std::string& fn, const std::string& body, int depth) {
+    const std::vector<std::string> parts = rel_parts(body);
+    if (parts.size() < 4) return {};
+    const Rgba base = parse(parts[0], depth + 1);
+    if (!base.ok) return {};
+    double alpha = base.a;
+    for (size_t k = 4; k + 1 < parts.size(); ++k) {
+        if (parts[k] == "/") {
+            alpha = rel_alpha(parts[k + 1]);
+            break;
+        }
+    }
+    const bool is_rgb = fn == "rgb" || fn == "rgba";
+    if (is_rgb) {
+        auto chan = [&](const std::string& t, char key, double from_base) {
+            if (t.size() == 1 && t[0] == key) return from_base;
+            double pct = 0;
+            if (percent(t, pct)) return pct * 255.0;
+            return num(t);
+        };
+        // Base channels as 0..255, like the legacy rgb() numbers.
+        return Rgba{clamp01(chan(parts[1], 'r', base.r * 255.0) / 255.0),
+                    clamp01(chan(parts[2], 'g', base.g * 255.0) / 255.0),
+                    clamp01(chan(parts[3], 'b', base.b * 255.0) / 255.0),
+                    clamp01(alpha), true};
+    }
+    if (fn != "oklab" && fn != "oklch") return {};
+    const Rgba lab = to_oklab(base);            // .r/.g/.b hold L/A/B
+    const double base_c = std::hypot(lab.g, lab.b);
+    const double base_h = std::atan2(lab.b, lab.g) * 180.0 / M_PI;
+    double L = lab.r, A = lab.g, B = lab.b;
+    auto comp = [](const std::string& t, char key, double from_base, double pct_scale) {
+        if (t.size() == 1 && t[0] == key) return from_base;
+        double pct = 0;
+        if (percent(t, pct)) return pct * pct_scale;
+        return num(t);
+    };
+    if (fn == "oklab") {
+        L = comp(parts[1], 'l', L, 1.0);
+        A = comp(parts[2], 'a', A, 0.4);
+        B = comp(parts[3], 'b', B, 0.4);
+    } else {
+        L = comp(parts[1], 'l', L, 1.0);
+        const double C = comp(parts[2], 'c', base_c, 0.4);
+        const double H = comp(parts[3], 'h', base_h, 360.0);
+        A = C * std::cos(H * M_PI / 180.0);
+        B = C * std::sin(H * M_PI / 180.0);
+    }
+    return oklab_to_rgb(L, A, B, clamp01(alpha));
+}
+
 // ---- named colours --------------------------------------------------------
 
 const std::map<std::string, Rgba>& named_table() {
@@ -484,6 +620,8 @@ Rgba parse(const std::string& raw, int depth) {
         return parse(parts[0], depth + 1);
     }
     if (fn == "color-mix") return parse_color_mix(body, depth);
+    if (body.rfind("from ", 0) == 0) return parse_relative(fn, body.substr(5), depth);
+    if (trim(body).rfind("from ", 0) == 0) return parse_relative(fn, trim(body).substr(5), depth);
 
     std::vector<std::string> args = color_args(body);
     if (args.empty()) return {};

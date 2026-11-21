@@ -78,17 +78,19 @@ table:    score=100.0 (baseline 100.0)
 Against Chromium at 1280x1200 the live pages currently score:
 
 ```
-getbootstrap.com   52.4   page height 1420 vs Chromium's 1425
-en.wikipedia.org   35.8
+getbootstrap.com   53.2   page height 1420 vs Chromium's 1425
+en.wikipedia.org   35.4
 www.python.org     17.9
 ```
 
 Bootstrap's docs homepage is the reference target and the one to look at first:
 navbar, grid hero, gradient band, SVG icons, buttons and footer land in the right
-places at the right size. What still costs points there is the type scale (the
-hero heading breaks at a different point and the paragraph is set in a narrower
-measure than Chromium's) and the centred masthead band coming out slightly short,
-which shifts every band below it.
+places at the right size: the hero is centred in its `100vh` grid band, the
+navbar's right cluster is flush with the container edge, and the button shadows
+are the faint `oklch(from …)` stacks Bootstrap declares. What still costs points
+is the type scale — the hero heading balances onto different lines and the
+paragraph measure is narrower than Chromium's — plus a 6px-shorter navbar, which
+shifts every band below it.
 
 ## Build
 

@@ -1008,7 +1008,6 @@ bool apply_transform(cairo_t* cr, const Box* box) {
 // screenshot scale without a full gaussian pass.
 void paint_box_shadow(cairo_t* cr, const Box* box, double radius) {
     const std::string raw = lowered(box->style.box_shadow);
-    if (raw.find("inset") != std::string::npos) return;
     // Split the layer list on top-level commas and paint the last one first.
     std::vector<std::string> layers;
     {
@@ -1045,6 +1044,8 @@ void paint_box_shadow(cairo_t* cr, const Box* box, double radius) {
         }
         std::vector<double> nums;
         Rgb colour{0, 0, 0, 0.25, true};
+        bool have_colour = false;
+        bool inset = false;
         for (const std::string& tok : toks) {
             const size_t lp = tok.find('(');
             const std::string head = lp == std::string::npos ? tok : tok.substr(0, lp);
@@ -1053,15 +1054,30 @@ void paint_box_shadow(cairo_t* cr, const Box* box, double radius) {
                 head.rfind("oklab", 0) == 0 || head.rfind("var", 0) == 0 ||
                 parse_color(tok).ok) {
                 const Rgb c = parse_color(tok);
-                if (c.ok) colour = c;
+                if (c.ok) {
+                    colour = c;
+                    have_colour = true;
+                }
                 continue;
             }
-            if (tok == "inset") continue;
+            if (tok == "inset") {
+                inset = true;
+                continue;
+            }
             const double v = tok.back() == '%' ? std::atof(tok.c_str()) * 0.0 : css_px(tok, 0);
             if (tok.back() == '%') continue;
             nums.push_back(v);
         }
+        if (inset) continue;  // inner shadows: not painted, but skip only this layer
         if (nums.size() < 2) continue;
+        // No colour token means `currentColor`; an unparseable one means we
+        // cannot paint the layer faithfully. Never fall back to flat black —
+        // that is what turned every Bootstrap button into a dark halo.
+        if (!have_colour) {
+            const Rgb cc = parse_color(box->style.color);
+            if (!cc.ok) continue;
+            colour = cc;
+        }
         const double dx = nums[0], dy = nums[1];
         const double blur = nums.size() > 2 ? nums[2] : 0.0;
         const double spread = nums.size() > 3 ? nums[3] : 0.0;

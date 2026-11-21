@@ -792,6 +792,12 @@ float intrinsic_width(const Box& b) {
     float inner = 0;
     bool first = true;
     for (const Box* c : b.children) {
+        // Absolutely/fixed positioned children are out of flow: they must not
+        // contribute to an ancestor's intrinsic width. Bootstrap's navbar
+        // search is `position:absolute; left:50%; margin-left:-140px` inside a
+        // right-aligned flex row, and counting it pushed every icon 140px left
+        // of the container edge.
+        if (is_abs_pos(c)) continue;
         float cw = intrinsic_width(*c);
         const std::string& w = c->style.width;
         if (!w.empty() && w != "auto" && w.find('%') == std::string::npos) {
@@ -1107,8 +1113,39 @@ float layout_grid(Box* box, float x, float y, float width) {
     // Placement pass: position each item inside its cell.
     const std::string& ai = box->style.align_items;
     const std::string& ji = box->style.justify_items;
+    const std::string& ac = box->style.align_content;
+
+    // Resolve the container height first: `align-content: normal` on a grid is
+    // `stretch`, so a single auto row grows to fill a definite container height
+    // and `align-items: center` then centres the item inside it. Without this
+    // a `min-height:100vh; place-items:center` hero pins its content to the top.
+    float rows_h = 0;
+    for (int r = 0; r < rows; ++r) rows_h += row_h[static_cast<size_t>(r)];
+    if (rows > 1) rows_h += row_gap * static_cast<float>(rows - 1);
+    float height = rows_h + box->padding_top + box->padding_bottom + box->border_width;
+    const float dh = declared_height(box);
+    if (dh >= 0) height = dh;
+    if (!box->style.min_height.empty() && box->style.min_height != "auto") {
+        const float mh = css_len(box->style.min_height, g_viewport_height, -1);
+        if (mh > 0) height = std::max(height, mh);
+    }
+    const bool explicit_rows =
+        !box->style.grid_template_rows.empty() && box->style.grid_template_rows != "none";
+    float slack = height - box->padding_top - box->padding_bottom - box->border_width - rows_h;
+    if (!explicit_rows && rows > 0 && slack > 0.5f &&
+        (ac.empty() || ac == "normal" || ac == "stretch")) {
+        const float share = slack / static_cast<float>(rows);
+        for (int r = 0; r < rows; ++r) row_h[static_cast<size_t>(r)] += share;
+        slack = 0;
+    }
+    float start_y = y + box->padding_top + box->border_width;
+    if (slack > 0.5f) {
+        if (ac == "center") start_y += slack / 2.0f;
+        else if (ac == "end" || ac == "flex-end") start_y += slack;
+    }
+
     std::vector<float> row_y(static_cast<size_t>(rows), 0.0f);
-    float acc = y + box->padding_top + box->border_width;
+    float acc = start_y;
     for (int r = 0; r < rows; ++r) {
         row_y[static_cast<size_t>(r)] = acc;
         acc += row_h[static_cast<size_t>(r)] + row_gap;
@@ -1140,13 +1177,7 @@ float layout_grid(Box* box, float x, float y, float width) {
         c->y = iy;
     }
 
-    box->height = (rows > 0 ? (acc - row_gap - y) : 0.0f) + box->padding_bottom + box->border_width;
-    const float dh = declared_height(box);
-    if (dh >= 0) box->height = dh;
-    if (!box->style.min_height.empty() && box->style.min_height != "auto") {
-        const float mh = css_len(box->style.min_height, g_viewport_height, -1);
-        if (mh > 0) box->height = std::max(box->height, mh);
-    }
+    box->height = height;
     return box->height;
 }
 
