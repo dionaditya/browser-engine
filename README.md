@@ -158,18 +158,28 @@ Both produce byte-compatible frames: the shim writes Skity's `kBGRA` +
 `kPremul_AlphaType` straight into the buffer the live view, scroll blit and
 `CGImage` already expect.
 
-Measured at 1280x900:
+Measured at 1280x900, cold load:
 
 ```
-                         cairo      skity
-raster fixture (480x550)  reference  mean |diff| 0.21/255, max 2   (0% pixels >8)
-getbootstrap.com          reference  mean |diff| 4.73/255, 5.2% >8  (text AA only)
-  paint_box               384 ms     800 ms   (gradients 316->591, text 30->136)
+                       cairo    skity
+raster fixture         ref      mean |diff| 0.21/255, max 2 (0% of pixels >8)
+getbootstrap.com       ref      mean |diff| 1.35/255, 2.6% >8 (glyph AA only)
+  frame draw           412 ms   879 ms
+wikipedia (50k px tall)
+  frame draw           363 ms   456 ms
+python.org
+  paint_box            400 ms   4.2 s   (text 2.0 s, backgrounds 2.3 s)
 ```
 
-So Skity is a *correctness* alternative here, not a speed win: its software
-gradient and glyph rasterisation are ~1.9x and ~4.5x slower than
-cairo+pixman on this page. The cascade (1.5 s) still dominates a load.
+Skity's software backend is a *correctness* alternative, not a speed win: its
+per-scanline path rasteriser and uncached glyph rasteriser are several times
+slower than cairo+pixman on text- and path-heavy pages. Two engine bugs found
+while measuring were worth more than any rasteriser choice: `opacity:0`
+elements used to build and composite a full-frame group, and every group copied
+the whole surface (Wikipedia's frame draw went 5.9 s -> 456 ms once groups were
+sized to the element box). The cascade still dominates a load: 1.2-3.6 s against
+Chromium's 120-330 ms on the same pages, because every rule is matched against
+every element. That index is the next fix, not the rasteriser.
 
 ## Build
 

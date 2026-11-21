@@ -98,6 +98,8 @@ struct _cairo {
     cairo_pattern_t* pattern = nullptr;
     cairo_surface_t* image = nullptr;
     double image_x = 0, image_y = 0;
+    // Device-space origin of a popped group's surface (see cairo_pop_group_to_source).
+    float group_gx = 0, group_gy = 0;
 
     double line_width = 1.0;
     cairo_fill_rule_t fill_rule = CAIRO_FILL_RULE_WINDING;
@@ -123,6 +125,9 @@ struct _cairo {
         std::unique_ptr<skity::Canvas> canvas;
         cairo_surface_t* target = nullptr;
         size_t stack_size = 0;
+        // Device-space origin of the group surface: groups are clipped to the
+        // current clip bounds, not to the whole frame.
+        int gx = 0, gy = 0;
     };
     std::vector<Group> groups;
 };
@@ -215,10 +220,17 @@ cairo_surface_t* cairo_image_surface_create(cairo_format_t format, int width, in
     s->width = width;
     s->height = height;
     s->stride = width * 4;
-    // A zero-filled buffer, like cairo's image surface.
-    std::vector<unsigned char> zeros(static_cast<size_t>(s->stride) * height, 0);
-    s->owned = skity::Data::MakeWithCopy(zeros.data(), zeros.size());
-    s->data = reinterpret_cast<unsigned char*>(const_cast<void*>(s->owned->RawData()));
+    // One zero-filled allocation, like cairo's image surface. (Copying a
+    // std::vector of zeros here cost 2x the memory and a full memcpy — on a
+    // 1280x20000 frame that alone was ~400 ms per group surface.)
+    const size_t bytes = static_cast<size_t>(s->stride) * height;
+    void* pixels = std::calloc(1, bytes);
+    if (!pixels) {
+        delete s;
+        return nullptr;
+    }
+    s->owned = skity::Data::MakeWithProc(pixels, bytes, [](const void* p, void*) { std::free(const_cast<void*>(p)); }, nullptr);
+    s->data = static_cast<unsigned char*>(pixels);
     s->pixmap = std::make_shared<skity::Pixmap>(s->owned, static_cast<size_t>(s->stride),
                                                 static_cast<uint32_t>(width),
                                                 static_cast<uint32_t>(height),
@@ -607,24 +619,31 @@ void cairo_paint_with_alpha(cairo_t* cr, double alpha) {
     if (cr->source == _cairo::SRC_IMAGE && cr->image) {
         auto bmp = wrap_bitmap(cr->image);
         if (!bmp) return;
+        if (cr->image->pixmap) cr->image->pixmap->NotifyPixelsChanged();
         auto img = skity::Image::MakeImage(cr->image->pixmap);
         if (!img) return;
         cr->canvas->Save();
         cr->canvas->Translate(static_cast<float>(cr->image_x), static_cast<float>(cr->image_y));
         const skity::Rect dst = rect_of(0, 0, cr->image->width, cr->image->height);
-        cr->canvas->DrawImageRect(img, dst, dst, skity::SamplingOptions(), &p);
+        cr->canvas->DrawImage(img, dst, skity::SamplingOptions(), &p);
         cr->canvas->Restore();
         return;
     }
     if (cr->source == _cairo::SRC_GROUP && cr->image) {
         // The group was rendered in device space; undo the page CTM so it lands
         // 1:1 on the target instead of being transformed a second time.
+        // The composite's alpha is explicit: reusing the current source colour's
+        // alpha (often 0 after a restore) made every group invisible.
+        skity::Paint gp;
+        gp.SetColor4f(skity::Color4f{1.f, 1.f, 1.f, static_cast<float>(alpha)});
+        p = gp;
+        if (cr->image->pixmap) cr->image->pixmap->NotifyPixelsChanged();
         auto img = skity::Image::MakeImage(cr->image->pixmap);
         if (!img) return;
         cr->canvas->Save();
         cr->canvas->ResetMatrix();
-        const skity::Rect dst = rect_of(0, 0, cr->image->width, cr->image->height);
-        cr->canvas->DrawImageRect(img, dst, dst, skity::SamplingOptions(), &p);
+        const skity::Rect dst = rect_of(cr->group_gx, cr->group_gy, cr->image->width, cr->image->height);
+        cr->canvas->DrawImage(img, dst, skity::SamplingOptions(), &p);
         cr->canvas->Restore();
         return;
     }
@@ -653,25 +672,77 @@ void cairo_paint_with_alpha(cairo_t* cr, double alpha) {
     cr->canvas->DrawPaint(p);
 }
 
-void cairo_push_group(cairo_t* cr) {
+namespace {
+
+// Start a group whose surface covers [gx,gx+gw) x [gy,gy+gh) in device pixels.
+void push_group_device(cairo_t* cr, int gx, int gy, int gw, int gh) {
     if (!cr) return;
     cairo_save(cr);
     const skity::Matrix matrix = cr->canvas->GetTotalMatrix();
     _cairo::Group g;
-    g.surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cr->target->width, cr->target->height);
-    if (!g.surf) return;
+    g.surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, gw, gh);
+    if (!g.surf) {
+        cairo_restore(cr);
+        return;
+    }
     g.surf->is_group = true;
     g.target = cr->target;
     g.stack_size = cr->stack.size();
-    // Park the parent canvas, then draw into a transparent surface of the same
-    // size with the same CTM — cairo's group semantics.
+    g.gx = gx;
+    g.gy = gy;
+    // Park the parent canvas, then draw into the group surface with the same
+    // CTM, shifted so the group's origin lands on (gx, gy).
     g.bitmap = std::move(cr->bitmap);
     g.canvas = std::move(cr->canvas);
     cr->target = g.surf;
     cr->bitmap = wrap_bitmap(g.surf);
     cr->canvas = skity::Canvas::MakeSoftwareCanvas(cr->bitmap.get());
-    cr->canvas->SetMatrix(matrix);
+    // Device-space offset applied *after* the page CTM: M' = T(-gx,-gy) · M.
+    cr->canvas->SetMatrix(skity::Matrix::Translate(static_cast<float>(-gx),
+                                                  static_cast<float>(-gy)) * matrix);
     cr->groups.push_back(std::move(g));
+}
+
+}  // namespace
+
+void cairo_push_group(cairo_t* cr) {
+    if (!cr) return;
+    // Cairo sizes a group to the clip extents. Copying the whole frame instead
+    // made every `opacity < 1` element on a 1280x20000 page allocate (and later
+    // composite) 100 MB.
+    int gx = 0, gy = 0, gw = cr->target->width, gh = cr->target->height;
+    const skity::Rect clip = cr->canvas->GetGlobalClipBounds();
+    if (!clip.IsEmpty() && clip.Width() < static_cast<float>(gw) * 0.98f &&
+        clip.Height() < static_cast<float>(gh) * 0.98f) {
+        gx = std::max(0, static_cast<int>(std::floor(clip.Left())) - 1);
+        gy = std::max(0, static_cast<int>(std::floor(clip.Top())) - 1);
+        const int x1 = std::min(gw, static_cast<int>(std::ceil(clip.Right())) + 1);
+        const int y1 = std::min(gh, static_cast<int>(std::ceil(clip.Bottom())) + 1);
+        if (x1 > gx && y1 > gy) {
+            gw = x1 - gx;
+            gh = y1 - gy;
+        }
+    }
+    push_group_device(cr, gx, gy, gw, gh);
+}
+
+// nordwind's hook: bound the group to the element's box instead of the clip.
+// An 18x18 translucent icon with no clip otherwise composites the whole frame.
+void nw_skity_push_group_rect(cairo_t* cr, double x, double y, double w, double h) {
+    if (!cr) return;
+    double x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    cairo_user_to_device(cr, &x0, &y0);
+    cairo_user_to_device(cr, &x1, &y1);
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    // Room for shadows, blur and sub-pixel edges; the box itself is exact.
+    const double pad = 24.0;
+    int gx = std::max(0, static_cast<int>(std::floor(x0 - pad)));
+    int gy = std::max(0, static_cast<int>(std::floor(y0 - pad)));
+    int gx1 = std::min(cr->target->width, static_cast<int>(std::ceil(x1 + pad)));
+    int gy1 = std::min(cr->target->height, static_cast<int>(std::ceil(y1 + pad)));
+    if (gx1 <= gx || gy1 <= gy) return;
+    push_group_device(cr, gx, gy, gx1 - gx, gy1 - gy);
 }
 
 void cairo_pop_group_to_source(cairo_t* cr) {
@@ -681,9 +752,14 @@ void cairo_pop_group_to_source(cairo_t* cr) {
     cr->target = g.target;
     cr->bitmap = std::move(g.bitmap);
     cr->canvas = std::move(g.canvas);
+    // Resolve the group's pixels before they are read back as an image: the
+    // software canvas batches work until a flush.
+    if (cr->canvas) cr->canvas->Flush();
     cairo_restore(cr);
     cr->source = _cairo::SRC_GROUP;
     cr->image = g.surf;
+    cr->group_gx = static_cast<float>(g.gx);
+    cr->group_gy = static_cast<float>(g.gy);
     cr->image_x = 0;
     cr->image_y = 0;
     cr->pattern = nullptr;
@@ -776,3 +852,9 @@ void cairo_show_glyphs(cairo_t* cr, const cairo_glyph_t* glyphs, int num_glyphs)
 }
 
 }  // extern "C"
+
+namespace nordwind {
+void nw_push_group_rect(cairo_t* cr, double x, double y, double w, double h) {
+    nw_skity_push_group_rect(cr, x, y, w, h);
+}
+}  // namespace nordwind

@@ -4,6 +4,10 @@
 #include <string>
 #include <vector>
 
+// Matches cairo.h's own typedef, so this header works with either backend.
+struct _cairo;
+typedef struct _cairo cairo_t;
+
 namespace nordwind {
 
 // Rasterises a laid-out page into a PNG file via cairo's image surface.
@@ -45,6 +49,11 @@ bool paint_rows_into(std::vector<unsigned char>& out, int stride, int width, int
 // translate) — it is viewport-anchored, so a scrolled frame cannot blit it.
 void paint_chrome_into(std::vector<unsigned char>& out, int stride, int width, int height,
                        const Layout& layout, float scroll_y, int device);
+
+// Start an opacity group. Both backends implement this: Skity's software canvas
+// has no cheap full-frame layer, so it bounds the group to the element's box;
+// cairo ignores the hint and uses its clip extents.
+void nw_push_group_rect(cairo_t* cr, double x, double y, double w, double h);
 
 // Same render as a raw buffer for a native window: premultiplied ARGB32, which
 // is BGRA byte order on little-endian (cairo's own layout, so a CGImage can

@@ -67,6 +67,8 @@ set(NW_INCLUDES ${NW_ENV}/include ${NW_ENV}/include/freetype2
                 ${NW_ENV}/include/harfbuzz ${NW_ENV}/include/libpng16)
 if(NOT NW_RASTER STREQUAL "skity")
   list(APPEND NW_INCLUDES ${NW_ENV}/include/cairo ${NW_ENV}/include/pixman-1)
+  file(GLOB NW_CAIRO_SOURCES CONFIGURE_DEPENDS src/raster/cairo/*.cpp)
+  list(APPEND NW_SOURCES ${NW_CAIRO_SOURCES})
 endif()
 
 # Prefer the prefix we were given; fall back to the platform search path (so a

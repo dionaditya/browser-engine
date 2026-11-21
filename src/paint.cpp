@@ -1317,9 +1317,13 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     if (!box->style.opacity.empty()) {
         opacity = std::min(1.0, std::max(0.0, num(box->style.opacity)));
     }
+    // opacity:0 paints nothing. Without this the element still built a group
+    // (a full-frame surface when no clip was active) and composited it — four
+    // hidden checkboxes on the Wikipedia Cairo article cost 1.8s.
+    if (opacity <= 0.001) return;
     const bool grouped = opacity < 0.999;
     cairo_save(cr);
-    if (grouped) cairo_push_group(cr);
+    if (grouped) nw_push_group_rect(cr, box->x, box->y, box->width, box->height);
 
     // `transform` wraps the element *and* its subtree. Applied around
     // transform-origin in page coordinates; cairo post-multiplies the CTM, so a
