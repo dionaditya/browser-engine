@@ -72,6 +72,10 @@ struct Layout {
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url = "");
 
+// Deepest box containing the point, searched in paint order (later siblings win),
+// which is what `--click x,y` dispatches at.
+const Box* box_at(const Box* root, float x, float y, float scroll_y = 0);
+
 // Walks a finished box tree and copies each element's border box into its Node,
 // which is what the JS shim reads for offsetWidth / getBoundingClientRect.
 void publish_geometry(const Box* root);

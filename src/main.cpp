@@ -97,6 +97,8 @@ int main(int argc, char** argv) {
     bool dump_none = false;
     bool dump_boxes = false;
     bool dump_hidden = false;
+    std::string click_at, hover_at;
+    float scroll_y = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -116,6 +118,16 @@ int main(int argc, char** argv) {
         } else if (a == "--anim-time" && i + 1 < argc) {
             // Freeze CSS animations at N seconds (default 0 = first frame).
             setenv("NW_ANIM_TIME", argv[++i], 1);
+        } else if (a == "--click" && i + 1 < argc) {
+            // Dispatch a real click at viewport coordinates after layout.
+            click_at = argv[++i];
+        } else if (a == "--hover" && i + 1 < argc) {
+            hover_at = argv[++i];
+        } else if (a == "--scroll" && i + 1 < argc) {
+            scroll_y = static_cast<float>(std::atoi(argv[++i]));
+        } else if (a == "--dialogs" && i + 1 < argc) {
+            // accept | dismiss: what alert/confirm/prompt answer.
+            setenv("NW_DIALOGS", argv[++i], 1);
         } else if ((a == "--vh" || a == "--viewport-height") && i + 1 < argc) {
             // `vh` units need a real viewport height to resolve against; without
             // this a page laid out for a 1200px-tall window is measured against
@@ -207,6 +219,50 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // ---- input: hover / click -------------------------------------------
+    auto parse_xy = [](const std::string& spec, float& px, float& py) {
+        const size_t comma = spec.find(',');
+        if (comma == std::string::npos) return false;
+        px = static_cast<float>(std::atof(spec.substr(0, comma).c_str()));
+        py = static_cast<float>(std::atof(spec.substr(comma + 1).c_str()));
+        return true;
+    };
+    auto relayout_now = [&] {
+        apply_cascade(doc.get(), *sheet_ptr);
+        auto l = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
+        if (l && l->root) layout = std::move(l);
+    };
+
+    float hx = 0, hy = 0;
+    if (!hover_at.empty() && parse_xy(hover_at, hx, hy)) {
+        const Box* hit = box_at(layout->root, hx, hy, scroll_y);
+        if (hit) {
+            set_hover_node(hit->node);
+            relayout_now();
+            std::printf("nordwind: hover at %g,%g -> <%s>\n", hx, hy,
+                        hit->node ? hit->node->tag.c_str() : "?");
+        }
+    }
+
+    float cx = 0, cy = 0;
+    if (!click_at.empty() && parse_xy(click_at, cx, cy)) {
+        const Box* hit = box_at(layout->root, cx, cy, scroll_y);
+        Node* target = hit ? const_cast<Node*>(hit->node) : nullptr;
+        if (target && js_available()) {
+            set_hover_node(target);
+            js_dispatch(target, "mousemove", cx, cy);
+            js_dispatch(target, "mousedown", cx, cy);
+            js_dispatch(target, "mouseup", cx, cy);
+            js_dispatch(target, "click", cx, cy);
+            std::printf("nordwind: click at %g,%g -> <%s class=\"%s\">\n", cx, cy,
+                        target->tag.c_str(), target->get_attr("class").c_str());
+            relayout_now();   // the handler may have mutated the DOM
+        } else {
+            std::printf("nordwind: click at %g,%g hit no element\n", cx, cy);
+        }
+    }
+    js_shutdown();
+
     if (dump_hidden) {
         std::function<size_t(const Node*)> chars = [&](const Node* n) -> size_t {
             size_t s = n->type == NodeType::Text ? n->text.size() : 0;
@@ -292,7 +348,7 @@ int main(int argc, char** argv) {
     const int max_height = 20000;
     const int paint_h = height > 0 ? std::min(height, max_height) : 1;
 
-    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff")) {
+    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", scroll_y)) {
         std::fprintf(stderr, "nordwind: paint failed\n");
         return 1;
     }

@@ -94,6 +94,21 @@ void walk_css(const Node* n, const std::string& base_url, std::string& out,
 }  // namespace
 
 bool fetch_url(const std::string& url, std::string& body, std::string& error) {
+    // file:// URLs are read directly; libcurl is happy to do it, but the
+    // sandboxed engine asks for them when a local page loads a local script and
+    // the path may be relative to cwd.
+    if (url.rfind("file://", 0) == 0) {
+        const std::string path = url.substr(7);
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            error = "cannot open " + path;
+            return false;
+        }
+        std::stringstream ss;
+        ss << in.rdbuf();
+        body = ss.str();
+        return true;
+    }
     static const bool inited = [] {
         curl_global_init(CURL_GLOBAL_DEFAULT);
         return true;

@@ -396,6 +396,7 @@ bool has_descendant_match(const Node* n, const std::string& arg) {
 // Defined below with the cascade context; :hover/:focus only match when the
 // caller forces the state.
 bool state_forced(const std::string& name);
+const Node* hover_node_for_cascade();
 
 bool match_pseudo(const Node* n, const Pseudo& p) {
     const std::string& name = p.name;
@@ -462,9 +463,21 @@ bool match_pseudo(const Node* n, const Pseudo& p) {
     if (name == "target") return state_forced("target");
     if (name == "hover" || name == "focus" || name == "focus-visible" || name == "focus-within" ||
         name == "active" || name == "visited") {
-        // Interactive states never arise in a static render unless the caller
-        // asks for one (`NW_STATE=hover,focus`), which is how a hover/focus
-        // shot is taken without an input pipeline.
+        // Real pointer state: the CLI hit-tests `--hover x,y` / `--click x,y`
+        // and records the element here. `:hover` matches the element and its
+        // ancestors (as in a browser); `:focus`/`:focus-within` only that
+        // subtree. `NW_STATE=hover` still forces the state globally for a
+        // static screenshot.
+        const Node* h = hover_node_for_cascade();
+        if (h && (name == "hover" || name == "active")) {
+            for (const Node* p = h; p; p = p->parent)
+                if (p == n) return true;
+        } else if (h && name == "focus-within") {
+            for (const Node* p = h; p; p = p->parent)
+                if (p == n) return true;
+        } else if (h && (name == "focus" || name == "focus-visible")) {
+            if (n == h) return true;
+        }
         return state_forced(name);
     }
     if (name == "user-invalid" || name == "invalid" || name == "valid" || name == "indeterminate" ||
@@ -1184,6 +1197,13 @@ struct Candidate {
 // Interactive states a static render can be asked to fake: `NW_STATE=hover`
 // (or `--state hover,focus`) makes :hover/:focus rules match, which is the only
 // way to screenshot a hover style without an input pipeline.
+namespace {
+// Element under the synthetic pointer (`--hover`), or nullptr.
+const Node* g_hover_node = nullptr;
+}  // namespace
+
+const Node* hover_node_for_cascade() { return g_hover_node; }
+
 bool state_forced(const std::string& name) {
     const char* env = std::getenv("NW_STATE");
     if (!env || !*env) return false;
@@ -1338,7 +1358,8 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
     const std::string tag = lower(n->tag);
     // Document metadata never generates a box.
     static const char* none_tags[] = {"head", "script", "style", "title", "meta", "link", "base",
-                                      "template", "noscript", "param", "source", "track"};
+                                      "template", "noscript", "param", "source", "track",
+                                      "option", "optgroup", "datalist"};
     for (const char* t : none_tags) {
         if (tag == t) {
             style["display"] = "none";
@@ -1363,6 +1384,83 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
     bool block = false;
     for (const char* t : block_tags)
         if (tag == t) block = true;
+    // Form controls are styled before the inline-block dispatch below, which
+    // returns early and would skip every control rule.
+    // ---- form controls ---------------------------------------------------
+    // The UA sheet gives controls a grey keyline, a small padding box and the
+    // system UI font. Without it a <button>/<input> renders as bare text.
+    if (tag == "input" || tag == "select" || tag == "textarea" || tag == "button") {
+        style["font-size"] = "13.3333px";
+        style["font-family"] = "sans-serif";
+        style["color"] = "#000000";
+        // Per-side widths: the UA map bypasses shorthand expansion, and the
+        // painter reads the four sides, not `border-width`.
+        for (const char* side : {"top", "right", "bottom", "left"}) {
+            style[std::string("border-") + side + "-width"] = "1px";
+            style[std::string("border-") + side + "-color"] = "#767676";
+        }
+        style["border-style"] = "solid";
+        style["padding-top"] = "1px";
+        style["padding-bottom"] = "1px";
+        style["padding-left"] = "2px";
+        style["padding-right"] = "2px";
+        style["background"] = "#ffffff";
+        if (tag == "button" || tag == "select") {
+            style["padding-left"] = "6px";
+            style["padding-right"] = "6px";
+            style["background"] = "#efefef";
+            style["text-align"] = "center";
+        }
+        if (tag == "textarea") {
+            style["width"] = "20em";
+            style["height"] = "4em";
+            style["white-space"] = "pre-wrap";
+        }
+        // Typed inputs are painted as widgets, not as a text field.
+        const std::string type = lower(n->get_attr("type"));
+        if (tag == "input") {
+            if (type == "checkbox" || type == "radio") {
+                style["width"] = "13px";
+                style["height"] = "13px";
+                style["padding-left"] = style["padding-right"] = "0";
+                style["padding-top"] = style["padding-bottom"] = "0";
+                style["margin-top"] = "3px";
+                style["margin-bottom"] = "3px";
+                style["margin-left"] = "3px";
+                style["margin-right"] = "3px";
+                style["background"] = "#ffffff";
+            } else if (type == "range") {
+                style["width"] = "129px";
+                style["height"] = "16px";
+                style["padding-left"] = style["padding-right"] = "0";
+                for (const char* side : {"top", "right", "bottom", "left"})
+                    style[std::string("border-") + side + "-width"] = "0";
+                style["background"] = "transparent";
+            } else if (type == "color") {
+                style["width"] = "44px";
+                style["height"] = "23px";
+                style["padding-left"] = "1px";
+                style["padding-right"] = "1px";
+            } else if (type == "submit" || type == "reset" || type == "button") {
+                style["padding-left"] = "6px";
+                style["padding-right"] = "6px";
+                style["background"] = "#efefef";
+                style["text-align"] = "center";
+            }
+        }
+    }
+    if (tag == "progress" || tag == "meter") {
+        style["width"] = "160px";
+        style["height"] = "16px";
+        for (const char* side : {"top", "right", "bottom", "left"}) {
+            style[std::string("border-") + side + "-width"] = "1px";
+            style[std::string("border-") + side + "-color"] = "#767676";
+        }
+        style["background"] = "#f0f0f0";
+        style["padding-top"] = style["padding-bottom"] = "0";
+        style["padding-left"] = style["padding-right"] = "0";
+    }
+
     for (const char* t : inline_block_tags)
         if (tag == t) {
             style["display"] = "inline-block";
@@ -1947,5 +2045,9 @@ ComputedStyle style_of(const Node* n) {
     }
     return s;
 }
+
+// Synthetic pointer state (public: the CLI hit-tests and sets it).
+void set_hover_node(const Node* n) { g_hover_node = n; }
+const Node* hover_node() { return g_hover_node; }
 
 }  // namespace nordwind

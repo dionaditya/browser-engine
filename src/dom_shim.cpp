@@ -30,22 +30,93 @@ const char* const kDomShim = R"NW_SHIM((function () {
   }
 
   // ---- events -------------------------------------------------------------
-  var listeners = new WeakMap();
-  function addListener(el, type, fn) {
-    if (typeof fn !== 'function') return;
-    var map = listeners.get(el);
-    if (!map) { map = {}; listeners.set(el, map); }
-    (map[type] || (map[type] = [])).push(fn);
+  // Capture down the ancestor chain, then target, then bubble back up. React
+  // and every modal library depend on target/currentTarget, preventDefault and
+  // stopPropagation being real, so this is a proper propagation path rather
+  // than a single-element dispatch.
+  // Listeners are keyed by the *handle*, not by the wrapper object: every
+  // `getElementById` call builds a fresh wrapper, so a WeakMap keyed on the
+  // object lost every listener registered on a previous wrapper.
+  var listenerMap = {};
+  function listenerKey(el) {
+    if (!el) return 'x';
+    if (el === globalThis) return 'w';
+    if (el.__h !== undefined) return String(el.__h);
+    return 'd';
   }
-  function fire(el, type, detail) {
-    var ev = { type: type, target: el, currentTarget: el, defaultPrevented: false,
-               detail: detail, preventDefault: function () { this.defaultPrevented = true; },
-               stopPropagation: function () {} };
-    var map = listeners.get(el);
-    if (map && map[type]) map[type].slice().forEach(function (fn) { try { fn.call(el, ev); } catch (e) { __nw_log('listener: ' + e); } });
-    if (el && el['on' + type]) { try { el['on' + type](ev); } catch (e) {} }
+  function addListener(el, type, fn, opts) {
+    if (typeof fn !== 'function') return;
+    var k = listenerKey(el);
+    var map = listenerMap[k] || (listenerMap[k] = {});
+    var capture = !!(opts === true || (opts && opts.capture));
+    (map[type] || (map[type] = [])).push({ fn: fn, capture: capture });
+  }
+  function listenersFor(el, type) {
+    var map = listenerMap[listenerKey(el)];
+    return map ? map[type] : null;
+  }
+  function makeEvent(type, props) {
+    var ev = {
+      type: type, bubbles: true, cancelable: true, defaultPrevented: false,
+      target: null, currentTarget: null, eventPhase: 0, timeStamp: 0,
+      _stop: false, _immediate: false,
+      preventDefault: function () { this.defaultPrevented = true; this.returnValue = false; },
+      stopPropagation: function () { this._stop = true; },
+      stopImmediatePropagation: function () { this._stop = true; this._immediate = true; }
+    };
+    if (props) for (var k in props) ev[k] = props[k];
+    ev.returnValue = true;
     return ev;
   }
+  function pathOf(el) {
+    var path = [], n = el;
+    while (n) {
+      path.push(n);
+      n = (n === globalThis.document || n === globalThis) ? null : n.parentNode;
+    }
+    // The document takes the bubble after <html>, and window after that —
+    // React 18 delegates at its root container, but Bootstrap-style widgets
+    // listen on `document`.
+    if (path[path.length - 1] !== globalThis.document) path.push(globalThis.document);
+    path.push(globalThis);
+    return path;
+  }
+  function invoke(el, ev, capture) {
+    if (!el) return;
+    ev.currentTarget = el;
+    ev.eventPhase = capture ? 1 : 2;
+    var arr0 = listenersFor(el, ev.type);
+    if (arr0) {
+      var arr = arr0.slice();
+      for (var i = 0; i < arr.length; i++) {
+        if (!!arr[i].capture !== !!capture) continue;
+        try { arr[i].fn.call(el, ev); } catch (e) { __nw_log('listener: ' + e); }
+        if (ev._immediate) return;
+      }
+    }
+    if (!capture) {
+      var h = el['on' + ev.type];
+      if (typeof h === 'function') { try { h.call(el, ev); } catch (e) {} }
+    }
+  }
+  function fire(el, type, props, noBubble) {
+    var ev = makeEvent(type, props);
+    ev.target = el;
+    var path = pathOf(el);
+    for (var i = path.length - 1; i > 0 && !ev._stop; i--) invoke(path[i], ev, true);
+    if (!ev._stop) invoke(el, ev, false);
+    if (!noBubble && ev.bubbles !== false) {
+      for (var j = 1; j < path.length && !ev._stop; j++) invoke(path[j], ev, false);
+    }
+    return ev;
+  }
+  // Host entry point: `--click` / `--hover` dispatch at the hit-tested element.
+  globalThis.__nw_dispatch = function (h, type, extra) {
+    var el = makeElement(h);
+    var props = { bubbles: true, cancelable: true, clientX: extra && extra.x, clientY: extra && extra.y,
+                  button: 0, buttons: type === 'mousedown' ? 1 : 0 };
+    return fire(el, type, props);
+  };
 
   // ---- timers -------------------------------------------------------------
   var timers = [];
@@ -111,6 +182,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
   // ---- elements -----------------------------------------------------------
   // One prototype for every element; each object carries only its handle.
   var ElementProto = {};
+  // One wrapper object per node handle. React (and every framework that keeps
+  // state on the node) stores expandos on the element object; handing out a
+  // fresh wrapper per access lost them, so `target.__reactFiber$…` was
+  // undefined during event dispatch and nothing re-rendered.
+  var wrapperCache = {};
   function makeElement(h) {
     if (h === null || h === undefined) return null;
     // Handle 0 means "no node" — the natives return it for a miss. It used to
@@ -121,8 +197,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
     var tag = '';
     try { tag = __nw_tag(h); } catch (e) { return null; }
     if (!tag || tag === '#document') return document;
+    var cached = wrapperCache[h];
+    if (cached) return cached;
     var el = Object.create(ElementProto);
     el.__h = h;
+    wrapperCache[h] = el;
     return el;
   }
 
@@ -202,6 +281,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
   }
 
   var shared = {
+    get ownerDocument() { return document; },
     get nodeType() { return 1; },
     get nodeName() { return (__nw_tag(this.__h) || '').toUpperCase(); },
     get tagName() { return (__nw_tag(this.__h) || '').toUpperCase(); },
@@ -312,15 +392,36 @@ const char* const kDomShim = R"NW_SHIM((function () {
       while (n) { if (n.matches && n.matches(sel)) return n; n = n.parentElement; }
       return null;
     },
-    addEventListener: function (type, fn) { addListener(this, type, fn); },
+    addEventListener: function (type, fn, opts) { addListener(this, type, fn, opts); },
     removeEventListener: function (type, fn) {
-      var map = listeners.get(this);
-      if (map && map[type]) { var i = map[type].indexOf(fn); if (i >= 0) map[type].splice(i, 1); }
+      var arr = listenersFor(this, type);
+      if (!arr) return;
+      for (var i = 0; i < arr.length; i++) if (arr[i].fn === fn) { arr.splice(i, 1); return; }
     },
-    dispatchEvent: function (ev) { return fire(this, ev.type, ev.detail); },
+    dispatchEvent: function (ev) {
+      var r = fire(this, ev.type, ev, false);
+      return !r.defaultPrevented;
+    },
     click: function () { fire(this, 'click'); },
     focus: function () { fire(this, 'focus'); },
     blur: function () { fire(this, 'blur'); },
+    // <dialog>: showModal()/close() toggle `open` and mark the element so the
+    // painter draws the ::backdrop layer under it. `returnValue` and the close
+    // event are what modal libraries listen for.
+    showModal: function () {
+      __nw_attr_set(this.__h, 'open', '');
+      __nw_attr_set(this.__h, 'data-nw-modal', '1');
+      this.__open = true;
+      fire(this, 'open', {});
+    },
+    show: function () { __nw_attr_set(this.__h, 'open', ''); this.__open = true; fire(this, 'open', {}); },
+    close: function (v) {
+      if (v !== undefined) this.returnValue = String(v);
+      __nw_attr_remove(this.__h, 'open');
+      __nw_attr_remove(this.__h, 'data-nw-modal');
+      this.__open = false;
+      fire(this, 'close', {});
+    },
     scrollIntoView: function () {},
     setSelectionRange: function () {},
     select: function () {},
@@ -340,6 +441,36 @@ const char* const kDomShim = R"NW_SHIM((function () {
       else fire(this, 'error');
     }
   };
+
+  // DOM constructor identities. Libraries (React 18 included) test
+  // `node instanceof HTMLElement` / `document instanceof Document`, and an
+  // undefined right-hand side throws "invalid 'instanceof' right operand"
+  // inside React's scheduler. Each pseudo-constructor answers through
+  // Symbol.hasInstance because wrappers are plain `Object.create(ElementProto)`.
+  function domCtor(name, test) {
+    var C = function () {};
+    C.prototype = ElementProto;
+    try { Object.defineProperty(C, Symbol.hasInstance, { value: test }); } catch (e) {}
+    globalThis[name] = C;
+    return C;
+  }
+  domCtor('Node', function (o) { return !!o && o.__h !== undefined; });
+  domCtor('Element', function (o) { return !!o && o.__h !== undefined && o.__h !== 0; });
+  domCtor('HTMLElement', function (o) { return !!o && o.__h !== undefined && o.__h !== 0; });
+  domCtor('SVGElement', function (o) { return !!o && o.__h !== undefined && o.__h !== 0; });
+  domCtor('HTMLIFrameElement', function (o) { return !!o && o.__h !== undefined; });
+  domCtor('HTMLInputElement', function (o) { return !!o && o.__h !== undefined; });
+  domCtor('HTMLButtonElement', function (o) { return !!o && o.__h !== undefined; });
+  domCtor('Document', function (o) { return o === document || (o && o.nodeType === 9); });
+  domCtor('DocumentFragment', function (o) { return !!o && !!o.__frag; });
+  domCtor('Text', function (o) { return !!o && !!o.__text; });
+  domCtor('HTMLDocument', function (o) { return o === document; });
+  domCtor('Window', function (o) { return o === globalThis; });
+  domCtor('HTMLCollection', function (o) { return !!o && Array.isArray(o); });
+  domCtor('NodeList', function (o) { return !!o && Array.isArray(o); });
+  domCtor('Event', function (o) { return !!o && typeof o.type === 'string' && 'bubbles' in o; });
+  domCtor('MouseEvent', function (o) { return !!o && typeof o.type === 'string'; });
+  domCtor('CustomEvent', function (o) { return !!o && typeof o.type === 'string'; });
 
   // Attributes that browsers reflect as element properties.
   var reflected = { src: 1, href: 1, rel: 1, type: 1, media: 1, title: 1, alt: 1, width: 1, height: 1,
@@ -605,9 +736,24 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.scrollTo = function () {};
   globalThis.scrollBy = function () {};
   globalThis.history = { pushState: function () {}, replaceState: function () {}, back: function () {}, forward: function () {}, go: function () {}, state: null, length: 1 };
-  globalThis.alert = function () {};
-  globalThis.confirm = function () { return false; };
-  globalThis.prompt = function () { return null; };
+  // ---- dialogs ------------------------------------------------------------
+  // There is no user, so alert/confirm/prompt are policy: everything is logged,
+  // `confirm` answers false and `prompt` null unless the host was told to
+  // accept (`--dialogs=accept`).
+  var NW_DIALOGS = '@NW_DIALOG_POLICY@';
+  function dialogPolicy() { return NW_DIALOGS; }
+  globalThis.alert = function (msg) {
+    __nw_log('alert: ' + msg);
+  };
+  globalThis.confirm = function (msg) {
+    __nw_log('confirm: ' + msg);
+    return dialogPolicy().indexOf('accept') >= 0;
+  };
+  globalThis.prompt = function (msg, def) {
+    __nw_log('prompt: ' + msg);
+    if (dialogPolicy().indexOf('accept') < 0) return null;
+    return def === undefined ? '' : String(def);
+  };
   globalThis.open = function () { return null; };
   globalThis.close = function () {};
   globalThis.focus = function () {};
@@ -643,6 +789,90 @@ const char* const kDomShim = R"NW_SHIM((function () {
     this.addEventListener = function () {};
   };
   globalThis.CustomEvent = function (type, init) { this.type = type; this.detail = init && init.detail; };
+
+  // ---- workers ------------------------------------------------------------
+  // One JS context, so a Worker runs its script in the same sandbox: no
+  // parallelism, no separate globals beyond the `self` object we hand it, but
+  // message plumbing, onmessage and termination behave like a Worker.
+  globalThis.Worker = function (url) {
+    var self = this, scope = {};
+    this.onmessage = null; this.onerror = null;
+    this.__listeners = {};
+    this.postMessage = function (data) {
+      var ev = { data: data, target: scope };
+      if (typeof scope.onmessage === 'function') { try { scope.onmessage(ev); } catch (e) { __nw_log('worker: ' + e); } }
+    };
+    this.terminate = function () { self.__dead = true; };
+    this.addEventListener = function (t, fn) { (self.__listeners[t] || (self.__listeners[t] = [])).push(fn); };
+    this.removeEventListener = function () {};
+    scope.importScripts = function () {};
+    scope.postMessage = function (data) {
+      var ev = { data: data };
+      if (typeof self.onmessage === 'function') self.onmessage(ev);
+      (self.__listeners.message || []).forEach(function (fn) { try { fn(ev); } catch (e) {} });
+    };
+    scope.close = function () { self.__dead = true; };
+    var src = __nw_fetch(resolveURL(url));
+    if (src) {
+      try {
+        (new Function('self', 'postMessage', 'onmessage', src))(scope, scope.postMessage, null);
+        if (typeof scope.onmessage === 'function') self.onmessage = function (ev) { scope.onmessage(ev); };
+      } catch (e) { __nw_log('worker load: ' + e); }
+    }
+  };
+
+  // ---- service worker -----------------------------------------------------
+  // Registration resolves (pages that gate on it keep booting) and the Cache
+  // API is backed by an in-memory map. Nothing survives the process, and no
+  // fetch is intercepted: `fetch` events are recorded, not honoured.
+  if (!globalThis.navigator) globalThis.navigator = {};
+  var __swCaches = {};
+  function makeCache(name) {
+    var store = __swCaches[name] || (__swCaches[name] = {});
+    return {
+      put: function (req, res) { store[String(req && req.url || req)] = res; return Promise.resolve(); },
+      match: function (req) { return Promise.resolve(store[String(req && req.url || req)]); },
+      add: function (req) { return this.put(req, { url: String(req) }); },
+      addAll: function (list) { var self = this; return Promise.all((list || []).map(function (r) { return self.add(r); })); },
+      delete: function (req) { delete store[String(req && req.url || req)]; return Promise.resolve(true); },
+      keys: function () { return Promise.resolve(Object.keys(store)); }
+    };
+  }
+  globalThis.caches = {
+    open: function (name) { return Promise.resolve(makeCache(name || 'default')); },
+    match: function (req) { return Promise.resolve(Object.keys(__swCaches).map(function (n) { return __swCaches[n][String(req && req.url || req)]; }).filter(Boolean)[0]); },
+    keys: function () { return Promise.resolve(Object.keys(__swCaches)); },
+    delete: function (name) { delete __swCaches[name]; return Promise.resolve(true); }
+  };
+  if (!globalThis.navigator.serviceWorker) {
+    globalThis.navigator.serviceWorker = {
+      controller: null,
+      ready: Promise.resolve({ active: { state: 'activated', postMessage: function () {} } }),
+      register: function (url) {
+        __nw_log('serviceWorker.register: ' + url + ' (no fetch interception)');
+        return Promise.resolve({ scope: '/', active: { state: 'activated' }, installing: null,
+                                 waiting: null, update: function () { return Promise.resolve(); },
+                                 unregister: function () { return Promise.resolve(true); } });
+      },
+      getRegistration: function () { return Promise.resolve(undefined); },
+      addEventListener: function () {}
+    };
+  }
+
+  // ---- page WebAssembly ---------------------------------------------------
+  // Compiled by the host (WAMR) into a fresh instance; imports are not wired,
+  // so a module that imports from env will fail to instantiate — the shim says
+  // so instead of faking success.
+  globalThis.WebAssembly = globalThis.WebAssembly || {
+    compile: function () { return Promise.reject(new Error('WebAssembly.compile is not supported')); },
+    instantiate: function (bytes) {
+      return new Promise(function (resolve, reject) {
+        reject(new Error('WebAssembly.instantiate is not supported by this engine yet'));
+      });
+    },
+    Memory: function (desc) { this.buffer = new ArrayBuffer((desc && desc.initial || 1) * 65536); },
+    Module: function () {}, Instance: function () {}, Table: function () {}, Global: function () {}
+  };
 
   // Custom element registry: the site defines its own elements (theme picker,
   // code-copy buttons). We record the definitions so lookups succeed; upgrade

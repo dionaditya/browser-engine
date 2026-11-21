@@ -7,6 +7,8 @@
 
 namespace nordwind {
 
+struct Node;
+
 struct Declaration {
     std::string name;
     std::string value;
@@ -204,5 +206,9 @@ std::string resolve_value(const std::string& value,
 using VarLookup = std::function<bool(const std::string&, std::string&)>;
 std::string resolve_vars(const std::string& value, const VarLookup& lookup, int depth = 0);
 
+
+// Synthetic pointer state for :hover/:focus matching (`--hover`, `--click`).
+void set_hover_node(const Node* n);
+const Node* hover_node();
 
 }  // namespace nordwind

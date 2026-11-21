@@ -688,6 +688,9 @@ static void drain_pending_scripts(Host& host, JsReport& report) {
     }
 }
 
+std::unique_ptr<WasmInstance> g_live_inst;
+std::unique_ptr<Host> g_host_owner;
+
 JsReport run_scripts(Node* doc, const std::string& base_url) {
     JsReport report;
 
@@ -728,14 +731,24 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     report.available = true;
     if (scripts.empty()) return report;
 
-    Host host;
+    g_host_owner = std::make_unique<Host>();
+    Host& host = *g_host_owner;
     host.doc = doc;
     host.base_url = base_url;
     host.inst = inst.get();
     g_host = &host;
     intern(doc);
 
-    eval_in_guest(inst.get(), kDomShim, "<nordwind-shim>", err);
+    // The shim is host-side text: bake the dialog policy into it rather than
+    // adding a wasm import (the guest's import list is fixed).
+    std::string shim_src = kDomShim;
+    {
+        const char* policy = std::getenv("NW_DIALOGS");
+        const std::string repl = policy ? policy : "dismiss";
+        const size_t at = shim_src.find("@NW_DIALOG_POLICY@");
+        if (at != std::string::npos) shim_src.replace(at, std::strlen("@NW_DIALOG_POLICY@"), repl);
+    }
+    eval_in_guest(inst.get(), shim_src.c_str(), "<nordwind-shim>", err);
 
     std::vector<Node*> initial = scripts;
     for (Node* script : initial) {
@@ -750,7 +763,9 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
             label = src;
             std::string body;
             std::string fetch_err;
-            if (!url.empty() && url.rfind("http", 0) == 0 && fetch_url(url, body, fetch_err)) {
+            const bool local = url.rfind("file://", 0) == 0 || (!url.empty() && url[0] == '/');
+            if (!url.empty() && (url.rfind("http", 0) == 0 || local) &&
+                fetch_url(url, body, fetch_err)) {
                 code = body;
             } else if (code.empty()) {
                 ++report.scripts_failed;
@@ -801,12 +816,53 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     collect_styles(doc, styles);
     (void)styles;
 
-    g_host = nullptr;
+    if (std::getenv("NW_JS_LOG") && !host.logs.empty()) {
+        std::string tail = host.logs;
+        if (tail.size() > 4000) tail = tail.substr(tail.size() - 4000);
+        std::fprintf(stderr, "nordwind: js log:\n%s\n", tail.c_str());
+    }
+
+    // The instance stays alive so the CLI can dispatch input events (--click /
+    // --hover) after layout; js_shutdown() releases it.
+    g_live_inst = std::move(inst);
     return report;
 }
 
 // Public reflow API (outside the anonymous namespace so the CLI can register it).
 void set_reflow_hook(std::function<void()> fn) { g_reflow = std::move(fn); }
 void mark_layout_dirty() { g_layout_dirty = true; }
+
+bool js_available() { return g_live_inst != nullptr && g_host != nullptr; }
+
+bool js_dispatch(Node* target, const std::string& type, float x, float y) {
+    if (!js_available() || !target) return false;
+    const int h = intern(target);
+    const std::string code = "__nw_dispatch(" + std::to_string(h) + ", \"" + type + "\", {x:" +
+                             std::to_string(static_cast<int>(x)) + ",y:" +
+                             std::to_string(static_cast<int>(y)) + "})";
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_live_inst->call_with_strings("nw_js_eval", code, "<input>", rc, err)) {
+        std::fprintf(stderr, "nordwind: dispatch %s failed: %s\n", type.c_str(), err.c_str());
+        return false;
+    }
+    // Handlers schedule work (state updates, timers); drain it so the DOM it
+    // builds is what the next layout sees.
+    for (int i = 0; i < 2; ++i) {
+        uint32_t tret = 0;
+        std::string terr;
+        if (!g_live_inst->call_with_strings(
+                "nw_js_eval", "typeof __nw_run_timers === 'function' && __nw_run_timers()",
+                "<timers>", tret, terr))
+            break;
+    }
+    return true;
+}
+
+void js_shutdown() {
+    g_live_inst.reset();
+    g_host = nullptr;
+    g_host_owner.reset();
+}
 
 }  // namespace nordwind

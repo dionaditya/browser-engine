@@ -27,6 +27,13 @@ JsReport run_scripts(Node* doc, const std::string& base_url);
 void set_reflow_hook(std::function<void()> fn);
 void mark_layout_dirty();
 
+// Input events: dispatch a DOM event at a node (the CLI hit-tests `--click`
+// coordinates first). Available only while the engine is alive, i.e. after
+// run_scripts and before js_shutdown.
+bool js_available();
+bool js_dispatch(Node* target, const std::string& type, float x, float y);
+void js_shutdown();
+
 // Runs a standalone JS file inside the same wasm engine (`--run-js`).
 // `engine_wasm` may be empty to use the default search path; collected
 // print()/console output comes back in `out`.

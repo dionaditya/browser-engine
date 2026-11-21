@@ -578,6 +578,71 @@ Box* make_box(Layout& layout, const Node* node) {
         box->style.text_align = ps.text_align;
     }
 
+    // Form controls carry their text in an attribute, not in a child node. A
+    // synthetic Text child puts `value`/`placeholder` into the inline layout so
+    // it paints inside the field; widget types (checkbox, range, ...) have no
+    // text at all and are painted by the control painter.
+    if (node->type == NodeType::Element) {
+        const std::string& tag = node->tag;
+        if (tag == "input") {
+            std::string type = node->get_attr("type");
+            for (char& c : type) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const bool widget = tag == "input" && (type == "checkbox" || type == "radio" ||
+                                                   type == "range" || type == "color" ||
+                                                   type == "file" || type == "hidden");
+            std::string text = node->get_attr("value");
+            bool placeholder = false;
+            if (text.empty() && !widget) {
+                text = node->get_attr("placeholder");
+                placeholder = !text.empty();
+            }
+            if (text.empty() && !widget && tag == "input") {
+                // Date/time fields show the format hint when empty.
+                if (type == "date") text = "mm/dd/yyyy";
+                else if (type == "month") text = "mm/yyyy";
+                else if (type == "time") text = "hh:mm";
+                else if (type == "datetime-local") text = "mm/dd/yyyy hh:mm";
+                else if (type == "email") text = "";
+                placeholder = !text.empty();
+            }
+            if (!widget && !text.empty()) {
+                Node* tn = layout.alloc_node();
+                tn->type = NodeType::Text;
+                tn->text = text;
+                tn->parent = const_cast<Node*>(node);
+                Box* tb = layout.alloc();
+                tb->kind = BoxKind::Text;
+                tb->node = tn;
+                tb->style = box->style;
+                tb->style.background = "transparent";
+                tb->style.border_width = "0";
+                if (placeholder) tb->style.color = "#757575";
+                box->children.push_back(tb);
+            }
+        } else if (tag == "select") {
+            std::string label;
+            for (const auto& c : node->children) {
+                if (c->type != NodeType::Element || c->tag != "option") continue;
+                for (const auto& t : c->children)
+                    if (t->type == NodeType::Text) label += t->text;
+                break;
+            }
+            if (!label.empty()) {
+                Node* tn = layout.alloc_node();
+                tn->type = NodeType::Text;
+                tn->text = label;
+                tn->parent = const_cast<Node*>(node);
+                Box* tb = layout.alloc();
+                tb->kind = BoxKind::Text;
+                tb->node = tn;
+                tb->style = box->style;
+                tb->style.background = "transparent";
+                tb->style.border_width = "0";
+                box->children.push_back(tb);
+            }
+        }
+    }
+
     // <img> is replaced content: always a block-level box of its own so the
     // layout pass can give it a real width/height from the bitmap.
     if (node->type == NodeType::Element && node->tag == "img") {
@@ -657,7 +722,15 @@ Box* make_box(Layout& layout, const Node* node) {
             for (auto& c : node->children) {
                 if (c->type == NodeType::Comment || c->type == NodeType::Doctype) continue;
                 if (style_of(c.get()).display == "none") continue;
-                if (c->type == NodeType::Element && c->tag == "dialog" && c->get_attr("open").empty()) continue;
+                if (c->type == NodeType::Element && c->tag == "dialog") {
+                    // `open` is a boolean attribute: presence counts, and its
+                    // value is the empty string — testing `get_attr().empty()`
+                    // treated an opened dialog as closed.
+                    bool open = false;
+                    for (const auto& kv : c->attrs)
+                        if (kv.first == "open") open = true;
+                    if (!open) continue;
+                }
                 box->children.push_back(make_box(layout, c.get()));
             }
             if (node->type == NodeType::Element) {
@@ -712,7 +785,14 @@ Box* make_box(Layout& layout, const Node* node) {
             anonymous->children.push_back(make_box(layout, child));
         } else {
             if (style_of(child).display == "none") continue;
-            if (child->type == NodeType::Element && child->tag == "dialog" && child->get_attr("open").empty()) continue;
+            if (child->type == NodeType::Element && child->tag == "dialog") {
+                // Boolean attribute: presence, not value (an opened dialog has
+                // `open=""`).
+                bool dlg_open = false;
+                for (const auto& kv : child->attrs)
+                    if (kv.first == "open") dlg_open = true;
+                if (!dlg_open) continue;
+            }
             anonymous = nullptr;
             box->children.push_back(make_box(layout, child));
         }
@@ -1570,11 +1650,33 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
     // child of a flex container is an item, `<span>` and `<a>` included. Flow
     // its inline content instead of stacking the children as blocks, which
     // returns height 0 and drops the text.
+    // Inline-level boxes flow their content as one line, but `inline-block`
+    // still honours its own width/height/padding — a 180x60 button with
+    // `height:60px` was laid out 21px tall and could not be hit-tested because
+    // the declared sizes were dropped here.
     if (box->kind == BoxKind::Inline) {
+        const float pad_l = box->padding_left + box->border_width;
+        const float pad_r = box->padding_right + box->border_width;
+        const float pad_t = box->padding_top + box->border_width;
+        const float pad_b = box->padding_bottom + box->border_width;
+        float w = width;
+        const float declared_w = css_len(box->style.width, width, -1);
+        if (declared_w >= 0) w = std::min(width, to_border_box(box, declared_w));
+        else {
+            const float iw = to_border_box(box, intrinsic_width(*box));
+            if (iw > 0) w = std::min(width, iw);
+        }
         box->x = x;
         box->y = y;
-        box->width = width;
-        box->height = layout_inline(*box, x, y, width);
+        box->width = w;
+        box->height = layout_inline(*box, x + pad_l, y + pad_t, std::max(0.0f, w - pad_l - pad_r)) +
+                      pad_t + pad_b;
+        const float dh = declared_height(box);
+        if (dh >= 0) box->height = dh;
+        else {
+            const float ar = parse_aspect_ratio(box->style.aspect_ratio);
+            if (ar > 0 && w > 0) box->height = w / ar;
+        }
         return;
     }
 
@@ -1886,6 +1988,21 @@ static void place_absolutes(Box* b, float cbx, float cby, float cbw, float cbh) 
             place_absolutes(c, cbx, cby, cbw, cbh);
         }
     }
+}
+
+const Box* box_at(const Box* root, float x, float y, float scroll_y) {
+    if (!root) return nullptr;
+    const float py = y + scroll_y;   // the page is laid out unscrolled
+    // Reverse paint order, and descend even when the parent's own rect does not
+    // contain the point: children of a zero-height container (position:absolute
+    // content, an empty body) are still hit-testable, as in a browser.
+    for (auto it = root->children.rbegin(); it != root->children.rend(); ++it) {
+        if (const Box* hit = box_at(*it, x, py, 0)) return hit;
+    }
+    if (root->node && root->width > 0 && root->height > 0 && x >= root->x &&
+        x <= root->x + root->width && py >= root->y && py <= root->y + root->height)
+        return root;
+    return nullptr;
 }
 
 void publish_geometry(const Box* b) {

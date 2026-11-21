@@ -1256,6 +1256,17 @@ void paint_box(cairo_t* cr, const Box* box) {
 
     const double radius = corner_radius(box);
 
+    // A modal <dialog> paints the ::backdrop layer first: full viewport at 50%
+    // black, which is what makes the rest of the page read as inert.
+    if (box->node && box->node->type == NodeType::Element && box->node->tag == "dialog" &&
+        box->node->get_attr("data-nw-modal") == "1") {
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.5);
+        cairo_rectangle(cr, -4000, -4000, 16000, 16000);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
+
     // box-shadow paints behind the box: outer shadows only (inset ones are
     // rare and would need the box's own fill as a mask).
     if (!box->style.box_shadow.empty() && lowered(box->style.box_shadow) != "none")
@@ -1351,6 +1362,105 @@ void paint_box(cairo_t* cr, const Box* box) {
         }
         cairo_clip(cr);
     }
+    // ---- form-control widgets -------------------------------------------
+    // Checkbox/radio/range/color and progress/meter are replaced content: their
+    // appearance is not CSS, so it is drawn here instead of in the cascade.
+    if (box->node && box->node->type == NodeType::Element && box->width > 0 && box->height > 0) {
+        const std::string& tag = box->node->tag;
+        const double bx = box->x, by = box->y, bw = box->width, bh = box->height;
+        if (tag == "input") {
+            std::string type = lowered(box->node->get_attr("type"));
+            // Boolean attributes: presence counts, the value is "".
+            bool checked = false;
+            for (const auto& kv : box->node->attrs)
+                if (kv.first == "checked" || kv.first == "data-checked") checked = true;
+            if (type == "checkbox" || type == "radio") {
+                cairo_save(cr);
+                cairo_set_line_width(cr, 1);
+                cairo_set_source_rgb(cr, 0.463, 0.463, 0.463);
+                if (type == "radio") {
+                    const double r = std::min(bw, bh) / 2.0;
+                    cairo_arc(cr, bx + bw / 2, by + bh / 2, r - 0.5, 0, 2 * M_PI);
+                } else {
+                    rounded_rect(cr, bx + 0.5, by + 0.5, bw - 1, bh - 1, 2);
+                }
+                cairo_fill_preserve(cr);
+                cairo_set_source_rgb(cr, 1, 1, 1);
+                cairo_fill_preserve(cr);
+                cairo_set_source_rgb(cr, 0.463, 0.463, 0.463);
+                cairo_stroke(cr);
+                if (checked) {
+                    cairo_set_source_rgb(cr, 0.0, 0.4, 0.8);
+                    if (type == "radio") {
+                        cairo_arc(cr, bx + bw / 2, by + bh / 2, std::max(1.0, bw / 2 - 3.5), 0, 2 * M_PI);
+                        cairo_fill(cr);
+                    } else {
+                        cairo_set_line_width(cr, 1.8);
+                        cairo_move_to(cr, bx + bw * 0.24, by + bh * 0.52);
+                        cairo_line_to(cr, bx + bw * 0.44, by + bh * 0.72);
+                        cairo_line_to(cr, bx + bw * 0.77, by + bh * 0.30);
+                        cairo_stroke(cr);
+                    }
+                }
+                cairo_restore(cr);
+            } else if (type == "range") {
+                const std::string v = box->node->get_attr("value");
+                const std::string mn = box->node->get_attr("min");
+                const std::string mx = box->node->get_attr("max");
+                const double lo = mn.empty() ? 0 : std::atof(mn.c_str());
+                const double hi = mx.empty() ? 100 : std::atof(mx.c_str());
+                const double val = v.empty() ? (lo + hi) / 2 : std::atof(v.c_str());
+                const double frac = hi > lo ? std::min(1.0, std::max(0.0, (val - lo) / (hi - lo))) : 0.5;
+                const double cy = by + bh / 2;
+                cairo_save(cr);
+                cairo_set_line_width(cr, 3);
+                cairo_set_source_rgb(cr, 0.94, 0.94, 0.94);
+                cairo_move_to(cr, bx + 2, cy);
+                cairo_line_to(cr, bx + bw - 2, cy);
+                cairo_stroke(cr);
+                cairo_set_source_rgb(cr, 0.0, 0.4, 0.8);
+                cairo_move_to(cr, bx + 2, cy);
+                cairo_line_to(cr, bx + 2 + (bw - 4) * frac, cy);
+                cairo_stroke(cr);
+                const double tx = bx + 2 + (bw - 4) * frac;
+                cairo_arc(cr, tx, cy, 7, 0, 2 * M_PI);
+                cairo_set_source_rgb(cr, 0.0, 0.45, 0.85);
+                cairo_fill(cr);
+                cairo_restore(cr);
+            } else if (type == "color") {
+                const std::string v = box->node->get_attr("value");
+                const Rgb c = parse_color(v.empty() ? "#000000" : v);
+                cairo_save(cr);
+                if (c.ok) set_source_color(cr, c);
+                cairo_rectangle(cr, bx + 1, by + 1, bw - 2, bh - 2);
+                cairo_fill(cr);
+                cairo_restore(cr);
+            }
+        } else if (tag == "progress" || tag == "meter") {
+            const std::string v = box->node->get_attr("value");
+            const std::string mx = box->node->get_attr("max");
+            const std::string mn = box->node->get_attr("min");
+            const double lo = mn.empty() ? 0 : std::atof(mn.c_str());
+            const double hi = mx.empty() ? 1.0 : std::atof(mx.c_str());
+            double val = v.empty() ? 0.0 : std::atof(v.c_str());
+            const double frac = (v.empty() || hi <= lo) ? 0.0
+                                : std::min(1.0, std::max(0.0, (val - lo) / (hi - lo)));
+            cairo_save(cr);
+            if (frac > 0) {
+                if (tag == "progress") cairo_set_source_rgb(cr, 0.0, 0.4, 0.8);
+                else cairo_set_source_rgb(cr, 0.13, 0.6, 0.28);
+                cairo_rectangle(cr, bx + 1, by + 1, (bw - 2) * frac, bh - 2);
+                cairo_fill(cr);
+            }
+            // Inner keyline, like Chrome's progress bar.
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.25);
+            cairo_set_line_width(cr, 1);
+            cairo_rectangle(cr, bx + 0.5, by + 0.5, bw - 1, bh - 1);
+            cairo_stroke(cr);
+            cairo_restore(cr);
+        }
+    }
+
     if (!box->image_url.empty()) paint_image(cr, box);
     if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") paint_svg(cr, box);
     for (const TextBox& tb : box->textboxes) draw_text(cr, tb);
@@ -1425,7 +1535,7 @@ void paint_box(cairo_t* cr, const Box* box) {
 }  // namespace
 
 bool paint_to_png(const Layout& layout, const std::string& out_path, int width, int height,
-                  const std::string& background) {
+                  const std::string& background, float scroll_y) {
     if (width < 1 || height < 1) return false;
 
     cairo_surface_t* surface =
@@ -1444,6 +1554,10 @@ bool paint_to_png(const Layout& layout, const std::string& out_path, int width, 
         cairo_paint(cr);
     }
 
+    // Scroll offset: the page is painted at absolute coordinates, so scrolling
+    // is a translation of everything except `position: fixed` (which is anchored
+    // to the viewport and therefore already correct for the scrolled window).
+    if (scroll_y > 0) cairo_translate(cr, 0, -scroll_y);
     paint_box(cr, layout.root);
 
     cairo_surface_flush(surface);
