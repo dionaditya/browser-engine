@@ -312,7 +312,7 @@ const char* kViewer = R"HTML(<!doctype html>
   // NB: not `status` — window.status is a string, so `var status = element` binds
   // to a primitive and every write silently does nothing.
   var statusEl = document.getElementById('status'), urlBox = document.getElementById('url');
-  var focused = false, seq = 0, pageScroll = 0, scrolling = false;
+  var focused = false, seq = 0, pageScroll = 0, lastFrame = -1;
 
   function post(ev) {
     return fetch('/event', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -328,7 +328,11 @@ const char* kViewer = R"HTML(<!doctype html>
                              (s.title ? ' — ' + s.title : '');
       document.title = (s.title ? s.title + ' — ' : '') + 'nordwind';
       if (s.scroll !== undefined && Math.abs(s.scroll - pageScroll) > 1 && !scrolling) pageScroll = s.scroll;
-      if (s.frame !== seq) refresh();
+      // Refresh when the server has a NEW frame. Comparing against the image's
+      // own cache-busting counter (`seq`) instead made every poll refresh, so the
+      // viewer hammered /frame.png in a tight loop and starved the server —
+      // clicks and wheel events were posted but never handled.
+      if (s.frame !== lastFrame) { lastFrame = s.frame; refresh(); }
       setTimeout(pollState, 150);
     }).catch(function () { setTimeout(pollState, 500); });
   }
