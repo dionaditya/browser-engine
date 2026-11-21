@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head><style>
+  body { margin: 0; background: #fff; font: 14px/1.4 monospace }
+  /* A scroll port: fixed height, tall content, sticky header inside it. */
+  #port { height: 120px; overflow-y: auto; border: 2px solid #333; margin: 8px }
+  #port .head { position: sticky; top: 0; background: #cde; padding: 4px }
+  #port .row { height: 30px; border-bottom: 1px solid #ddd }
+  /* Document-level sticky. */
+  #doc { position: sticky; top: 0; background: #fed; padding: 4px; margin: 8px 8px 0 }
+  #filler { height: 900px; background: linear-gradient(#fff, #eef) }
+  #log { margin: 8px; background: #eef; padding: 4px; white-space: pre }
+</style></head>
+<body>
+<div id="doc">document sticky bar</div>
+<div id="port">
+  <div class="head">port header</div>
+  <div class="row">row 1</div><div class="row">row 2</div><div class="row">row 3</div>
+  <div class="row">row 4</div><div class="row">row 5</div><div class="row">row 6</div>
+  <div class="row">row 7</div><div class="row">row 8</div><div class="row">row 9</div>
+</div>
+<div id="log">scroll: -</div>
+<div id="filler"></div>
+<script>
+  // Exercise the scroll API: the port scrolls itself, the document scrolls the
+  // window, and both must agree with what layout reports.
+  var port = document.getElementById('port');
+  var log = document.getElementById('log');
+  port.scrollTop = 45;
+  window.scrollTo(0, 60);
+  log.textContent = 'port top=' + port.scrollTop + ' h=' + port.scrollHeight +
+                    ' client=' + port.clientHeight + ' | window y=' + window.scrollY +
+                    ' doc top=' + document.documentElement.scrollTop;
+</script>
+</body>
+</html>

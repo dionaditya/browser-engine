@@ -1736,7 +1736,23 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         const std::string& name = c.decl->name;
         if (name.rfind("--", 0) == 0) continue;
         std::string value = resolve_vars(c.decl->value, lookup);
-        if (value.empty()) continue;
+        if (value.empty()) {
+            // An unresolvable var() makes the declaration invalid at computed-
+            // value time, and CSS says that behaves like `unset` — it does NOT
+            // fall through to a lower-priority rule. Skipping it here left the
+            // user-agent value in place, so Bootstrap 6's
+            // `.bd-footer a { color: var(--bs-body-color) }` (the variable no
+            // longer exists in v6) painted every footer link UA blue instead of
+            // inheriting the footer's own colour, the way Chromium does.
+            if (is_inherited(name)) {
+                const std::string inherited = get_default(parent_style, name);
+                if (!inherited.empty()) style[name] = inherited;
+                else style.erase(name);
+            } else {
+                style.erase(name);
+            }
+            continue;
+        }
         const std::string lv = lower(value);
         std::vector<std::pair<std::string, std::string>> expanded;
         expand_declaration(name, value, expanded);

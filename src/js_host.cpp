@@ -429,6 +429,15 @@ void flush_layout() {
 void nat_set_style(wasm_exec_env_t, int32_t h, char* prop, char* val) {
     Node* n = node_for(h);
     if (n && prop && val) {
+        // `scrollTop = n`: the offset lives on the node so it survives the
+        // re-cascade, and the next layout clamps it to the scrollable extent.
+        if (std::strcmp(prop, "__nw_scroll_top") == 0 || std::strcmp(prop, "__nw_scroll_left") == 0) {
+            const float v = static_cast<float>(std::atof(val));
+            if (std::strcmp(prop, "__nw_scroll_top") == 0) n->scroll_y = v;
+            else n->scroll_x = v;
+            mark_layout_dirty();
+            return;
+        }
         n->style_override[prop] = val;
         mark_layout_dirty();
     }
@@ -445,6 +454,16 @@ int32_t nat_get_style(wasm_exec_env_t, int32_t h, char* prop, char* buf, int32_t
         char out[96];
         std::snprintf(out, sizeof(out), "%.2f,%.2f,%.2f,%.2f", n->box_x, n->box_y, n->box_w,
                       n->box_h);
+        return copy_out(out, buf, max);
+    }
+    // Scroll geometry rides the same native: scrollTop, scrollHeight,
+    // clientWidth, clientHeight. Layout fills these, so a script sees the extent
+    // it can scroll and the visible size, not zeros.
+    if (std::strcmp(prop, "__nw_scroll") == 0) {
+        flush_layout();
+        char out[128];
+        std::snprintf(out, sizeof(out), "%.2f,%.2f,%.2f,%.2f", n->scroll_y, n->scroll_h,
+                      n->client_w, n->client_h);
         return copy_out(out, buf, max);
     }
     auto it = n->computed_style.find(prop);
@@ -769,7 +788,12 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     host.base_url = base_url;
     host.inst = inst.get();
     g_host = &host;
-    intern(doc);
+    // The document is handle 0 by contract (the shim maps 0 to `document`), so
+    // install it there instead of interning it: intern() would hand it handle 1
+    // and every `__nw_*` call on the document silently targeted nothing —
+    // window.scrollTo() and document.documentElement.scrollTop included.
+    host.handles[0] = doc;
+    host.handle_of[doc] = 0;
 
     // The shim is host-side text: bake the dialog policy into it rather than
     // adding a wasm import (the guest's import list is fixed).
@@ -889,6 +913,17 @@ bool js_frame(float until_ms) {
         return false;
     }
     return true;
+}
+
+int js_pending() {
+    if (!js_available()) return 0;
+    uint32_t rc = 0;
+    std::string err;
+    if (!g_live_inst->call_with_strings(
+            "nw_js_eval", "typeof __nw_pending === 'function' ? __nw_pending() : 1", "<pending>", rc,
+            err))
+        return 0;
+    return static_cast<int>(rc);
 }
 
 // Drains microtasks + MutationObserver records without moving the clock (end of

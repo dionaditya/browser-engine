@@ -45,6 +45,12 @@ struct Box {
     float backdrop_blur = 0;       // px, from backdrop-filter: blur()
     std::string image_url;   // replaced content (<img>)
     int z_index = 0;
+    // Scroll port: `overflow-y: scroll|auto` with a definite height. `scroll_y`
+    // is the (clamped) offset the children are painted at; `content_h` is the
+    // scrollable extent, `client_h` the visible part.
+    bool scroll_port = false;
+    float scroll_y = 0, scroll_x = 0;
+    float content_h = 0, client_h = 0;
     // Nested document for an <iframe> (laid out at the frame's size and painted
     // clipped inside it).
     std::shared_ptr<Layout> frame;
@@ -58,6 +64,9 @@ struct Layout {
     std::string base_url;
     float viewport_width = 1280;
     float viewport_height = 720;
+    // Document scroll offset this pass was built for (CLI --scroll, or a
+    // script's window.scrollTo). Sticky boxes and the viewport scrollbar use it.
+    float scroll_y = 0;
     std::vector<std::unique_ptr<Box>> storage;
     // Synthetic nodes for generated content (::before/::after text has no DOM
     // node of its own).

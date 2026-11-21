@@ -33,6 +33,15 @@ struct Node {
     float box_x = 0, box_y = 0, box_w = 0, box_h = 0;
     bool has_rect = false;
 
+    // Scroll state. `scroll_y`/`scroll_x` are the offsets a script or the CLI set
+    // (layout clamps them); `scroll_h`/`scroll_w` and `client_h`/`client_w` are
+    // what layout reports back, so scrollTop/scrollHeight/clientHeight read real
+    // numbers instead of zeros.
+    float scroll_y = 0, scroll_x = 0;
+    float scroll_h = 0, scroll_w = 0;
+    float client_h = 0, client_w = 0;
+    bool is_scroll_port = false;
+
     Node* find_by_id(const std::string& id);
     std::string get_attr(const std::string& name) const;
     void set_attr(const std::string& name, const std::string& value);

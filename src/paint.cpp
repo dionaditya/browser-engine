@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <functional>
+#include <vector>
 #include <vector>
 
 namespace nordwind {
@@ -554,6 +556,11 @@ void paint_image(cairo_t* cr, const Box* box) {
 }
 
 // Box blur of an already-painted rectangle, used to approximate
+// Modal dialogs paint in the top layer: their ::backdrop dims the whole page, so
+// they must be painted after everything else, not in document order where the
+// sections below would paint over the dim.
+const std::vector<const Box*>* g_top_layer_skip = nullptr;
+
 // `backdrop-filter: blur()` (Carbon's ad card blurs the photo behind its text).
 // Works in place on the ARGB32 image surface; premultiplied samples average
 // correctly, so a straight channel mean is the right filter here.
@@ -1254,6 +1261,13 @@ void paint_box(cairo_t* cr, const Box* box) {
     // included, so it goes on before any of it is drawn.
     apply_clip_path(cr, box);
 
+    // Painted separately, after the page (see paint_surface).
+    if (g_top_layer_skip && box->node && box->node->type == NodeType::Element &&
+        box->node->tag == "dialog" && box->node->get_attr("data-nw-modal") == "1") {
+        for (const Box* t : *g_top_layer_skip)
+            if (t == box) return;
+    }
+
     const double radius = corner_radius(box);
 
     // A modal <dialog> paints the ::backdrop layer first: full viewport at 50%
@@ -1347,7 +1361,7 @@ void paint_box(cairo_t* cr, const Box* box) {
     };
     const bool clip_x = clips_axis(ovx);
     const bool clip_y = clips_axis(ovy);
-    const bool clips = clip_x || clip_y;
+    const bool clips = clip_x || clip_y || box->scroll_port;
     if (clips && box->width > 0 && box->height > 0) {
         cairo_save(cr);
         const double cx0 = box->x + box->border_left, cy0 = box->y + box->border_top;
@@ -1361,6 +1375,10 @@ void paint_box(cairo_t* cr, const Box* box) {
             cairo_rectangle(cr, -1e6, cy0, 2e6, chh);
         }
         cairo_clip(cr);
+        // Scrolled content moves, the box's own background and border do not.
+        // The clip stays in box coordinates, so the translation applies to the
+        // children and the box's own text runs only.
+        if (box->scroll_y > 0) cairo_translate(cr, 0, -box->scroll_y);
     }
     // <iframe>: paint the framed document clipped to the frame box. The nested
     // layout is built during layout at the frame's own size, so no scaling.
@@ -1543,6 +1561,29 @@ void paint_box(cairo_t* cr, const Box* box) {
     for (const Box* child : box->children)
         if (z_of(child) == 0) paint_box(cr, child);
     for (const Box* child : positive) paint_box(cr, child);
+    if (box->scroll_port && box->width > 0 && box->height > 0) {
+        // Classic scrollbar of the scrolled port: a 15px track with a
+        // proportional thumb, painted in the scrolled coordinate space (undo the
+        // content translation first, or the bar would scroll away with it).
+        cairo_save(cr);
+        cairo_translate(cr, 0, box->scroll_y);
+        const double track_w = 15.0;
+        const double px = box->x + box->width - box->border_right - track_w;
+        const double py = box->y + box->border_top;
+        const double ph = std::max(0.0f, box->height - box->border_top - box->border_bottom);
+        cairo_set_source_rgb(cr, 241 / 255.0, 241 / 255.0, 241 / 255.0);
+        cairo_rectangle(cr, px, py, track_w, ph);
+        cairo_fill(cr);
+        const double ratio = box->content_h > 0 ? std::min(1.0, ph / box->content_h) : 1.0;
+        const double thumb_h = std::max(24.0, ph * ratio);
+        const double max_scroll = std::max(1.0f, box->content_h - box->client_h);
+        const double travel = std::max(0.0, ph - thumb_h);
+        const double thumb_y = py + travel * (box->scroll_y / max_scroll);
+        cairo_set_source_rgb(cr, 193 / 255.0, 193 / 255.0, 193 / 255.0);
+        cairo_rectangle(cr, px + 2, thumb_y + 2, track_w - 4, thumb_h - 4);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
     if (clips && box->width > 0 && box->height > 0) cairo_restore(cr);
     // apply_transform() saved the CTM around its translate/rotate/scale ops;
     // leaving it open leaked the transform into every later sibling.
@@ -1581,7 +1622,48 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     // is a translation of everything except `position: fixed` (which is anchored
     // to the viewport and therefore already correct for the scrolled window).
     if (scroll_y > 0) cairo_translate(cr, 0, -scroll_y);
-    paint_box(cr, layout.root);
+    // Modal dialogs go in a second pass (the top layer): their backdrop has to
+    // cover the sections that come after them in document order.
+    std::vector<const Box*> top_layer;
+    {
+        std::function<void(const Box*)> collect = [&](const Box* b) {
+            if (!b) return;
+            if (b->node && b->node->type == NodeType::Element && b->node->tag == "dialog" &&
+                b->node->get_attr("data-nw-modal") == "1")
+                top_layer.push_back(b);
+            for (const Box* c : b->children) collect(c);
+        };
+        collect(layout.root);
+    }
+    if (!top_layer.empty()) {
+        if (std::getenv("NW_DEBUG_LAYER"))
+            std::fprintf(stderr, "paint: top layer %zu dialog(s)\n", top_layer.size());
+        g_top_layer_skip = &top_layer;
+        paint_box(cr, layout.root);
+        g_top_layer_skip = nullptr;
+        for (const Box* b : top_layer) paint_box(cr, b);
+    } else {
+        paint_box(cr, layout.root);
+    }
+    // Documents taller than the viewport get the viewport scrollbar, drawn over
+    // the viewport height (a full-page render is taller than the scrolled view:
+    // Chromium's own capture shows the bar only across the window).
+    const float doc_h = layout.root ? layout.root->height : 0.0f;
+    if (doc_h > layout.viewport_height + 0.5f && layout.viewport_height > 0 && width > 20) {
+        const double track_w = 15.0;
+        const double px = width - track_w;
+        const double ph = std::min<double>(height, layout.viewport_height);
+        cairo_set_source_rgb(cr, 241 / 255.0, 241 / 255.0, 241 / 255.0);
+        cairo_rectangle(cr, px, 0, track_w, ph);
+        cairo_fill(cr);
+        const double thumb_h = std::max(24.0, ph * std::min(1.0, ph / doc_h));
+        const double max_scroll = std::max(1.0, static_cast<double>(doc_h - layout.viewport_height));
+        const double travel = std::max(0.0, ph - thumb_h);
+        const double thumb_y = travel * (scroll_y / max_scroll);
+        cairo_set_source_rgb(cr, 193 / 255.0, 193 / 255.0, 193 / 255.0);
+        cairo_rectangle(cr, px + 2, thumb_y + 2, track_w - 4, thumb_h - 4);
+        cairo_fill(cr);
+    }
     cairo_surface_flush(surface);
     cairo_destroy(cr);
     return surface;

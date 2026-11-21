@@ -1859,8 +1859,8 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
 
     // Children live in the content box, so horizontal padding/border insets them.
     const float content_x = bx + box->padding_left + box->border_width;
-    const float content_w = std::max(0.0f, bw - box->padding_left - box->padding_right -
-                                              2 * box->border_width);
+    float content_w = std::max(0.0f, bw - box->padding_left - box->padding_right -
+                                            2 * box->border_width);
 
     const float inner_top = y + box->padding_top + box->border_width;
 
@@ -1907,27 +1907,75 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         return cy + pending_margin;
     };
 
+    // Height rules in one place: content height, then the declared `height`
+    // (the hero uses calc(100vh - offset) to fill the viewport), `aspect-ratio`
+    // for an auto axis, then max/min. A scroll port runs it twice — once to learn
+    // whether it overflows, once after reserving the scrollbar's width.
+    auto apply_height = [&](float flow_bottom) {
+        box->height = (flow_bottom - y) + box->padding_bottom + box->border_width;
+        const float dh_inner = declared_height(box);
+        if (dh_inner >= 0) {
+            box->height = dh_inner;
+        } else {
+            const float ar = parse_aspect_ratio(box->style.aspect_ratio);
+            const float inner_w =
+                bw - box->padding_left - box->padding_right - 2 * box->border_width;
+            if (ar > 0 && inner_w > 0) {
+                box->height = inner_w / ar + box->padding_top + box->padding_bottom +
+                              2 * box->border_width;
+            }
+        }
+        if (!box->style.max_height.empty() && box->style.max_height != "none") {
+            const float h = css_len(box->style.max_height, g_viewport_height, -1);
+            if (h > 0) box->height = std::min(box->height, h);
+        }
+        if (!box->style.min_height.empty() && box->style.min_height != "auto") {
+            const float h = css_len(box->style.min_height, g_viewport_height, -1);
+            if (h > 0) box->height = std::max(box->height, h);
+        }
+    };
+
     float cy = flow_children(inner_top, 0);
-    box->height = (cy - y) + box->padding_bottom + box->border_width;
-    // Explicit `height` wins over content (the hero uses calc(100vh - offset)
-    // to fill the viewport); `min-height` floors it.
+    apply_height(cy);
     const float dh = declared_height(box);
-    if (dh >= 0) box->height = dh;
-    else {
-        // `aspect-ratio` sizes the axis that was left `auto`.
-        const float ar = parse_aspect_ratio(box->style.aspect_ratio);
-        // aspect-ratio applies to the content box under box-sizing: content-box.
-        const float inner_w = bw - box->padding_left - box->padding_right - 2 * box->border_width;
-        if (ar > 0 && inner_w > 0) box->height = inner_w / ar + box->padding_top + box->padding_bottom +
-                                                  2 * box->border_width;
-    }
-    if (!box->style.max_height.empty() && box->style.max_height != "none") {
-        const float h = css_len(box->style.max_height, g_viewport_height, -1);
-        if (h > 0) box->height = std::min(box->height, h);
-    }
-    if (!box->style.min_height.empty() && box->style.min_height != "auto") {
-        const float h = css_len(box->style.min_height, g_viewport_height, -1);
-        if (h > 0) box->height = std::max(box->height, h);
+
+    // ---- scroll ports -------------------------------------------------------
+    // `overflow-y: scroll|auto` on a box with a definite height is a scroll port,
+    // not a clipper: the content keeps its full extent, the box keeps its used
+    // height, and the classic 15px scrollbar takes width from the content box
+    // (Chromium on Linux lays a 1280-wide window out at 1265 for the same
+    // reason). Reserving it means one extra flow pass at the narrower width.
+    {
+        const std::string& ovy = box->style.overflow_y;
+        const bool wants_scroll = (ovy == "scroll" || ovy == "auto");
+        const bool definite = dh >= 0 ||
+                              (!box->style.max_height.empty() && box->style.max_height != "none");
+        if (wants_scroll && definite && bw > 40) {
+            const float pad_border = box->padding_top + box->padding_bottom + 2 * box->border_width;
+            float client_h = std::max(0.0f, box->height - pad_border);
+            float extent = (cy - inner_top) + box->padding_bottom;
+            const bool overflows = extent > client_h + 0.5f;
+            if (ovy == "scroll" || overflows) {
+                content_w = std::max(0.0f, content_w - 15.0f);
+                cy = flow_children(inner_top, 0);
+                apply_height(cy);
+                client_h = std::max(0.0f, box->height - pad_border);
+                extent = (cy - inner_top) + box->padding_bottom;
+                box->scroll_port = true;
+                box->client_h = client_h;
+                box->content_h = extent;
+                float max_scroll = std::max(0.0f, extent - client_h);
+                if (box->node) {
+                    Node* n = const_cast<Node*>(box->node);
+                    n->is_scroll_port = true;
+                    n->scroll_h = extent;
+                    n->client_h = client_h;
+                    n->client_w = std::max(0.0f, box->width - 2 * box->border_width);
+                    n->scroll_y = std::min(std::max(0.0f, n->scroll_y), max_scroll);
+                    box->scroll_y = n->scroll_y;
+                }
+            }
+        }
     }
     if (box->node && box->node->type == NodeType::Element && box->node->tag == "iframe" &&
         box->width > 0 && box->height > 0) {
@@ -2063,6 +2111,42 @@ void publish_geometry(const Box* b) {
 
 std::string g_frame_base;   // file scope: the header declares it extern
 
+namespace {
+// Where a sticky descendant is being scrolled: the port's content top (where the
+// sticky offset is measured from), its visible bottom (how far the box may
+// travel), and the port's current scroll offset.
+struct StickyPort {
+    float content_top = 0;
+    float bottom = 0;
+    float scroll = 0;
+};
+
+// `position: sticky` = relative until the scroll offset would carry the box past
+// its inset, then pinned inside the port until the port's edge catches up. The
+// layout is built unscrolled, so this pass shifts the subtree by the offset the
+// current scroll implies — paint then draws it where a browser would.
+void place_sticky(Box* b, const StickyPort& ctx) {
+    for (Box* c : b->children) {
+        StickyPort child = ctx;
+        if (c->scroll_port) {
+            child.content_top = c->y + c->border_top + c->padding_top;
+            child.bottom = c->y + c->height - c->border_bottom;
+            child.scroll = c->scroll_y;
+        }
+        if (c->style.position == "sticky" && child.scroll > 0 &&
+            c->style.top != "auto" && !c->style.top.empty()) {
+            const float top_off = css_len(c->style.top, c->height, 0);
+            const float rel = c->y - child.content_top;
+            float dy = child.scroll + child.content_top + top_off - c->y;
+            const float limit = child.bottom - rel - c->height - child.content_top;
+            dy = std::min(dy, limit);
+            if (dy > 0) shift_subtree(c, 0, dy);
+        }
+        place_sticky(c, child);
+    }
+}
+}  // namespace
+
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url) {
     g_frame_base = base_url;
@@ -2107,6 +2191,46 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     layout_block(layout->root, 0, 0, viewport_width);
     layout->viewport_height = g_viewport_height;
     place_absolutes(layout->root, 0, 0, viewport_width, g_viewport_height);
+
+    // A modal <dialog> is not in flow: the browser puts it in the top layer,
+    // centred horizontally in the viewport and offset by its own top margin
+    // (Chromium: x=(vw-w)/2, y=margin-top). Laying it out where it sits in the
+    // DOM put Bootstrap's search dialog under the navbar at the wrong height.
+    if (layout->root) {
+        std::function<void(Box*)> place_dialogs = [&](Box* b) {
+            for (Box* c : b->children) {
+                const bool modal = c->node && c->node->type == NodeType::Element &&
+                                   c->node->tag == "dialog" &&
+                                   c->node->get_attr("data-nw-modal") == "1";
+                if (modal) {
+                    const float vw = static_cast<float>(viewport_width);
+                    const float nx = std::max(0.0f, (vw - c->width) / 2.0f);
+                    const float my = c->margin_top > 0 ? c->margin_top : 48.0f;
+                    shift_subtree(c, nx - c->x, my - c->y);
+                }
+                place_dialogs(c);
+            }
+        };
+        place_dialogs(layout->root);
+    }
+
+    // The document's own scroll is what sticky boxes move against: the CLI's
+    // --scroll and window.scrollTo() both land on the document node. It clamps
+    // to the scrollable extent, or --scroll 500 on a 1025px page in an 800px
+    // window would paint 275px of nothing (Chromium stops at 225).
+    const float max_doc_scroll = std::max(0.0f, layout->root->height - g_viewport_height);
+    if (doc->scroll_y > max_doc_scroll) doc->scroll_y = max_doc_scroll;
+    if (doc->scroll_y < 0) doc->scroll_y = 0;
+    if (layout->root) layout->root->scroll_y = doc->scroll_y;
+    layout->scroll_y = doc->scroll_y;
+    if (layout->root) {
+        layout->root->scroll_y = doc->scroll_y;
+        StickyPort root_port;
+        root_port.content_top = 0;
+        root_port.bottom = layout->root->height;
+        root_port.scroll = doc->scroll_y;
+        place_sticky(layout->root, root_port);
+    }
 
     // Clear the previous pass's rects before publishing: a node that produced no
     // box this time (display:none after a script mutation) must read as 0x0.

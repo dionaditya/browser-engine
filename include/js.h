@@ -36,6 +36,9 @@ void clear_layout_dirty();
 bool js_frame(float until_ms);
 // Delivers microtasks + MutationObserver records without advancing the clock.
 bool js_run_microtasks();
+// Queued work in the page: timers, rAF callbacks, microtasks, observer records.
+// An idle page returns 0, which is what lets the live view skip frames.
+int js_pending();
 
 // Input events: dispatch a DOM event at a node (the CLI hit-tests `--click`
 // coordinates first). Available only while the engine is alive, i.e. after

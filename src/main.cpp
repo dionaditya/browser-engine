@@ -182,6 +182,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // The document's scroll offset lives on the document node, so sticky boxes,
+    // the viewport scrollbar and window.scrollY all read the same number.
+    doc->scroll_y = scroll_y;
+
     const std::string css_text = collect_css(doc.get(), page.base_url);
     StyleSheet sheet = StyleSheet::parse(css_text);
     // Webfonts must be on disk before anything measures text.
@@ -202,12 +206,34 @@ int main(int argc, char** argv) {
     auto sheet_ptr = std::make_shared<StyleSheet>(std::move(sheet));
     apply_cascade(doc.get(), *sheet_ptr);
 
+    // Layout in one place, with the viewport scrollbar handled the way a browser
+    // does it: a document taller than the viewport reserves the classic 15px
+    // gutter, so the page is laid out 1265 wide in a 1280 window (Chromium's own
+    // layout viewport) and every centred band lands where Chromium puts it.
+    // Reserving can only make the page taller, so one correction pass converges.
+    bool doc_scrollbar = false;
+    auto build_layout = [&](bool reserve) {
+        const float lw = reserve ? std::max(1.0f, static_cast<float>(width) - 15.0f)
+                                 : static_cast<float>(width);
+        return compute_layout(doc.get(), lw, page.base_url);
+    };
+    auto relayout = [&]() {
+        auto l = build_layout(doc_scrollbar);
+        if (!l || !l->root) return l;
+        const bool needs = l->root->height > g_viewport_height + 0.5f;
+        if (needs != doc_scrollbar) {
+            doc_scrollbar = needs;
+            l = build_layout(doc_scrollbar);
+        }
+        return l;
+    };
+
     // Re-run cascade + layout on demand: a script that mutates the DOM and then
     // reads offsetWidth/getBoundingClientRect gets real numbers back.
     set_reflow_hook([&] {
         apply_cascade(doc.get(), *sheet_ptr);
-        auto relayout = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
-        (void)relayout;
+        auto l = relayout();
+        (void)l;
     });
 
     // No layout has been published yet: the first geometry read must build it.
@@ -227,7 +253,7 @@ int main(int argc, char** argv) {
     *sheet_ptr = StyleSheet::parse(collect_css(doc.get(), page.base_url));
     load_font_faces(sheet_ptr->font_faces, page.base_url);
     apply_cascade(doc.get(), *sheet_ptr);
-    auto layout = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
+    auto layout = relayout();
     if (!layout || !layout->root) {
         std::fprintf(stderr, "nordwind: layout failed\n");
         return 1;
@@ -253,7 +279,7 @@ int main(int argc, char** argv) {
             if (layout_dirty()) {
                 clear_layout_dirty();
                 apply_cascade(doc.get(), *sheet_ptr);
-                auto l = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
+                auto l = relayout();
                 if (l && l->root) layout = std::move(l);
             }
             if (page_now >= until_ms && !layout_dirty()) break;
@@ -271,7 +297,7 @@ int main(int argc, char** argv) {
     };
     auto relayout_now = [&] {
         apply_cascade(doc.get(), *sheet_ptr);
-        auto l = compute_layout(doc.get(), static_cast<float>(width), page.base_url);
+        auto l = relayout();
         if (l && l->root) layout = std::move(l);
     };
 
@@ -386,12 +412,12 @@ int main(int argc, char** argv) {
                 std::string cls = b->node->get_attr("class");
                 if (!cls.empty()) tagcol += "." + cls.substr(0, 34);
             }
-            std::printf("%*s%-6s %-28s d=%-11s sw=%-10s x=%.0f y=%.0f w=%.0f h=%.0f fs=%-6s c=%-28s texts=%zu children=%zu %s%.40s\n",
+            std::printf("%*s%-6s %-28s d=%-11s z=%-4d sw=%-10s x=%.0f y=%.0f w=%.0f h=%.0f fs=%-6s c=%-28s texts=%zu children=%zu %s%.40s\n",
                         depth * 2,
                         "", b->kind == BoxKind::Text ? "text" : b->kind == BoxKind::Inline ? "inline"
                             : b->kind == BoxKind::Anonymous ? "anon" : "block",
                         tagcol.c_str(),
-                        b->style.display.c_str(), b->style.width.c_str(),
+                        b->style.display.c_str(), b->z_index, b->style.width.c_str(),
                         b->x, b->y, b->width, b->height, b->style.font_size.c_str(), b->style.color.c_str(),
                         b->textboxes.size(), b->children.size(),
                         preview.c_str(), bg);
@@ -433,7 +459,8 @@ int main(int argc, char** argv) {
     const int max_height = 20000;
     const int paint_h = height > 0 ? std::min(height, max_height) : 1;
 
-    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", scroll_y)) {
+    const float paint_scroll = layout->root ? layout->root->scroll_y : scroll_y;
+    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll)) {
         std::fprintf(stderr, "nordwind: paint failed\n");
         return 1;
     }

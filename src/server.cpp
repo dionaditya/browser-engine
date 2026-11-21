@@ -20,6 +20,8 @@
 #include <unistd.h>
 #include <vector>
 #include <functional>
+#include <chrono>
+#include <algorithm>
 
 namespace nordwind {
 namespace {
@@ -99,45 +101,60 @@ struct Session {
 
     // One frame of page time. Timers/rAF run; if the DOM changed, the cascade and
     // layout re-run so the next paint is honest about what the page did.
-    void tick(float ms) {
-        if (!js_available()) return;
+    // Advances page time only when there is work queued (a timer, a frame
+    // callback, observer records). A page that is idle costs nothing — that is
+    // the difference between a preview and a space heater.
+    bool tick(float ms) {
+        if (!js_available()) return false;
+        if (js_pending() == 0) return false;
         clock += ms;
         {
             const std::string secs = std::to_string(clock / 1000.0f);
             setenv("NW_ANIM_TIME", secs.c_str(), 1);
         }
-        if (!js_frame(clock)) return;
+        if (!js_frame(clock)) return false;
         if (layout_dirty()) {
             clear_layout_dirty();
             relayout();
         }
+        return true;
     }
 
+    // One viewport-sized frame, scrolled to `scroll_y`. Painting the whole
+    // document for a preview is what made the live view crawl: a 1120px page at
+    // 8fps is 8x the pixels anyone can see, and a long page is thousands.
     bool render() {
         if (!layout || !layout->root) return false;
         const int page_h = static_cast<int>(std::ceil(layout->root->height));
-        const int clamped = page_h > 0 ? std::min(page_h, 20000) : 1;
-        if (clamped != frame_h || width != frame_w || frame_png.empty()) {
-            frame_w = width;
-            frame_h = clamped;
-        }
+        const float max_scroll = std::max(0.0f, layout->root->height - height);
+        scroll_y = std::min(std::max(0.0f, scroll_y), max_scroll);
+        if (doc) doc->scroll_y = scroll_y;
+        const int view_h = std::max(1, std::min(height, page_h > 0 ? page_h : height));
+        frame_w = width;
+        frame_h = view_h;
         if (!paint_to_png_buffer(*layout, frame_png, width, frame_h, "#ffffff", scroll_y)) return false;
         dirty = false;
         return true;
     }
 
+    // Anything input changed: deliver the effects, and re-lay out if the DOM or
+    // the scroll offset moved (sticky boxes and scroll ports both depend on it).
     void after_input() {
-        if (layout_dirty()) {
-            clear_layout_dirty();
-            relayout();
-        }
-        clock += 16;
         js_run_microtasks();
-        if (js_available()) js_frame(clock);
-        if (layout_dirty()) {
+        if (js_available() && js_pending() > 0) {
+            clock += 16;
+            js_frame(clock);
+        }
+        if (layout_dirty() || scroll_moved()) {
             clear_layout_dirty();
             relayout();
         }
+    }
+
+    bool scroll_moved() {
+        const float want = std::min(std::max(0.0f, scroll_y),
+                                    std::max(0.0f, layout && layout->root ? layout->root->height - height : 0.0f));
+        return std::fabs(want - layout->scroll_y) > 0.5f;
     }
 };
 
@@ -247,7 +264,7 @@ const char* kViewer = R"HTML(<!doctype html>
                border-radius: 4px; padding: 4px 8px; font: inherit }
   #bar button { background: #2b3038; color: #dfe3ea; border: 1px solid #3a4150; border-radius: 4px;
                 padding: 4px 10px; font: inherit; cursor: pointer }
-  #stage { position: absolute; inset: 34px 0 0 0; overflow: auto; background: #0f1115 }
+  #stage { position: absolute; inset: 34px 0 0 0; overflow: hidden; background: #0f1115 }
   #frame { display: block; margin: 0 auto; cursor: text; image-rendering: auto }
   #hint { position: fixed; right: 10px; bottom: 8px; color: #555c68; font-size: 11px }
 </style></head>
@@ -264,7 +281,7 @@ const char* kViewer = R"HTML(<!doctype html>
   // NB: not `status` — window.status is a string, so `var status = element` binds
   // to a primitive and every write silently does nothing.
   var statusEl = document.getElementById('status'), urlBox = document.getElementById('url');
-  var focused = false, seq = 0;
+  var focused = false, seq = 0, pageScroll = 0, scrolling = false;
 
   function post(ev) {
     return fetch('/event', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -279,6 +296,7 @@ const char* kViewer = R"HTML(<!doctype html>
       statusEl.textContent = s.width + '×' + s.height + ' @' + Math.round(s.fps) + 'fps' +
                              (s.title ? ' — ' + s.title : '');
       document.title = (s.title ? s.title + ' — ' : '') + 'nordwind';
+      if (s.scroll !== undefined && Math.abs(s.scroll - pageScroll) > 1 && !scrolling) pageScroll = s.scroll;
       if (s.frame !== seq) refresh();
       setTimeout(pollState, 150);
     }).catch(function () { setTimeout(pollState, 500); });
@@ -291,6 +309,14 @@ const char* kViewer = R"HTML(<!doctype html>
     var y = (e.clientY - r.top) * (img.naturalHeight / r.height);
     post({ type: 'click', x: Math.round(x), y: Math.round(y) });
   });
+  // Wheel: the engine owns the scroll offset now, so a wheel notch is a scroll
+  // event, not a CSS overflow. Frames arrive already scrolled.
+  stage.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    pageScroll = Math.max(0, pageScroll + e.deltaY);
+    post({ type: 'scroll', y: Math.round(pageScroll) });
+  }, { passive: false });
+
   // Keyboard: printable keys travel as text (with the engine synthesising the
   // keydown/keypress/input/keyup sequence), named keys as keys.
   var NAMED = { Enter:1, Tab:1, Escape:1, Backspace:1, Delete:1, ArrowUp:1, ArrowDown:1,
@@ -352,16 +378,26 @@ int run_view_server(const ViewConfig& cfg) {
 
     long frame_no = 1;
     const int step_ms = static_cast<int>(1000.0f / (cfg.fps > 0 ? cfg.fps : 8.0f));
+    // Wall-clock pacing for the page clock. Requests are accepted *before* each
+    // frame's work, so a heavy page delays the next frame, never the click.
+    auto now_ms = [] {
+        using namespace std::chrono;
+        return static_cast<long long>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    };
+    long long last_tick = now_ms();
     for (;;) {
         pollfd pfd{fd, POLLIN, 0};
-        const int ready = poll(&pfd, 1, step_ms);
-        // Page time advances whether or not a request arrives: timers, rAF and
-        // observers keep running, exactly like a tab nobody is touching.
-        session.tick(static_cast<float>(step_ms));
-        if (session.dirty) {
-            if (session.render()) ++frame_no;
+        const int ready = poll(&pfd, 1, 20);
+        if (ready <= 0) {
+            const long long now = now_ms();
+            const bool idle = js_pending() == 0 && !session.dirty;
+            if (idle) continue;   // nothing queued: no timers, nothing to paint
+            if (now - last_tick < step_ms && !session.dirty) continue;
+            last_tick = now;
+            session.tick(static_cast<float>(step_ms));
+            if (session.dirty && session.render()) ++frame_no;
+            continue;
         }
-        if (ready <= 0) continue;
 
         const int client = accept(fd, nullptr, nullptr);
         if (client < 0) continue;
@@ -399,6 +435,11 @@ int run_view_server(const ViewConfig& cfg) {
                         js_dispatch(target, "click", cx, cy);
                     }
                 }
+            } else if (type == "scroll") {
+                json_field(body, "y", y);
+                const float want = static_cast<float>(std::atof(y.c_str()));
+                session.scroll_y = want;
+                if (session.doc) session.doc->scroll_y = want;
             } else if (type == "focus") {
                 json_field(body, "selector", key);
                 js_focus_selector(key);

@@ -348,6 +348,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
     return clock;
   };
   globalThis.__nw_clock = function () { return clock; };
+  // How much work the page has queued. The host uses it to skip frames on an
+  // idle page instead of re-laying-out a static document forever.
+  globalThis.__nw_pending = function () {
+    return timers.length + rafQueue.length + microtasks.length + moQueue.length;
+  };
   globalThis.__nw_run_microtasks = function () { runMicrotasks(); deliverMutations(); };
 
   // ---- promises/fetch -----------------------------------------------------
@@ -482,6 +487,15 @@ const char* const kDomShim = R"NW_SHIM((function () {
     return [f(p[0]), f(p[1]), f(p[2]), f(p[3])];
   }
 
+  // scrollTop, scrollHeight, clientWidth, clientHeight from the last layout.
+  function nwScroll(h) {
+    if (h === undefined || h === null) return [0, 0, 0, 0];
+    var s = __nw_style_get(h, '__nw_scroll') || '';
+    var p = s.split(',');
+    function f(v) { var n = parseFloat(v); return isFinite(n) ? n : 0; }
+    return [f(p[0]), f(p[1]), f(p[2]), f(p[3])];
+  }
+
   function childrenOf(el) {
     var n = __nw_child_count(el.__h), out = [];
     for (var i = 0; i < n; i++) {
@@ -573,12 +587,32 @@ const char* const kDomShim = R"NW_SHIM((function () {
     // forced-synchronous-layout contract scripts expect.
     get offsetWidth() { return nwRect(this.__h)[2]; },
     get offsetHeight() { return nwRect(this.__h)[3]; },
-    get clientWidth() { return nwRect(this.__h)[2]; },
-    get clientHeight() { return nwRect(this.__h)[3]; },
-    get scrollWidth() { return nwRect(this.__h)[2]; },
-    get scrollHeight() { return nwRect(this.__h)[3]; },
-    get scrollTop() { return 0; },
-    set scrollTop(v) {},
+    // client* is the visible (padded) box, scroll* the scrollable extent. For a
+    // box that does not scroll they agree with the border box, as in a browser.
+    get clientWidth() { return nwScroll(this.__h)[2] || nwRect(this.__h)[2]; },
+    get clientHeight() { return nwScroll(this.__h)[3] || nwRect(this.__h)[3]; },
+    get scrollWidth() { return Math.max(nwScroll(this.__h)[2], nwRect(this.__h)[2]); },
+    get scrollHeight() { return Math.max(nwScroll(this.__h)[1], nwRect(this.__h)[3]); },
+    // The root element's scrollTop IS the window scroll (that is where
+    // document.documentElement.scrollTop reads the page offset from).
+    get scrollTop() {
+      if ((__nw_tag(this.__h) || '') === 'html') return nwScroll(DOC)[0];
+      return nwScroll(this.__h)[0];
+    },
+    set scrollTop(v) {
+      var h = (__nw_tag(this.__h) || '') === 'html' ? DOC : this.__h;
+      __nw_style_set(h, '__nw_scroll_top', String(v));
+    },
+    get scrollLeft() { return 0; },
+    set scrollLeft(v) { __nw_style_set(this.__h, '__nw_scroll_left', String(v)); },
+    scrollTo: function (x, y) {
+      var top = (typeof x === 'object' && x) ? x.top : y;
+      if (top !== undefined && top !== null) __nw_style_set(this.__h, '__nw_scroll_top', String(top));
+    },
+    scrollBy: function (x, y) {
+      var dy = (typeof x === 'object' && x) ? x.top : y;
+      if (dy) __nw_style_set(this.__h, '__nw_scroll_top', String(nwScroll(this.__h)[0] + dy));
+    },
     getBoundingClientRect: function () {
       var r = nwRect(this.__h);
       return { x: r[0], y: r[1], left: r[0], top: r[1], right: r[0] + r[2],
@@ -910,7 +944,23 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.innerWidth = __nw_viewport(0) || 1280;
   globalThis.innerHeight = __nw_viewport(1) || 800;
   globalThis.outerWidth = globalThis.innerWidth; globalThis.outerHeight = globalThis.innerHeight;
-  globalThis.scrollX = 0; globalThis.scrollY = 0; globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
+  // The window scrolls the document: reading it goes through the document node,
+  // and scrollTo() sets that node's offset (layout then moves sticky boxes and
+  // the viewport scrollbar with it).
+  globalThis.scrollX = 0;
+  try {
+    Object.defineProperty(globalThis, 'scrollY', { get: function () { return nwScroll(0)[0]; }, configurable: true });
+    Object.defineProperty(globalThis, 'pageYOffset', { get: function () { return nwScroll(0)[0]; }, configurable: true });
+  } catch (e) { globalThis.scrollY = 0; globalThis.pageYOffset = 0; }
+  globalThis.pageXOffset = 0;
+  globalThis.scrollTo = function (x, y) {
+    var top = (typeof x === 'object' && x) ? (x.top || 0) : (y || 0);
+    __nw_style_set(0, '__nw_scroll_top', String(top));
+  };
+  globalThis.scrollBy = function (x, y) {
+    var dy = (typeof x === 'object' && x) ? (x.top || 0) : (y || 0);
+    __nw_style_set(0, '__nw_scroll_top', String(nwScroll(0)[0] + dy));
+  };
   globalThis.screen = { width: globalThis.innerWidth, height: globalThis.innerHeight,
                         availWidth: globalThis.innerWidth, availHeight: globalThis.innerHeight, colorDepth: 24 };
   function NoopObserver() {
@@ -1061,8 +1111,9 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.localStorage = storage();
   globalThis.sessionStorage = storage();
   globalThis.getSelection = function () { return { toString: function () { return ''; }, removeAllRanges: function () {}, addRange: function () {}, rangeCount: 0 }; };
-  globalThis.scrollTo = function () {};
-  globalThis.scrollBy = function () {};
+  // (scrollTo/scrollBy are defined with the window scroll surface above; a stub
+  // here silently swallowed the real ones, which is why window.scrollTo did
+  // nothing.)
   globalThis.history = { pushState: function () {}, replaceState: function () {}, back: function () {}, forward: function () {}, go: function () {}, state: null, length: 1 };
   // ---- dialogs ------------------------------------------------------------
   // There is no user, so alert/confirm/prompt are policy: everything is logged,
