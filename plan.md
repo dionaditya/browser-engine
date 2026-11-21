@@ -42,7 +42,8 @@ Implemented (verified in source):
 | Layout | block flow, margin collapsing, floats, inline formatting with line boxes, tables (block approximation), flex row/column with wrap, grow/shrink/min-content floor, intrinsic widths, **grid** (`repeat()`, `minmax()`, `fr`, spans, gaps, item alignment, row stretch), `position: absolute/fixed/sticky`, `box-sizing: border-box` |
 | Text | HarfBuzz shaping + FreeType, fontconfig family matching, per-weight faces, `@font-face` webfonts, `line-height`, `letter-spacing`, `white-space`, `text-overflow: ellipsis`, SVG `<use>` sprites with own `viewBox` |
 | JS | QuickJS-in-wasm on WAMR: `querySelector(All)`, `classList`, `style`, `textContent`, `innerHTML` (no script re-exec), reflected attributes, `addEventListener`, timers, `fetch`/`XHR`, `localStorage`, firing `IntersectionObserver`/`ResizeObserver` shims, classic + module scripts (Bootstrap's 163 KB Pagefind search module runs to completion) |
-| JS gaps | `getComputedStyle` reads the cascade's computed declarations (not layout numbers); `MutationObserver` is a **no-op**; `offsetWidth`/`getBoundingClientRect` return 0; one layout pass after `run_scripts`, no reflow after mutation |
+| JS gaps | `getComputedStyle` reads the cascade's computed declarations (not layout numbers); geometry reads force a layout (`flush_layout`), and a DOM mutation re-cascades only the subtree it touched — a mutation of `<html>`/the document still re-cascades everything |
+| Cascade perf | re-cascade after a mutation is subtree-scoped: the JS host records the affected root per mutation (`mark_node_dirty`), `apply_cascade_incremental` dedupes/drops covered roots and rebuilds the ancestor custom-property stack first. Min of 3 on a 4656-rule Bootstrap 6 fixture: 7-element toggle 22.6 ms vs 174.7 ms for a full cascade |
 | Interaction | capture/bubble event dispatch with `target`/`currentTarget`/`preventDefault`/`stopPropagation`, hit testing (`--click x,y`), `--hover`, `--scroll`, `:hover`/`:focus` from the synthetic pointer, `alert`/`confirm`/`prompt` with `--dialogs`, `<dialog>` + `::backdrop`, form-control widgets (input types, checkbox, radio, range, colour, select, progress, meter), `<iframe srcdoc|src>` rendering, Worker/serviceWorker/Cache shims |
 | Tooling | `tools/gt.py`, `gt_boxes.py`, `gt_fixtures.py`, `fidelity.py`, `cmp_render.py`, `run_fixtures.sh`, `--dump-boxes`, `--dump-hidden`, `--vh`, CTest |
 
@@ -54,18 +55,18 @@ Still wrong, in the order it hurts the gate:
    1265, so horizontally centred content sits ~7 px off. `text-balance` is in and
    the hero heading breaks onto the same two lines, so the type scale is no longer
    the band-gate blocker.
-3. **`MutationObserver` is still a no-op** and nothing re-lays out on its own
-   after the script drain finishes; geometry reads force a layout, but a widget
-   that waits for its own insertion callback never sees one.
+3. **Matching cost per element is the remaining cascade bill**: a Bootstrap 6
+   sheet matches hundreds of descendant rules per node (~1.5 ms/element), so a
+   mutation recorded near the root (a body-level class, a theme attribute) still
+   costs a near-full cascade. Attribute invalidation uses the parent subtree
+   rather than selector-level invalidation sets.
 4. **Page WebAssembly is unsupported** (`WebAssembly.instantiate` rejects) and a
    Worker runs in the same JS context — no isolation, no threads.
 5. **iframe scripts do not run**, so ad slots inside frames stay empty.
-6. **No scroll model**: `overflow: scroll/auto` clips instead of scrolling;
-   `position: sticky` behaves as `relative` (paint-level `--scroll` only).
-7. **Animations/transitions are frozen** at a sampled `NW_ANIM_TIME`, not run on
+6. **Animations/transitions are frozen** at a sampled `NW_ANIM_TIME`, not run on
    a timeline; `transitionend` is never fired.
-8. **`text-transform` is parsed but not applied**; `all: unset|revert` unsupported.
-9. Smaller: textarea drops its first line; `npm i bootstrap@6.0.0- alpha.1` prints
+7. **`text-transform` is parsed but not applied**; `all: unset|revert` unsupported.
+8. Smaller: textarea drops its first line; `npm i bootstrap@6.0.0- alpha.1` prints
    a space and clips inside `pre`; `@import` is parsed but not fetched.
 
 ---

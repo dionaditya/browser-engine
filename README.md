@@ -116,6 +116,32 @@ costs points is the 6 px-shorter navbar, which shifts every band below it, and t
 scrollbar nordwind does not reserve (Chromium lays the 1280-wide viewport out at
 1265, so the centred hero sits 7 px further right here).
 
+## Performance
+
+`NW_DEBUG_TIME=1` prints one line per stage and one per re-cascade. The cascade is
+incremental: the JS host records the subtree each DOM mutation can affect
+(`mark_node_dirty`) and a reflow re-cascades only those roots, rebuilding the
+ancestor custom-property stack first so `var(--bs-*)` chains still resolve below
+the root. Attribute changes record the element's parent (sibling combinators and
+`:nth-child` depend on it), child-list edits record the container, and a mutation
+of `<html>`/the document falls back to a full cascade — which is what a theme
+switch does.
+
+On a 4656-rule Bootstrap 6 fixture (local copy of the docs CSS, 1280 px), min of
+three runs:
+
+```
+list-item class toggle   22.6 ms   (7 elements re-cascaded; 174.7 ms full)
+section toggle           837 ms    (335 elements; ~900-1200 ms full)
+```
+
+The gate for this path is `tests/test_css.cpp`: the same document is built twice,
+the same mutations are applied to both, one is cascaded fully and one
+incrementally, and every computed style, custom property and pseudo style must
+match. Renders are also byte-identical on `samples/mutation.html`, the Bootstrap 6
+docs markup, python.org and Wikipedia — set `NW_NO_SUBTREE_CASCADE=1` to force the
+full path and diff the PNGs.
+
 ## Build
 
 Prerequisites:
