@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- Fixture: a control that opens a "modal" the way Bootstrap's docs search does
+     — it synthesizes a KeyboardEvent and lets a document-level listener react.
+     A shim without a working KeyboardEvent constructor throws here and nothing
+     ever appears. -->
+<html>
+<head><title>synthetic events</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  #open { display: block; width: 200px; height: 60px; background: #3366cc; }
+  #modal { display: none; width: 300px; height: 200px; background: #22aa44; }
+  #modal.open { display: block; }
+</style>
+</head>
+<body>
+<button id="open" onclick="document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', metaKey: true}))"></button>
+<div id="modal"></div>
+<script>
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
+      document.getElementById('modal').className = 'open';
+    }
+  });
+</script>
+</body>
+</html>

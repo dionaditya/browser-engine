@@ -894,6 +894,37 @@ const char* const kDomShim = R"NW_SHIM((function () {
   domCtor('MouseEvent', function (o) { return !!o && typeof o.type === 'string'; });
   domCtor('CustomEvent', function (o) { return !!o && typeof o.type === 'string'; });
 
+  // Real event constructors. `domCtor` above only registers a brand for
+  // `instanceof`; a page that *creates* an event — `new KeyboardEvent('keydown',
+  // {key:'k', metaKey:true})` is how Bootstrap's docs search opens its modal —
+  // got either a ReferenceError (KeyboardEvent did not exist) or an object with
+  // no `key`, so the handler its click installed never matched and the modal
+  // never appeared. A synthesized event carries its init dict through dispatch.
+  function defineEventCtor(name, base) {
+    function C(type, init) {
+      var ev = makeEvent(type, init || {});
+      for (var k in (init || {})) ev[k] = init[k];
+      ev.isTrusted = false;
+      ev.constructor = C;
+      if (base && base.prototype) Object.setPrototypeOf(ev, C.prototype);
+      return ev;
+    }
+    C.prototype = Object.create(base && base.prototype ? base.prototype : Object.prototype);
+    C.prototype.constructor = C;
+    globalThis[name] = C;
+  }
+  var baseEvent = globalThis.Event;
+  var baseMouse = globalThis.MouseEvent || baseEvent;
+  var baseCustom = globalThis.CustomEvent || baseEvent;
+  defineEventCtor('Event', baseEvent);
+  defineEventCtor('MouseEvent', baseMouse);
+  defineEventCtor('PointerEvent', baseMouse);
+  defineEventCtor('KeyboardEvent', baseEvent);
+  defineEventCtor('CustomEvent', baseCustom);
+  defineEventCtor('FocusEvent', baseEvent);
+  defineEventCtor('InputEvent', baseEvent);
+  defineEventCtor('SubmitEvent', baseEvent);
+
   // Attributes that browsers reflect as element properties.
   var reflected = { src: 1, href: 1, rel: 1, type: 1, media: 1, title: 1, alt: 1, width: 1, height: 1,
                     placeholder: 1, name: 1, target: 1, role: 1, tabindex: 1, action: 1, method: 1,
@@ -983,7 +1014,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
     adoptNode: function (n) { return n; },
     addEventListener: function (type, fn) { addListener(document, type, fn); },
     removeEventListener: function () {},
-    dispatchEvent: function (ev) { return fire(document, ev.type); },
+    // Pass the event through: dropping it built a fresh empty event, so a
+    // synthesized `new KeyboardEvent('keydown', {key:'k'})` reached document
+    // listeners with `e.key === undefined` and nothing reacted (this is how
+    // Bootstrap's docs search opens its modal).
+    dispatchEvent: function (ev) { return fire(document, ev.type, ev); },
     write: function () {},
     writeln: function () {},
     close: function () {},
@@ -1327,7 +1362,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.blur = function () {};
   globalThis.addEventListener = function (type, fn) { addListener(globalThis, type, fn); };
   globalThis.removeEventListener = function () {};
-  globalThis.dispatchEvent = function (ev) { return fire(globalThis, ev.type); };
+  globalThis.dispatchEvent = function (ev) { return fire(globalThis, ev.type, ev); };
 
   var log = function () {
     __nw_log(Array.prototype.slice.call(arguments).map(function (a) {
@@ -1355,7 +1390,6 @@ const char* const kDomShim = R"NW_SHIM((function () {
     this.abort = function () {};
     this.addEventListener = function () {};
   };
-  globalThis.CustomEvent = function (type, init) { this.type = type; this.detail = init && init.detail; };
 
   // ---- workers ------------------------------------------------------------
   // One JS context, so a Worker runs its script in the same sandbox: no

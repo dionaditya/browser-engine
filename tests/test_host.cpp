@@ -176,6 +176,18 @@ int main() {
     px = view_pixels(v, &w, &h, &stride);
     check(px && checksum(px, w, h, stride) != before_nav, "the target page is on screen");
     view_close(v);
+
+    // A click that *synthesizes* an event has to reach the listener with its
+    // properties: Bootstrap's docs search dispatches `new KeyboardEvent(...)`
+    // from its button, and document.dispatchEvent used to rebuild the event
+    // without them, so e.key was undefined and the modal never opened.
+    v = view_open(std::string(SAMPLE_DIR) + "/host-events.html", 400, 300);
+    const float closed_h = view_document_height(v);
+    view_click(v, 100, 30);
+    const float opened_h = view_document_height(v);
+    std::printf("synthetic event page: %.0f -> %.0f\n", closed_h, opened_h);
+    check(opened_h > closed_h + 150, "a synthesized KeyboardEvent opens the panel");
+    view_close(v);
     if (failures == 0) std::printf("test_host: ok\n");
     return failures == 0 ? 0 : 1;
 }
