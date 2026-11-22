@@ -17,6 +17,6 @@ const Image* load_image(const std::string& url);
 
 // Fetches and decodes `urls` in parallel (N threads) so layout does not pay one
 // network round-trip per image, serially. Safe to call before a layout pass.
-void prefetch_images(const std::vector<std::string>& urls, int workers = 8);
+void prefetch_images(const std::vector<std::string>& urls, int workers = 24);
 
 }  // namespace nordwind

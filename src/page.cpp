@@ -136,11 +136,20 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
     }();
     (void)inited;
 
-    CURL* curl = curl_easy_init();
+    // One handle per thread, reused: a fresh handle per image means a fresh
+    // TCP+TLS handshake (~150ms) for every request. Reset keeps the connection
+    // cache, so 191 images on 24 threads reuse a handful of connections.
+    struct CurlHandle {
+        CURL* h = curl_easy_init();
+        ~CurlHandle() { if (h) curl_easy_cleanup(h); }
+    };
+    static thread_local CurlHandle thread_handle;
+    CURL* curl = thread_handle.h;
     if (!curl) {
         error = "curl_easy_init failed";
         return false;
     }
+    curl_easy_reset(curl);
 
     body.clear();
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -167,6 +176,8 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
 
     // CA bundle: an explicit override wins, then the bundle that ships with the
     // local conda/brew libcurl, then the platform defaults (macOS ships its own
@@ -194,7 +205,6 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK) {
         error = curl_easy_strerror(rc);
