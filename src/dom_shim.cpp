@@ -521,7 +521,82 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.Headers = function () { this.get = function () { return null; }; };
   globalThis.Request = function (u, i) { this.url = resolveURL(u); this.init = i || {}; };
   globalThis.Response = function (t, o) { return makeResponse(t, (o && o.status) || 200); };
-  globalThis.AbortController = function () { this.signal = { aborted: false, addEventListener: function () {} }; this.abort = function () {}; };
+  // AbortSignal is a real global in every browser Google's bundles target:
+  // `AbortSignal.timeout(ms)` is used for fetch/visibility races, and the
+  // missing global aborted the whole module graph (the page then rendered as a
+  // half-built skeleton). Keep the object shape close enough for the common
+  // checks: `.aborted`, `.reason`, addEventListener('abort'), throwIfAborted().
+  function makeAbortSignal() {
+    var s = Object.create(globalThis.AbortSignal.prototype);
+    s.aborted = false;
+    s.reason = undefined;
+    s.onabort = null;
+    s._abort_listeners = [];
+    return s;
+  }
+  function fireAbort(s) {
+    var ev = { type: 'abort', target: s };
+    try { if (typeof s.onabort === 'function') s.onabort(ev); } catch (e) {}
+    var ls = s._abort_listeners || [];
+    for (var i = 0; i < ls.length; i++) {
+      try { ls[i].call(s, ev); } catch (e) {}
+    }
+  }
+  globalThis.AbortSignal = function () { return makeAbortSignal(); };
+  globalThis.AbortSignal.prototype.addEventListener = function (t, fn) {
+    if (t === 'abort' && typeof fn === 'function') this._abort_listeners.push(fn);
+  };
+  globalThis.AbortSignal.prototype.removeEventListener = function (t, fn) {
+    if (t !== 'abort') return;
+    var ls = this._abort_listeners, out = [];
+    for (var i = 0; i < ls.length; i++) if (ls[i] !== fn) out.push(ls[i]);
+    this._abort_listeners = out;
+  };
+  globalThis.AbortSignal.prototype.dispatchEvent = function (ev) { fireAbort(this); return true; };
+  globalThis.AbortSignal.prototype.throwIfAborted = function () {
+    if (this.aborted) throw this.reason || { name: 'AbortError', message: 'signal is aborted' };
+  };
+  globalThis.AbortSignal.abort = function (reason) {
+    var s = makeAbortSignal();
+    s.aborted = true;
+    s.reason = reason;
+    return s;
+  };
+  globalThis.AbortSignal.timeout = function (ms) {
+    var s = makeAbortSignal();
+    setTimeout(function () {
+      if (s.aborted) return;
+      s.aborted = true;
+      s.reason = { name: 'TimeoutError', message: 'signal timed out' };
+      fireAbort(s);
+    }, ms | 0);
+    return s;
+  };
+  globalThis.AbortSignal.any = function (list) {
+    var s = makeAbortSignal();
+    for (var i = 0; i < (list || []).length; i++) {
+      (function (src) {
+        if (src.aborted) { s.aborted = true; s.reason = src.reason; return; }
+        src.addEventListener('abort', function () {
+          if (s.aborted) return;
+          s.aborted = true;
+          s.reason = src.reason;
+          fireAbort(s);
+        });
+      })(list[i]);
+    }
+    return s;
+  };
+  globalThis.AbortController = function () {
+    var s = makeAbortSignal();
+    this.signal = s;
+    this.abort = function (reason) {
+      if (s.aborted) return;
+      s.aborted = true;
+      s.reason = reason === undefined ? { name: 'AbortError', message: 'aborted' } : reason;
+      fireAbort(s);
+    };
+  };
 
   // ---- elements -----------------------------------------------------------
   // One prototype for every element; each object carries only its handle.

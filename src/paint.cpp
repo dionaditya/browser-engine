@@ -803,6 +803,9 @@ static void svg_path_to_cairo(cairo_t* cr, const std::string& d) {
             ++p.s;
             if (cmd == 'Z' || cmd == 'z') {
                 if (open) cairo_close_path(cr);
+                // A closed subpath ends the figure: a following `M` must start a
+                // new one, not continue the old one with a line.
+                open = false;
                 p.cur[0] = p.start[0];
                 p.cur[1] = p.start[1];
                 p.last_cmd = cmd;
@@ -823,15 +826,42 @@ static void svg_path_to_cairo(cairo_t* cr, const std::string& d) {
         };
         auto abs_x = [&](double v) { return rel ? p.cur[0] + v : v; };
         auto abs_y = [&](double v) { return rel ? p.cur[1] + v : v; };
-        if (up == 'M' || up == 'L' || up == 'T') {
-            if (!take(up == 'T' ? 0 : 2)) break;
-            double x = p.cur[0], y = p.cur[1];
-            if (up != 'T') { x = abs_x(a[0]); y = abs_y(a[1]); }
-            if (up == 'M' && !open) { cairo_move_to(cr, x, y); open = true; p.start[0] = x; p.start[1] = y; }
-            else if (up == 'T') { cairo_line_to(cr, x, y); }
-            else cairo_line_to(cr, x, y);
+        if (up == 'M' || up == 'L') {
+            if (!take(2)) break;
+            const double x = abs_x(a[0]), y = abs_y(a[1]);
+            if (up == 'M' && !open) {
+                cairo_move_to(cr, x, y);
+                open = true;
+                p.start[0] = x;
+                p.start[1] = y;
+            } else {
+                // Implicit repetition of `M` is a line, and `M` after a closed
+                // subpath is a new figure handled above.
+                cairo_line_to(cr, x, y);
+            }
             if (up == 'M') { p.start[0] = x; p.start[1] = y; }
             p.cur[0] = x; p.cur[1] = y;
+        } else if (up == 'T') {
+            // Smooth quadratic: the control point is the reflection of the
+            // previous quadratic's control point about the current point.
+            // This branch used to take no arguments at all, so the pointer never
+            // advanced past the first pair and the parser spun forever on
+            // Google's icon paths (`...T80-280...`).
+            if (!take(2)) break;
+            const double x = abs_x(a[0]), y = abs_y(a[1]);
+            const char lc = p.last_cmd;
+            const bool prev_q = lc == 'Q' || lc == 'q' || lc == 'T' || lc == 't';
+            const double cx = prev_q ? 2 * p.cur[0] - p.last_ctrl[0] : p.cur[0];
+            const double cy = prev_q ? 2 * p.cur[1] - p.last_ctrl[1] : p.cur[1];
+            const double c1x = p.cur[0] + 2.0 / 3.0 * (cx - p.cur[0]);
+            const double c1y = p.cur[1] + 2.0 / 3.0 * (cy - p.cur[1]);
+            const double c2x = x + 2.0 / 3.0 * (cx - x);
+            const double c2y = y + 2.0 / 3.0 * (cy - y);
+            cairo_curve_to(cr, c1x, c1y, c2x, c2y, x, y);
+            p.last_ctrl[0] = cx;
+            p.last_ctrl[1] = cy;
+            p.cur[0] = x;
+            p.cur[1] = y;
         } else if (up == 'H') {
             if (!take(1)) break;
             const double x = abs_x(a[0]);

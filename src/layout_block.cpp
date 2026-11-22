@@ -1766,9 +1766,19 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
     // viewBox aspect ratio) define the box. Without this the Bootstrap
     // navbar logo collapsed to zero height and the whole brand vanished.
     if (box->node && box->node->type == NodeType::Element && box->node->tag == "svg") {
-        float w = css_px(box->style.width, 0);
+        // `width:100%` on an inline <svg> resolves against the containing block,
+        // not against zero. Parsing the percentage with css_px() returned 0 and
+        // every Google icon fell back to the replaced-element default 300x300,
+        // painting a 20px magnifier as a 300px black glyph over the search box.
+        float w = css_len(box->style.width, width, -1);
+        if (w < 0) w = 0;
         if (w <= 0) w = css_px(box->node->get_attr("width"), 0);
-        float h = css_px(box->style.height, 0);
+        // A percentage height in an auto-height parent is `auto`: let the
+        // viewBox aspect ratio derive it instead of treating it as 0.
+        float h = 0;
+        if (!box->style.height.empty() && box->style.height != "auto" &&
+            box->style.height.find('%') == std::string::npos)
+            h = css_px(box->style.height, 0);
         if (h <= 0) h = css_px(box->node->get_attr("height"), 0);
         float vw = 0, vh = 0;
         {
