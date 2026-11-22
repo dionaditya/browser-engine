@@ -1,6 +1,7 @@
 #include "session.h"
 
 #include "js.h"
+#include "image.h"
 #include "page.h"
 #include "paint.h"
 #include "selection.h"
@@ -57,6 +58,7 @@ bool Session::load_shell(const std::string& url_in, int w, int h) {
         auto l = compute_layout(doc, static_cast<float>(width), base_url);
         if (l && l->root) layout = std::move(l);
     });
+    prefetch_images(collect_image_urls(doc, base_url));
     mark_layout_dirty();
     // Present a styled frame first: scripts are the multi-second part.
     relayout();
@@ -206,8 +208,12 @@ bool Session::render_rgba() {
             const int page_css = std::min(page_css_height, 20000);
             const unsigned long long row_bytes =
                 static_cast<unsigned long long>(width) * device * 4ull;
+            // Keep the layer small: a 72k-px Wikipedia article at 96 MB was the
+            // single largest allocation in the process. Three viewports covers
+            // normal scrolling; longer jumps fall back to a repaint.
             const unsigned long long cap_rows =
-                (96ull << 20) / std::max(1ull, row_bytes);   // <= 96 MB of layer
+                std::min<unsigned long long>((48ull << 20) / std::max(1ull, row_bytes),
+                                             static_cast<unsigned long long>(view_h) * 3ull);
             const int cap_css = static_cast<int>(cap_rows / static_cast<unsigned long long>(device));
             const int want_h = std::min(page_css, cap_css);
             const bool stale = !layer_valid || layer_epoch != layout_epoch ||

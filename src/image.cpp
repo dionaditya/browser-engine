@@ -4,10 +4,15 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 #include <sstream>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -30,12 +35,26 @@ std::string read_file(const std::string& path) {
 
 }  // namespace
 
+namespace {
+std::map<std::string, std::unique_ptr<Image>>& image_cache() {
+    static std::map<std::string, std::unique_ptr<Image>> cache;
+    return cache;
+}
+std::mutex& image_cache_mutex() {
+    static std::mutex m;
+    return m;
+}
+}  // namespace
+
 const Image* load_image(const std::string& url) {
     // Cache, including negative results, so a page full of broken <img> does not
     // re-fetch on every layout pass.
-    static std::map<std::string, std::unique_ptr<Image>> cache;
-    auto it = cache.find(url);
-    if (it != cache.end()) return it->second.get();
+    auto& cache = image_cache();
+    {
+        std::lock_guard<std::mutex> lock(image_cache_mutex());
+        auto it = cache.find(url);
+        if (it != cache.end()) return it->second.get();
+    }
 
     std::string bytes;
     std::string err;
@@ -85,8 +104,35 @@ const Image* load_image(const std::string& url) {
     }
 
     const Image* raw = img.get();
-    cache[url] = std::move(img);
+    {
+        std::lock_guard<std::mutex> lock(image_cache_mutex());
+        cache[url] = std::move(img);
+    }
     return raw->width > 0 ? raw : nullptr;
+}
+
+void prefetch_images(const std::vector<std::string>& urls, int workers) {
+    if (urls.empty()) return;
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> todo;
+    for (const std::string& u : urls) {
+        if (u.empty() || u.rfind("data:", 0) == 0) continue;
+        if (seen.insert(u).second) todo.push_back(u);
+    }
+    if (todo.empty()) return;
+    std::atomic<size_t> next{0};
+    auto run = [&] {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= todo.size()) return;
+            load_image(todo[i]);
+        }
+    };
+    const int n = std::max(1, std::min<int>(workers, static_cast<int>(todo.size())));
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) pool.emplace_back(run);
+    for (auto& t : pool) t.join();
 }
 
 }  // namespace nordwind

@@ -426,6 +426,7 @@ float layout_inline(Box& box, float x, float start_y, float width) {
     for (Piece& p : pieces) {
         if (!p.atom) continue;
         Box* a = const_cast<Box*>(p.atom);
+        const auto t_one = std::chrono::steady_clock::now();
         auto cached = g_atom_cache.find(a);
         if (cached != g_atom_cache.end() && cached->second.first == width) {
             p.atom_w = cached->second.second.first;
@@ -437,6 +438,15 @@ float layout_inline(Box& box, float x, float start_y, float width) {
             g_atom_cache[a] = {width, {a->width, a->height}};
         }
         p.line_height = std::max(p.line_height, p.atom_h);
+        if (std::getenv("NW_DEBUG_ATOMS")) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_one).count();
+            if (ms > 20.0)
+                std::fprintf(stderr, "[atom] %.1fms tag=%s cls=%.50s children=%zu\n", ms,
+                             a->node ? a->node->tag.c_str() : "-",
+                             a->node ? a->node->get_attr("class").c_str() : "-",
+                             a->children.size());
+        }
     }
     g_t_atom += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_atom0).count();
 

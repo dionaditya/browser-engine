@@ -5,6 +5,7 @@
 
 #include <memory>
 #include "wasm.h"
+#include "image.h"
 #include "page.h"
 #include "paint.h"
 #include "server.h"
@@ -359,6 +360,14 @@ int main(int argc, char** argv) {
     }
     const long long t_cas1 = now_ms();
     const auto t_lay0 = std::chrono::steady_clock::now();
+    // Images are the dominant layout cost on media-heavy pages (each one is a
+    // synchronous fetch at layout time); pull them in parallel first.
+    if (std::getenv("NW_NO_PREFETCH") == nullptr) {
+        const auto urls = collect_image_urls(doc.get(), page.base_url);
+        if (std::getenv("NW_DEBUG_TIME"))
+            std::fprintf(stderr, "phase: prefetch %zu images\n", urls.size());
+        prefetch_images(urls);
+    }
     auto layout = relayout();
     if (std::getenv("NW_DEBUG_TIME"))
         std::fprintf(stderr, "phase: layout %.0fms\n",

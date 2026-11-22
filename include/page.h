@@ -29,6 +29,7 @@ std::string url_join(const std::string& base, const std::string& ref);
 // a face FreeType cannot open is skipped rather than registered, so text never
 // disappears behind a bad download.
 void load_font_faces(const std::vector<FontFace>& faces, const std::string& base_url);
+std::vector<std::string> collect_image_urls(const Node* doc, const std::string& base_url);
 
 // Concatenates every stylesheet the document references, in document order:
 // <style> content plus <link rel="stylesheet" href> fetched from `base_url`.

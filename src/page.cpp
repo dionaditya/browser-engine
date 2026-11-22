@@ -298,6 +298,38 @@ CssCacheCounters css_cache_counters() {
     return cache_counters();
 }
 
+std::vector<std::string> collect_image_urls(const Node* doc, const std::string& base_url) {
+    std::vector<std::string> out;
+    std::vector<const Node*> stack{doc};
+    while (!stack.empty()) {
+        const Node* n = stack.back();
+        stack.pop_back();
+        for (const auto& c : n->children) stack.push_back(c.get());
+        if (n->type != NodeType::Element || n->tag != "img") continue;
+        std::string src = n->get_attr("src");
+        if (src.empty()) src = n->get_attr("data-src");
+        auto push = [&](std::string u) {
+            if (u.empty() || u.rfind("data:", 0) == 0) return;
+            if (!is_http(u)) u = is_http(base_url) ? url_join(base_url, u) : u;
+            if (is_http(u)) out.push_back(u);
+        };
+        push(src);
+        // layout picks a srcset candidate, not necessarily `src`; prefetch every
+        // candidate so the layout-time URL is always a cache hit.
+        const std::string srcset = n->get_attr("srcset");
+        size_t i = 0;
+        while (i < srcset.size()) {
+            while (i < srcset.size() && (std::isspace(static_cast<unsigned char>(srcset[i])) || srcset[i] == ','))
+                ++i;
+            const size_t start = i;
+            while (i < srcset.size() && !std::isspace(static_cast<unsigned char>(srcset[i]))) ++i;
+            if (i > start) push(srcset.substr(start, i - start));
+            while (i < srcset.size() && srcset[i] != ',') ++i;
+        }
+    }
+    return out;
+}
+
 void load_font_faces(const std::vector<FontFace>& faces, const std::string& base_url) {
     if (faces.empty()) return;
     const bool debug = std::getenv("NW_DEBUG_TIME") != nullptr;

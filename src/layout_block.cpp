@@ -1,5 +1,7 @@
 #include "layout.h"
 
+#include <chrono>
+
 #include "image.h"
 #include "page.h"
 
@@ -2000,7 +2002,14 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
     }
 
     if (!box->image_url.empty()) {
+        const auto t_img0 = std::chrono::steady_clock::now();
         const Image* img = load_image(box->image_url);
+        if (std::getenv("NW_DEBUG_IMG")) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_img0).count();
+            if (ms > 20.0)
+                std::fprintf(stderr, "[img] %.1fms %s\n", ms, box->image_url.substr(0, 100).c_str());
+        }
         // An explicit `width:0;height:0` is a zero-size box, not "auto": Google
         // hides a UI icon with `.UKU4Cf{visibility:hidden;height:0;width:0}` and
         // falling back to the bitmap's natural size pushed the real icon 24px
