@@ -39,7 +39,7 @@ struct CascadeStats {
     long long expanded_n = 0;   // longhands produced by expand_declaration
     long long vars = 0;         // resolve_vars calls
     double setup_ms = 0, collect_ms = 0, match_ms = 0, sort_ms = 0;
-    double custom_ms = 0, apply_ms = 0, pseudo_ms = 0;
+    double custom_ms = 0, apply_ms = 0, pseudo_ms = 0, expand_ms = 0;
 };
 
 CascadeStats g_stats;
@@ -54,16 +54,15 @@ void report_cascade_stats(const char* why) {
     std::fprintf(stderr,
                  "cascade: %s elements %lld candidates %lld matched-decls %lld applied %lld "
                  "vars %lld cand-el %lld cand-pseudo %lld empty %lld iter %lld exp %lld "
-                 "custom %lld scope %lld | "
-                 "setup %.1fms collect %.1fms match %.1fms sort %.1fms "
-                 "custom %.1fms apply %.1fms pseudo %.1fms\n",
+                 "custom %lld scope %lld | setup %.1fms collect %.1fms match %.1fms sort %.1fms "
+                 "custom %.1fms apply %.1fms (expand %.1fms) pseudo %.1fms\n",
                  why, g_stats.elements, g_stats.candidates, g_stats.matched_decls,
                  g_stats.applied, g_stats.vars, g_stats.cand_el, g_stats.cand_pseudo,
                  g_stats.empty_values, g_stats.iterated, g_stats.expanded_n,
                  g_stats.custom_decls, g_stats.scope_props,
                  g_stats.setup_ms, g_stats.collect_ms,
                  g_stats.match_ms, g_stats.sort_ms, g_stats.custom_ms, g_stats.apply_ms,
-                 g_stats.pseudo_ms);
+                 g_stats.expand_ms, g_stats.pseudo_ms);
 }
 
 using StageClock = std::chrono::steady_clock;
@@ -1899,7 +1898,9 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         }
         const std::string lv = lower(value);
         expanded.clear();
+        const StageClock::time_point te0 = StageClock::now();
         expand_declaration(name, value, expanded);
+        if (g_stats.on) g_stats.expand_ms += ms_between(te0, StageClock::now());
         if (g_stats.on) g_stats.expanded_n += static_cast<long long>(expanded.size());
         for (auto& kv : expanded) {
             if (g_stats.on) ++g_stats.applied;
