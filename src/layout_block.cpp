@@ -2507,15 +2507,19 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     g_t_font = 0;
     g_t_shape = 0;
     g_t_measure = 0;
+    g_t_atom = 0;
+    clear_atom_layout_cache();
+    g_t_split = 0;
     struct StatsDump {
         ~StatsDump() {
             if (std::getenv("NW_DEBUG_LAYOUT_STATS"))
             {
                 std::fprintf(stderr,
                              "layout-stats: blocks=%ld measure hits=%ld misses=%ld intrinsic=%ld "
-                             "inline=%.0fms emit=%.0fms collect=%.0fms font=%.0fms shape=%.0fms measure=%.0fms\n",
+                             "inline=%.0fms emit=%.0fms collect=%.0fms font=%.0fms shape=%.0fms measure=%.0fms split=%.0fms atoms=%.0fms\n",
                              g_layout_calls, g_measure_hits, g_measure_misses, g_intrinsic_calls,
-                             g_t_inline, g_t_emit, g_t_collect, g_t_font, g_t_shape, g_t_measure);
+                             g_t_inline, g_t_emit, g_t_collect, g_t_font, g_t_shape, g_t_measure,
+                             g_t_split, g_t_atom);
             }
         }
     } stats_dump;

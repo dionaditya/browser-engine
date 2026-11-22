@@ -16,7 +16,10 @@ long g_measure_hits = 0, g_measure_misses = 0;
 long g_layout_calls = 0;
 long g_intrinsic_calls = 0;
 double g_t_emit = 0, g_t_inline = 0, g_t_pieces = 0, g_t_collect = 0;
-double g_t_font = 0, g_t_shape = 0, g_t_measure = 0;
+double g_t_font = 0, g_t_shape = 0, g_t_measure = 0, g_t_atom = 0, g_t_split = 0;
+// Inline atoms already laid out during this layout pass, with the width they
+// were laid out at. Line breaking asks for the same atom once per piece pass.
+std::unordered_map<const Box*, std::pair<float, std::pair<float, float>>> g_atom_cache;
 
 // Defined in layout_block.cpp; anonymous inline boxes need to be laid out at
 // their intrinsic size while a line is being broken.
@@ -387,6 +390,8 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
 
 }  // namespace
 
+void clear_atom_layout_cache() { g_atom_cache.clear(); }
+
 float layout_inline(Box& box, float x, float start_y, float width) {
     const auto t_inline0 = std::chrono::steady_clock::now();
     struct AddInline {
@@ -405,7 +410,9 @@ float layout_inline(Box& box, float x, float start_y, float width) {
     collect_runs(box, runs);
     g_t_collect += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_collect0).count();
     std::vector<Piece> pieces;
+    const auto t_split0 = std::chrono::steady_clock::now();
     split_pieces(runs, pieces);
+    g_t_split += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_split0).count();
 
     const auto align_offset = [&](float line_w) {
         if (box.style.text_align == "center") return std::max(0.0f, (width - line_w) / 2.0f);
@@ -415,14 +422,23 @@ float layout_inline(Box& box, float x, float start_y, float width) {
 
     // Inline-level boxes are opaque: lay them out once at their intrinsic size
     // so line breaking can use their real width/height.
+    const auto t_atom0 = std::chrono::steady_clock::now();
     for (Piece& p : pieces) {
         if (!p.atom) continue;
         Box* a = const_cast<Box*>(p.atom);
-        layout_block_public(a, x, start_y, width);
-        p.atom_w = a->width;
-        p.atom_h = a->height;
-        p.line_height = std::max(p.line_height, a->height);
+        auto cached = g_atom_cache.find(a);
+        if (cached != g_atom_cache.end() && cached->second.first == width) {
+            p.atom_w = cached->second.second.first;
+            p.atom_h = cached->second.second.second;
+        } else {
+            layout_block_public(a, x, start_y, width);
+            p.atom_w = a->width;
+            p.atom_h = a->height;
+            g_atom_cache[a] = {width, {a->width, a->height}};
+        }
+        p.line_height = std::max(p.line_height, p.atom_h);
     }
+    g_t_atom += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_atom0).count();
 
     // `white-space: nowrap|pre` never wraps: every piece goes on one line and
     // the line box is allowed to exceed the content width (which is what
