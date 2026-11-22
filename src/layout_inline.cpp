@@ -16,6 +16,7 @@ long g_measure_hits = 0, g_measure_misses = 0;
 long g_layout_calls = 0;
 long g_intrinsic_calls = 0;
 double g_t_emit = 0, g_t_inline = 0, g_t_pieces = 0, g_t_collect = 0;
+double g_t_font = 0, g_t_shape = 0, g_t_measure = 0;
 
 // Defined in layout_block.cpp; anonymous inline boxes need to be laid out at
 // their intrinsic size while a line is being broken.
@@ -24,6 +25,14 @@ void layout_block_public(Box* box, float x, float y, float width);
 // P5: real advances from HarfBuzz shaping (the P4 estimate is gone).
 float measure_text_width_family(const std::string& text, float font_size, bool bold,
                                 const std::string& family) {
+    const auto t_measure0 = std::chrono::steady_clock::now();
+    struct MeasureTimer {
+        std::chrono::steady_clock::time_point t;
+        ~MeasureTimer() {
+            g_t_measure +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+        }
+    } measure_timer{t_measure0};
     // Line breaking asks for the same word width over and over (once per line it
     // could fit on, plus intrinsic-size passes). Shaping every time made a
     // text-heavy Wikipedia article take 33 s to lay out; the width of a string at
@@ -50,12 +59,16 @@ float measure_text_width_family(const std::string& text, float font_size, bool b
     auto it = cache.find(key);
     if (it != cache.end()) { ++g_measure_hits; return it->second; }
     ++g_measure_misses;
+    const auto t_font0 = std::chrono::steady_clock::now();
     Font* font = load_font_for_text(family, font_size, bold, text);
+    g_t_font += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_font0).count();
     float w = 0;
     if (!font) {
         w = static_cast<float>(text.size()) * font_size * 0.55f;
     } else {
+        const auto t_shape0 = std::chrono::steady_clock::now();
         for (const Glyph& g : shape_text(*font, text)) w += g.advance;
+        g_t_shape += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_shape0).count();
     }
     if (cache.size() < 200000) cache.emplace(key, w);
     return w;
