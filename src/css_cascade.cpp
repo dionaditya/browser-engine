@@ -1342,6 +1342,8 @@ struct CascadeCtx {
     float root_font = 16.0f;
     float viewport = 1280.0f;
     const std::vector<KeyframeBlock>* keyframes = nullptr;
+    const std::vector<std::vector<Declaration>>* expanded = nullptr;
+    const Rule* rule_base = nullptr;   // sheet.rules.data(), for slot arithmetic
     // Which ::before/::after pseudo classes generate a box (`content` is a real
     // value). It depends only on the stylesheet, so it is computed once per
     // cascade instead of once per element — doing it per element meant walking
@@ -1768,10 +1770,16 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         if (best < 0) continue;
         if (!rule->container.empty() && !container_matches(n, rule->container, ctx.viewport))
             continue;
-        if (g_stats.on) g_stats.matched_decls += static_cast<long long>(rule->decls.size());
+        const size_t rule_slot =
+            ctx.rule_base ? static_cast<size_t>(rule - ctx.rule_base) : static_cast<size_t>(-1);
+        const std::vector<Declaration>& rule_decls =
+            (ctx.expanded && ctx.rule_base && rule_slot < ctx.expanded->size())
+                ? (*ctx.expanded)[rule_slot]
+                : rule->decls;
+        if (g_stats.on) g_stats.matched_decls += static_cast<long long>(rule_decls.size());
         const char* seltext = rule->selectors.empty() ? "" : rule->selectors.front().text.c_str();
         const bool generating = !pseudo.empty() && generates.count(pseudo) > 0 && generates.at(pseudo);
-        for (const Declaration& d : rule->decls) {
+        for (const Declaration& d : rule_decls) {
             Candidate cand{best, rule->order, d.important, &d, rule, seltext};
             if (pseudo.empty()) {
                 matched.push_back(cand);
@@ -1815,7 +1823,11 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     const StageClock::time_point t_sort = StageClock::now();
     // Pass 1: custom properties (they are visible to every declaration on the
     // element and to its descendants).
-    PropScope local;
+    // Fill the element's own scope in place. Building a second map and then
+    // copying it into `custom_props` doubled the map work for every element
+    // (~457 entries x 391 elements on getbootstrap).
+    PropScope& local = n->custom_props;
+    local.clear();
     bool pushed = false;
     for (const Candidate& c : matched) {
         const std::string& name = c.decl->name;
@@ -1861,9 +1873,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     // stale entries made a second apply_cascade() skip inheritance (the old
     // value was still present, so `style.count(prop)` short-circuited).
     style.clear();
-    n->custom_props.clear();
     apply_ua_defaults(n, style, parse_length(parent_style.font_size, 16, ctx.root_font).px, ctx.root_font);
-    n->custom_props = local;
 
     VarLookup lookup = [&](const std::string& key, std::string& out) { return lookup_prop(props, key, out); };
 
@@ -1905,9 +1915,18 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         }
         const std::string lv = lower(value);
         expanded.clear();
-        const StageClock::time_point te0 = StageClock::now();
-        expand_declaration(name, value, expanded);
-        if (g_stats.on) g_stats.expand_ms += ms_between(te0, StageClock::now());
+        // Already-expanded declarations come from the setup arena and carry a
+        // longhand name. Anything still named like a shorthand was kept raw
+        // because its value had var() — it must be split *after* substitution
+        // (`padding-inline: calc(var(--gutter) * .5)`), so test the name, not
+        // the resolved value.
+        if (maybe_expands(name)) {
+            const StageClock::time_point te0 = StageClock::now();
+            expand_declaration(name, value, expanded);
+            if (g_stats.on) g_stats.expand_ms += ms_between(te0, StageClock::now());
+        } else {
+            expanded.emplace_back(name, value);
+        }
         if (g_stats.on) g_stats.expanded_n += static_cast<long long>(expanded.size());
         for (auto& kv : expanded) {
             if (g_stats.on) ++g_stats.applied;
@@ -2091,6 +2110,13 @@ struct CascadeSetup {
     Index index;
     std::map<std::string, bool> pseudo_generates;
     const std::vector<KeyframeBlock>* keyframes = nullptr;
+    // Shorthands expanded once per rule, indexed by Rule::order. Declarations
+    // whose value contains var() stay raw: the shorthand has to be split AFTER
+    // substitution, because a variable may expand to several tokens
+    // (`margin: var(--m)` with `--m: 1px 2px`). Everything else is compiled
+    // here instead of on every element.
+    std::vector<std::vector<Declaration>> expanded;
+    const Rule* rule_base = nullptr;   // sheet.rules.data()
 };
 
 // Building the setup costs 12-13 ms on a framework-sized sheet (4.7k rules),
@@ -2147,6 +2173,35 @@ const CascadeSetup& build_setup(const StyleSheet& sheet, float viewport_width) {
     }
     setup.keyframes = &sheet.keyframes;
 
+    // Slot = position in sheet.rules. Rule::order is the parser's counter and
+    // is not a stable slot (it can advance without a Rule being pushed), which
+    // made two rules share an arena entry and silently drop declarations.
+    setup.rule_base = sheet.rules.data();
+    setup.expanded.resize(sheet.rules.size());
+    for (const Rule* rule : setup.index.rules) {
+        const size_t slot = static_cast<size_t>(rule - sheet.rules.data());
+        if (slot >= setup.expanded.size()) continue;
+        std::vector<Declaration>& dst = setup.expanded[slot];
+        dst.reserve(rule->decls.size());
+        // Expansion is not always one step: `border` yields `border-width`,
+        // which is itself a shorthand for the four side widths. Expanding once
+        // and then skipping shorthands at apply time left `border-width:1px` in
+        // the style instead of the side widths (`border-top-width` etc.).
+        // Each recursion level needs its own buffer: clearing a shared one while
+        // iterating it corrupted names ("border-bottom-widt").
+        std::function<void(const Declaration&, int)> emit = [&](const Declaration& d, int depth) {
+            if (depth < 4 && maybe_expands(d.name) && d.value.find("var(") == std::string::npos) {
+                std::vector<std::pair<std::string, std::string>> out;
+                expand_declaration(d.name, d.value, out);
+                for (const auto& kv : out)
+                    emit(Declaration{kv.first, kv.second, d.important}, depth + 1);
+                return;
+            }
+            dst.push_back(d);
+        };
+        for (const Declaration& d : rule->decls) emit(d, 0);
+    }
+
     cache.sheet = &sheet;
     cache.generation = sheet.generation;
     cache.viewport = viewport_width;
@@ -2179,6 +2234,8 @@ int cascade_subtree_with(Node* root, const CascadeSetup& setup, float viewport_w
     ctx.root_font = root_font;
     ctx.viewport = viewport_width;
     ctx.keyframes = setup.keyframes;
+    ctx.expanded = &setup.expanded;
+    ctx.rule_base = setup.rule_base;
     int elements = 0;
     ctx.elements = &elements;
 
@@ -2235,6 +2292,8 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
         ctx.root_font = root_font;
         ctx.viewport = viewport_width;
         ctx.keyframes = setup.keyframes;
+        ctx.expanded = &setup.expanded;
+        ctx.rule_base = setup.rule_base;
         std::vector<const PropScope*> props;
         walk(doc, root_style, props, ctx);
     };

@@ -360,6 +360,11 @@ int main(int argc, char** argv) {
                 h ^= 0x1f;
                 h *= 1099511628211ull;
             };
+            if (std::getenv("NW_DUMP_STYLES")) {
+                for (const auto& kv : n->computed_style)
+                    std::printf("STYLE %s.%s %s=%s\n", n->tag.c_str(),
+                                n->get_attr("class").c_str(), kv.first.c_str(), kv.second.c_str());
+            }
             for (const auto& kv : n->computed_style) { mix(kv.first); mix(kv.second); }
             mix("--custom--");
             for (const auto& kv : n->custom_props) { mix(kv.first); mix(kv.second); }

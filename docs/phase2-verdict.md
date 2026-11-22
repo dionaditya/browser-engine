@@ -1,4 +1,33 @@
-# Phase 2 verdict: declaration compilation is ~1.5% of the cascade
+# Phase 2: declaration compilation (done), and what it actually bought
+
+Status: **done**. Shorthands are expanded once per rule into a per-slot arena in
+the cached `CascadeSetup`; `expand_declaration` at apply time now only runs for
+declarations whose value contained `var()` (they must be split *after*
+substitution). Measured on getbootstrap:
+
+```
+expand  5.6-8.8 ms -> 0.9-1.2 ms
+apply   61-93 ms   -> 18-21 ms
+cascade 570 ms     -> 423-490 ms   (time: cascade line)
+```
+
+Two bugs the arena exposed, both real and now fixed:
+
+- **Expansion is recursive.** `border` expands to `border-width`, which is
+  itself a shorthand for the four side widths. One pass left a shorthand name in
+  the style map and the side widths at their UA default.
+- **A shared scratch buffer in the recursion corrupted names** (`border-bottom-widt`).
+  Each level needs its own vector.
+- **var()-carrying shorthands must expand at apply time** (`padding-inline:
+  calc(var(--gutter) * .5)`); testing the *resolved* value for `var(` missed
+  them, so logical padding/margin silently dropped to 0.
+
+Computed styles are byte-identical to the pre-arena build (style dump diff is
+only the rotating Carbon ad images), fidelity 70.0, ctest 7/7.
+
+---
+
+# Original verdict (superseded): declaration compilation is ~1.5% of the cascade
 
 Measured with the new `expand` bucket in `NW_DEBUG_CASCADE_STATS` (391–393
 elements, getbootstrap.com, two runs):
