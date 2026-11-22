@@ -75,6 +75,29 @@ struct StyleSheet {
 
 int selector_specificity(const std::string& selector);
 
+// ---- selector dependency metadata (NEA-V2 phase A) -----------------------
+// What a selector reads from the tree, compiled once per selector text and
+// cached. Flags are a conservative superset: they say "this selector may depend
+// on X", never "it does not". Bit values are part of the API for tests.
+// Bit values, part of the public contract so callers (and tests) never invent
+// their own numbering.
+enum SelectorDependency : std::uint32_t {
+    kSelDepOwnId = 1u << 0,
+    kSelDepOwnClass = 1u << 1,
+    kSelDepOwnAttribute = 1u << 2,
+    kSelDepOwnState = 1u << 3,
+    kSelDepAncestor = 1u << 4,
+    kSelDepPreviousSibling = 1u << 6,
+    kSelDepNextSibling = 1u << 7,
+    kSelDepStructural = 1u << 8,
+    kSelDepHas = 1u << 9,
+    kSelDepDynamic = 1u << 11,
+    kSelDepNthChild = 1u << 12,
+};
+
+std::uint32_t selector_dependency_flags(const std::string& selector);
+bool selector_depends_on_ancestor_class(const std::string& selector, const std::string& cls);
+
 // ---- values ---------------------------------------------------------------
 
 // A CSS length reduced to a linear expression: px + percent * containing block,

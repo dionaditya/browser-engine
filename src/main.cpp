@@ -318,11 +318,21 @@ int main(int argc, char** argv) {
         out.write(recss.data(), static_cast<std::streamsize>(recss.size()));
     }
     const long long t_recss = now_ms();
-    *sheet_ptr = StyleSheet::parse(recss);
+    // A load already cascaded once for the parsed document, and the script-time
+    // reflow hook re-cascaded every mutation. Re-running a full document cascade
+    // here costs another 400-700 ms even when the stylesheet did not change, so
+    // only reparse/restyle when the collected CSS actually differs; otherwise
+    // drain whatever mutations the hook has not seen yet.
+    const bool css_changed = recss != css_text;
+    if (css_changed) {
+        *sheet_ptr = StyleSheet::parse(recss);
+        load_font_faces(sheet_ptr->font_faces, page.base_url);
+        apply_cascade(doc.get(), *sheet_ptr);
+    } else {
+        apply_cascade_incremental(doc.get(), *sheet_ptr);
+    }
     const long long t_reparse = now_ms();
-    load_font_faces(sheet_ptr->font_faces, page.base_url);
-    const long long t_refonts = now_ms();
-    apply_cascade(doc.get(), *sheet_ptr);
+    const long long t_refonts = t_reparse;
     if (std::getenv("NW_DEBUG_TIME")) {
         const CssCacheCounters cc = css_cache_counters();
         std::fprintf(stderr,

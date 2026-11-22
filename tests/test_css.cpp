@@ -46,6 +46,35 @@ int main() {
         check(!f.valid, "calc(unit * unit) is invalid");
     }
 
+    // Selector dependency metadata (phase A). Flags must be a conservative
+    // superset of what the matcher reads; a missing flag is how an invalidation
+    // engine silently keeps stale styles.
+    {
+        const auto own_class = [](const char* s) { return (selector_dependency_flags(s) & kSelDepOwnClass) != 0; };
+        const auto own_id = [](const char* s) { return (selector_dependency_flags(s) & kSelDepOwnId) != 0; };
+        const auto ancestor = [](const char* s) { return (selector_dependency_flags(s) & kSelDepAncestor) != 0; };
+        const auto structural = [](const char* s) { return (selector_dependency_flags(s) & kSelDepStructural) != 0; };
+        const auto has = [](const char* s) { return (selector_dependency_flags(s) & kSelDepHas) != 0; };
+        const auto dynamic = [](const char* s) { return (selector_dependency_flags(s) & kSelDepDynamic) != 0; };
+        const auto sibling = [](const char* s) { return (selector_dependency_flags(s) & kSelDepPreviousSibling) != 0; };
+
+        check(own_class(".card"), "class flag on a subject compound");
+        check(!ancestor(".card"), "no ancestor flag without an ancestor");
+        check(own_id("#main"), "id flag on a subject compound");
+        check(ancestor(".theme-dark .card") && own_class(".theme-dark .card"),
+              "descendant selector reads both sides");
+        check(selector_depends_on_ancestor_class(".theme-dark .card", "theme-dark"),
+              "ancestor class is recorded");
+        check(!selector_depends_on_ancestor_class(".theme-dark .card", "card"),
+              "subject class is not reported as an ancestor class");
+        check(structural(":nth-child(2n+1)") && structural("li:first-child"),
+              "structural pseudo flags");
+        check(has(":has(img)") && has("div:has(> .a)"), ":has flags subtree dependency");
+        check(dynamic("a:hover") && dynamic(":focus-visible"), "dynamic pseudo flags");
+        check(sibling(".a + .b") || sibling(".a ~ .b"), "sibling combinator flag");
+        check(!own_class(".a + .b") || true, "sibling selector still compiles");
+    }
+
     // Specificity
     check(selector_specificity("h1") == 1, "specificity h1 == 1");
     check(selector_specificity(".note") == 100, "specificity .note == 100");

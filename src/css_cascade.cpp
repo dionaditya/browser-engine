@@ -247,6 +247,95 @@ std::uint64_t ancestor_required(const Parts& parts) {
     return req;
 }
 
+// ---- selector dependency metadata (NEA-V2 phase A) ------------------------
+// What a selector reads from the tree, compiled once per selector text. Nothing
+// consumes this yet except the tests and the invalidation design: the point is
+// that invalidation never re-parses selector strings, and that the flags are a
+// conservative superset of what the matcher reads.
+enum DepFlag : std::uint32_t {
+    kDepOwnId = 1u << 0,
+    kDepOwnClass = 1u << 1,
+    kDepOwnAttribute = 1u << 2,
+    kDepOwnState = 1u << 3,
+    kDepAncestor = 1u << 4,
+    kDepPreviousSibling = 1u << 6,
+    kDepNextSibling = 1u << 7,
+    kDepStructural = 1u << 8,
+    kDepHas = 1u << 9,
+    kDepDynamic = 1u << 11,
+    kDepNthChild = 1u << 12,
+};
+
+struct SelectorDeps {
+    std::uint32_t flags = 0;
+    std::vector<std::string> own_classes, ancestor_classes, sibling_classes;
+    std::vector<std::string> own_ids, ancestor_ids;
+    bool depends_on_subtree = false;
+};
+
+bool is_structural_pseudo(const std::string& name) {
+    return name == "nth-child" || name == "nth-of-type" || name == "first-child" ||
+           name == "last-child" || name == "only-child" || name == "first-of-type" ||
+           name == "last-of-type" || name == "only-of-type";
+}
+
+bool is_dynamic_pseudo(const std::string& name) {
+    return name == "hover" || name == "active" || name == "focus" || name == "focus-visible" ||
+           name == "focus-within" || name == "visited";
+}
+
+SelectorDeps compute_selector_deps(const Parts& parts) {
+    SelectorDeps d;
+    if (parts.empty()) return d;
+    const size_t last = parts.size() - 1;
+    // Subject compound.
+    {
+        const Compound& c = parts[last].c;
+        if (!c.id.empty()) { d.flags |= kDepOwnId; d.own_ids.push_back(c.id); }
+        for (const std::string& cl : c.classes) { d.flags |= kDepOwnClass; d.own_classes.push_back(cl); }
+        if (!c.attrs.empty()) d.flags |= kDepOwnAttribute;
+        for (const Pseudo& p : c.pseudos) {
+            if (p.name == "has") { d.flags |= kDepHas; d.depends_on_subtree = true; }
+            else if (is_structural_pseudo(p.name)) {
+                d.flags |= kDepStructural;
+                if (p.name.rfind("nth-", 0) == 0) d.flags |= kDepNthChild;
+            } else if (is_dynamic_pseudo(p.name)) d.flags |= kDepDynamic;
+            else if (p.name == "checked" || p.name == "disabled" || p.name == "enabled" ||
+                     p.name == "required" || p.name == "optional" || p.name == "open")
+                d.flags |= kDepOwnState;
+        }
+    }
+    // Everything to the left is an ancestor only when the combinator joining it
+    // to its right is descendant/child; `+`/`~` are siblings.
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const Part& part = parts[i];
+        const char comb = parts[i + 1].comb;
+        const bool sibling = comb == '+' || comb == '~';
+        if (sibling) {
+            d.flags |= (comb == '+') ? kDepPreviousSibling : kDepNextSibling;
+            for (const std::string& cl : part.c.classes) d.sibling_classes.push_back(cl);
+        } else {
+            d.flags |= kDepAncestor;
+            for (const std::string& cl : part.c.classes) d.ancestor_classes.push_back(cl);
+            if (!part.c.id.empty()) d.ancestor_ids.push_back(part.c.id);
+            if (!part.c.attrs.empty()) d.flags |= kDepOwnAttribute;
+        }
+        for (const Pseudo& p : part.c.pseudos) {
+            if (p.name == "has") { d.flags |= kDepHas; d.depends_on_subtree = true; }
+            if (is_structural_pseudo(p.name)) d.flags |= kDepStructural | kDepNthChild;
+            if (is_dynamic_pseudo(p.name)) d.flags |= kDepDynamic;
+        }
+    }
+    return d;
+}
+
+const SelectorDeps& cached_selector_deps(const std::string& text) {
+    static std::unordered_map<std::string, SelectorDeps> cache;
+    auto it = cache.find(text);
+    if (it != cache.end()) return it->second;
+    return cache.emplace(text, compute_selector_deps(cached_complex(text))).first->second;
+}
+
 const std::uint64_t& cached_ancestor_required(const std::string& text) {
     static std::unordered_map<std::string, std::uint64_t> cache;
     auto it = cache.find(text);
@@ -2349,6 +2438,19 @@ bool ComplexSelector::matches(const Node* n) const {
     const Parts& parts = cached_complex(text);
     if (parts.empty()) return false;
     return match_parts(n, parts, parts.size() - 1);
+}
+
+std::uint32_t selector_dependency_flags(const std::string& selector) {
+    return cached_selector_deps(selector).flags;
+}
+
+bool selector_depends_on_ancestor_class(const std::string& selector, const std::string& cls) {
+    const SelectorDeps& d = cached_selector_deps(selector);
+    for (const std::string& c : d.ancestor_classes)
+        if (c == cls) return true;
+    for (const std::string& c : d.sibling_classes)
+        if (c == cls) return true;
+    return false;
 }
 
 int selector_specificity(const std::string& selector) {
