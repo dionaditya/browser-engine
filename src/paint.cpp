@@ -692,6 +692,14 @@ void paint_background_image(cairo_t* cr, const Box* box, const std::string& laye
     std::string url = layer.substr(open + 4, close - (open + 4));
     while (!url.empty() && (url.front() == ' ' || url.front() == '"' || url.front() == '\'')) url.erase(url.begin());
     while (!url.empty() && (url.back() == ' ' || url.back() == '"' || url.back() == '\'')) url.pop_back();
+    {
+        std::string probe = lowered(url);
+        const size_t q = probe.find_first_of("?#");
+        if (q != std::string::npos) probe.resize(q);
+        if (probe.size() > 4 && probe.compare(probe.size() - 4, 4, ".svg") == 0) {
+            if (paint_svg_url(cr, url, box->x, box->y, box->width, box->height, "")) return;
+        }
+    }
     const Image* img = nullptr;
     cairo_surface_t* surf = image_surface(url, &img);
     if (!surf) return;
@@ -1728,6 +1736,23 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         }
     }
 
+    if (!box->style.mask_image.empty()) {
+        const size_t at = box->style.mask_image.find("url(");
+        if (at != std::string::npos) {
+            const size_t open = at + 4;
+            const size_t close = box->style.mask_image.find(')', open);
+            std::string ref = close == std::string::npos
+                                  ? box->style.mask_image.substr(open)
+                                  : box->style.mask_image.substr(open, close - open);
+            while (!ref.empty() && (ref.front() == '"' || ref.front() == '\'' || ref.front() == ' '))
+                ref.erase(ref.begin());
+            while (!ref.empty() && (ref.back() == '"' || ref.back() == '\'' || ref.back() == ' '))
+                ref.pop_back();
+            const std::string tint = box->style.background != "transparent" ? box->style.background
+                                                                           : box->style.color;
+            paint_svg_url(cr, ref, box->x, box->y, box->width, box->height, tint);
+        }
+    }
     if (!box->image_url.empty()) {
         StageTimer _t(&g_pstats.image);
         paint_image(cr, box);

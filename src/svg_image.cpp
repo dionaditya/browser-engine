@@ -66,6 +66,68 @@ bool load_asset_bytes(const std::string& url, std::string& out) {
     return !out.empty();
 }
 
+bool paint_svg_url(cairo_t* cr, const std::string& url, double x, double y, double w, double h,
+                   const std::string& tint) {
+    std::string svg;
+    if (!load_asset_bytes(url, svg)) return false;
+    if (svg.find("<svg") == std::string::npos) return false;
+    const int iw = static_cast<int>(std::lround(w));
+    const int ih = static_cast<int>(std::lround(h));
+    if (iw < 1 || ih < 1) return false;
+    std::vector<char> text(svg.begin(), svg.end());
+    text.push_back('\0');
+    NSVGimage* image = nsvgParse(text.data(), "px", 96.0f);
+    if (!image || image->width <= 0 || image->height <= 0) {
+        if (image) nsvgDelete(image);
+        return false;
+    }
+    NSVGrasterizer* rast = nsvgCreateRasterizer();
+    if (!rast) { nsvgDelete(image); return false; }
+    std::vector<unsigned char> rgba(static_cast<size_t>(iw) * ih * 4, 0);
+    const float scale = std::min(static_cast<float>(iw) / image->width,
+                                 static_cast<float>(ih) / image->height);
+    const float ox = (iw - image->width * scale) * 0.5f;
+    const float oy = (ih - image->height * scale) * 0.5f;
+    nsvgRasterize(rast, image, ox, oy, scale, rgba.data(), iw, ih, iw * 4);
+    nsvgDeleteRasterizer(rast);
+    nsvgDelete(image);
+
+    unsigned tr = 0, tg = 0, tb = 0;
+    const bool recolor = !tint.empty() && tint != "transparent";
+    if (recolor) {
+        unsigned v = 0;
+        std::sscanf(tint.c_str() + (tint[0] == '#' ? 1 : 0), "%x", &v);
+        if (tint.size() >= 7) { tr = (v >> 16) & 255; tg = (v >> 8) & 255; tb = v & 255; }
+    }
+    std::vector<unsigned char> bgra(rgba.size(), 0);
+    bool any = false;
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const unsigned a = rgba[i + 3];
+        if (a == 0) continue;
+        any = true;
+        const unsigned r = recolor ? tr : rgba[i + 0];
+        const unsigned g = recolor ? tg : rgba[i + 1];
+        const unsigned b = recolor ? tb : rgba[i + 2];
+        bgra[i + 0] = static_cast<unsigned char>((b * a + 127) / 255);
+        bgra[i + 1] = static_cast<unsigned char>((g * a + 127) / 255);
+        bgra[i + 2] = static_cast<unsigned char>((r * a + 127) / 255);
+        bgra[i + 3] = static_cast<unsigned char>(a);
+    }
+    if (!any) return false;
+    cairo_surface_t* surface =
+        cairo_image_surface_create_for_data(bgra.data(), CAIRO_FORMAT_ARGB32, iw, ih, iw * 4);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return false;
+    }
+    cairo_save(cr);
+    cairo_set_source_surface(cr, surface, x, y);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_surface_destroy(surface);
+    return true;
+}
+
 bool paint_svg_image(cairo_t* cr, const Box* box, const std::string& svg) {
     if (svg.find("<svg") == std::string::npos) return false;
     const int w = static_cast<int>(std::lround(box->width));

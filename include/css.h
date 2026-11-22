@@ -210,6 +210,7 @@ struct ComputedStyle {
     std::string overflow_x = "visible";    // split axes (paint clipping)
     std::string overflow_y = "visible";
     std::string clip_path = "none";
+    std::string mask_image;   // url(...) for monochrome CSS icons
     std::string transition;                // parsed; a static render is the end state
     std::string animation;                 // name duration ... (frozen at --anim-time)
     std::string container_type = "normal"; // normal|inline-size|size

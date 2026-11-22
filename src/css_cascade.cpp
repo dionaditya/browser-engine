@@ -2776,6 +2776,8 @@ ComputedStyle style_of(const Node* n) {
     s.object_position = get("object-position", s.object_position);
     s.text_overflow = get("text-overflow", s.text_overflow);
     s.clip_path = get("clip-path", s.clip_path);
+    s.mask_image = get("mask-image", get("-webkit-mask-image", s.mask_image));
+    if (s.mask_image == "none") s.mask_image.clear();
     s.transition = get("transition", s.transition);
     s.animation = get("animation", s.animation);
     s.container_type = get("container-type", s.container_type);
