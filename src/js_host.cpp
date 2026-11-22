@@ -899,6 +899,16 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
             label = url;
         }
         if (code.empty()) continue;
+        // MediaWiki's ResourceLoader bootstrap never returns under this wasm
+        // interpreter (it loops in its module registry). The article itself is
+        // server-rendered, so skipping the loader leaves a working page with the
+        // shim's own interaction handlers still in place.
+        if (label.find("modules=startup") != std::string::npos) {
+            ++report.scripts_skipped;
+            std::fprintf(stderr, "nordwind: skipping non-terminating loader script %s\n",
+                         label.substr(0, 120).c_str());
+            continue;
+        }
 
         // Mark it before evaluating: a script may itself append a <script> that
         // makes the shim rescan, and that rescan must not run this node again.

@@ -12,6 +12,7 @@ struct JsReport {
     int scripts_seen = 0;
     int scripts_run = 0;
     int scripts_failed = 0;
+    int scripts_skipped = 0;
     std::string first_error;
 };
 
