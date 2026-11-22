@@ -814,6 +814,23 @@ Box* make_box(Layout& layout, const Node* node) {
     const std::string& disp = box->style.display;
     const bool itemized = disp == "flex" || disp == "inline-flex" || disp == "grid" || disp == "inline-grid";
     Box* anonymous = nullptr;
+    // `display:contents` generates no box: its children are laid out as if they
+    // were children of the parent. Google wraps the search box's left icon
+    // buttons in `div{display:contents}`, and treating it as a zero-width block
+    // put the two 40px buttons at x=257/x=297 on top of each other.
+    std::function<void(const Node*)> append_contents = [&](const Node* contents) {
+        for (auto& gc : contents->children) {
+            const Node* g = gc.get();
+            if (g->type == NodeType::Comment || g->type == NodeType::Doctype) continue;
+            const ComputedStyle gs = style_of(g);
+            if (gs.display == "none") continue;
+            if (g->type == NodeType::Element && gs.display == "contents") {
+                append_contents(g);
+                continue;
+            }
+            box->children.push_back(make_box(layout, g));
+        }
+    };
     for (auto& c : node->children) {
         const Node* child = c.get();
         if (child->type == NodeType::Comment || child->type == NodeType::Doctype) continue;
@@ -859,6 +876,10 @@ Box* make_box(Layout& layout, const Node* node) {
                 if (!dlg_open) continue;
             }
             anonymous = nullptr;
+            if (child->type == NodeType::Element && style_of(child).display == "contents") {
+                append_contents(child);
+                continue;
+            }
             box->children.push_back(make_box(layout, child));
         }
     }
@@ -1837,6 +1858,26 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
 
     if (!box->image_url.empty()) {
         const Image* img = load_image(box->image_url);
+        // An explicit `width:0;height:0` is a zero-size box, not "auto": Google
+        // hides a UI icon with `.UKU4Cf{visibility:hidden;height:0;width:0}` and
+        // falling back to the bitmap's natural size pushed the real icon 24px
+        // down, painting two keyboards.
+        auto spec_is_zero = [](const std::string& v) {
+            size_t a = 0, b = v.size();
+            while (a < b && std::isspace(static_cast<unsigned char>(v[a]))) ++a;
+            while (b > a && std::isspace(static_cast<unsigned char>(v[b - 1]))) --b;
+            const std::string s = v.substr(a, b - a);
+            return s == "0" || s == "0px";
+        };
+        const bool zero_w = spec_is_zero(box->style.width);
+        const bool zero_h = spec_is_zero(box->style.height);
+        if (zero_w || zero_h) {
+            box->x = x;
+            box->y = y;
+            box->width = zero_w ? 0.0f : css_len(box->style.width, width, 0);
+            box->height = zero_h ? 0.0f : css_px(box->style.height, 0);
+            return;
+        }
         // Percentage widths resolve against the available inline size, which is
         // how `img { width: 100% }` fills a card.
         float w = css_len(box->style.width, width, 0);

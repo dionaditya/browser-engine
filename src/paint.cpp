@@ -1338,6 +1338,8 @@ bool apply_clip_path(cairo_t* cr, const Box* box) {
 }
 
 void paint_box(cairo_t* cr, const Box* box, bool cull) {
+    // `visibility:hidden` keeps the box in flow but paints nothing.
+    if (box->style.visibility == "hidden") return;
     if (!box) return;
 
     // `opacity` composites the whole element as one group, so overlapping
