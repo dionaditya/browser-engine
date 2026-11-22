@@ -500,6 +500,11 @@ void draw_text(cairo_t* cr, const TextBox& tb) {
     std::vector<cairo_glyph_t> glyphs;
     glyphs.reserve(shaped.size());
     for (const Glyph& g : shaped) {
+        // Glyph 0 is .notdef. Painting it draws a tofu box for every icon-font
+        // codepoint we have no face for (Wikipedia's TOC icons are PUA glyphs).
+        // Skipping leaves a gap, which is what a browser does when a font is
+        // missing rather than printing boxes across the UI.
+        if (g.glyph_id == 0) continue;
         cairo_glyph_t cg;
         cg.index = g.glyph_id;
         cg.x = tb.x + g.x;

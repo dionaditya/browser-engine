@@ -1979,10 +1979,15 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     // precomputed per stylesheet in CascadeCtx, not per element.
     const std::map<std::string, bool>& generates = ctx.pseudo_generates;
 
-    std::vector<Candidate> matched;
-    std::vector<Candidate> pseudo_matched;
-    std::vector<std::string> pseudo_names;
-    matched.reserve(rules.size());
+    // Reused across elements: a page cascade builds ~19.5M Candidates, and
+    // growing/allocating three vectors per element was pure churn.
+    static thread_local std::vector<Candidate> matched;
+    static thread_local std::vector<Candidate> pseudo_matched;
+    static thread_local std::vector<std::string> pseudo_names;
+    matched.clear();
+    pseudo_matched.clear();
+    pseudo_names.clear();
+    if (matched.capacity() < rules.size()) matched.reserve(rules.size());
     for (const Rule* rule : rules) {
         int best = -1;
         std::string pseudo;
