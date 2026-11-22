@@ -336,6 +336,31 @@ const SelectorDeps& cached_selector_deps(const std::string& text) {
     return cache.emplace(text, compute_selector_deps(cached_complex(text))).first->second;
 }
 
+// Per-selector compiled data, keyed by the ComplexSelector's address (rules live
+// in a stable vector for the sheet's lifetime). Matching asks for this once per
+// candidate rule per element — 4M string-keyed lookups on a Wikipedia article
+// before this cache became pointer-keyed.
+struct CompiledSelector {
+    const Parts* parts = nullptr;
+    std::uint64_t ancestor_required = 0;
+};
+
+std::unordered_map<const ComplexSelector*, CompiledSelector>& compiled_cache() {
+    static std::unordered_map<const ComplexSelector*, CompiledSelector> cache;
+    return cache;
+}
+void clear_compiled_selectors() { compiled_cache().clear(); }
+
+const CompiledSelector& compiled_selector(const ComplexSelector& cs) {
+    auto& cache = compiled_cache();
+    auto it = cache.find(&cs);
+    if (it != cache.end()) return it->second;
+    CompiledSelector c;
+    c.parts = &cached_complex(cs.text);
+    c.ancestor_required = ancestor_required(*c.parts);
+    return cache.emplace(&cs, c).first->second;
+}
+
 const std::uint64_t& cached_ancestor_required(const std::string& text) {
     static std::unordered_map<std::string, std::uint64_t> cache;
     auto it = cache.find(text);
@@ -1962,9 +1987,10 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         int best = -1;
         std::string pseudo;
         for (const ComplexSelector& cs : rule->selectors) {
-            const Parts& parts = cached_complex(cs.text);
+            const CompiledSelector& compiled = compiled_selector(cs);
+            const Parts& parts = *compiled.parts;
             if (parts.empty()) continue;
-            const std::uint64_t req = cached_ancestor_required(cs.text);
+            const std::uint64_t req = compiled.ancestor_required;
             if (req && (req & anc_bloom) != req) {
                 if (g_stats.on) ++g_stats.bloom_pruned;
                 continue;
@@ -2358,6 +2384,7 @@ const CascadeSetup& build_setup(const StyleSheet& sheet, float viewport_width) {
         return cache.setup;
 
     CascadeSetup& setup = cache.setup;
+    clear_compiled_selectors();   // selector addresses belong to the old sheet
     const StageClock::time_point t_setup0 = StageClock::now();
     // Drop the previous index first: its const Rule* point into a sheet the
     // caller may already have reassigned or destroyed.
