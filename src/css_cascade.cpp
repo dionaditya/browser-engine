@@ -38,6 +38,7 @@ struct CascadeStats {
     long long scope_props = 0;  // --* entries resolved per element
     long long expanded_n = 0;   // longhands produced by expand_declaration
     long long vars = 0;         // resolve_vars calls
+    long long bloom_pruned = 0; // selector candidates rejected by the ancestor bloom
     double setup_ms = 0, collect_ms = 0, match_ms = 0, sort_ms = 0;
     double custom_ms = 0, apply_ms = 0, pseudo_ms = 0, expand_ms = 0;
 };
@@ -53,11 +54,12 @@ void report_cascade_stats(const char* why) {
     if (!g_stats.on) return;
     std::fprintf(stderr,
                  "cascade: %s elements %lld candidates %lld matched-decls %lld applied %lld "
-                 "vars %lld cand-el %lld cand-pseudo %lld empty %lld iter %lld exp %lld "
+                 "vars %lld bloom %lld cand-el %lld cand-pseudo %lld empty %lld iter %lld exp %lld "
                  "custom %lld scope %lld | setup %.1fms collect %.1fms match %.1fms sort %.1fms "
                  "custom %.1fms apply %.1fms (expand %.1fms) pseudo %.1fms\n",
                  why, g_stats.elements, g_stats.candidates, g_stats.matched_decls,
-                 g_stats.applied, g_stats.vars, g_stats.cand_el, g_stats.cand_pseudo,
+                 g_stats.applied, g_stats.vars, g_stats.bloom_pruned, g_stats.cand_el,
+                 g_stats.cand_pseudo,
                  g_stats.empty_values, g_stats.iterated, g_stats.expanded_n,
                  g_stats.custom_decls, g_stats.scope_props,
                  g_stats.setup_ms, g_stats.collect_ms,
@@ -193,6 +195,64 @@ const Parts& cached_complex(const std::string& text) {
     auto it = cache.find(text);
     if (it != cache.end()) return it->second;
     return cache.emplace(text, parse_complex(text)).first->second;
+}
+
+// ---- ancestor bloom -------------------------------------------------------
+// A 64-bit bloom of the tags/ids/classes an element's ancestors carry. Matching
+// a descendant selector re-walks ancestors for every candidate rule; a bloom
+// test rejects the candidates whose ancestor tokens cannot be present, with no
+// false negatives (collisions only add work, never change a match).
+inline std::uint64_t bloom_token(const std::string& s) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return 1ull << (h & 63u);
+}
+
+inline std::uint64_t bloom_node(const Node* n) {
+    std::uint64_t b = 0;
+    if (!n || n->type != NodeType::Element) return b;
+    b |= bloom_token("t:" + lower(n->tag));
+    for (const auto& kv : n->attrs) {
+        if (kv.first == "id") b |= bloom_token("i:" + kv.second);
+    }
+    const std::string& cls = n->get_attr("class");
+    size_t i = 0;
+    while (i < cls.size()) {
+        while (i < cls.size() && std::isspace(static_cast<unsigned char>(cls[i]))) ++i;
+        const size_t start = i;
+        while (i < cls.size() && !std::isspace(static_cast<unsigned char>(cls[i]))) ++i;
+        if (i > start) b |= bloom_token("c:" + cls.substr(start, i - start));
+    }
+    return b;
+}
+
+// Tokens of every part that is guaranteed to be an ancestor of the subject.
+// Sibling combinators (`+`, `~`) make that untrue, so those selectors opt out.
+std::uint64_t ancestor_required(const Parts& parts) {
+    if (parts.size() < 2) return 0;
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const char comb = parts[i + 1].comb;
+        if (comb != ' ' && comb != '>') return 0;
+    }
+    std::uint64_t req = 0;
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const Compound& c = parts[i].c;
+        if (!c.tag.empty() && c.tag != "*") req |= bloom_token("t:" + c.tag);
+        if (!c.id.empty()) req |= bloom_token("i:" + c.id);
+        for (const std::string& cl : c.classes) req |= bloom_token("c:" + cl);
+    }
+    return req;
+}
+
+const std::uint64_t& cached_ancestor_required(const std::string& text) {
+    static std::unordered_map<std::string, std::uint64_t> cache;
+    auto it = cache.find(text);
+    if (it != cache.end()) return it->second;
+    const Parts& parts = cached_complex(text);
+    return cache.emplace(text, ancestor_required(parts)).first->second;
 }
 
 // CSS escapes in identifiers: `\:` in Tailwind/Bootstrap's `lg:d-flex` utilities,
@@ -1668,7 +1728,7 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
 }
 
 void walk(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
-          CascadeCtx& ctx);
+          CascadeCtx& ctx, std::uint64_t anc_bloom);
 
 // ---- animations (frozen) ---------------------------------------------------
 // A static render has no clock. Animations are therefore sampled at
@@ -1737,7 +1797,7 @@ std::string animation_name_of(const std::string& shorthand, const std::string& l
 }
 
 void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
-                     CascadeCtx& ctx) {
+                     CascadeCtx& ctx, std::uint64_t anc_bloom) {
     if (ctx.elements) ++*ctx.elements;
     const StageClock::time_point t_entry = StageClock::now();
     if (g_stats.on) ++g_stats.elements;
@@ -1760,6 +1820,11 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         for (const ComplexSelector& cs : rule->selectors) {
             const Parts& parts = cached_complex(cs.text);
             if (parts.empty()) continue;
+            const std::uint64_t req = cached_ancestor_required(cs.text);
+            if (req && (req & anc_bloom) != req) {
+                if (g_stats.on) ++g_stats.bloom_pruned;
+                continue;
+            }
             if (!match_parts(n, parts, parts.size() - 1)) continue;
             const int spec = parts.empty() ? cs.specificity : std::max(cs.specificity, spec_of_parts(parts));
             if (spec > best) {
@@ -1829,7 +1894,12 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     PropScope& local = n->custom_props;
     local.clear();
     bool pushed = false;
-    for (const Candidate& c : matched) {
+    // `matched` is sorted ascending by cascade priority, so walking it backwards
+    // visits the winner first. `emplace` then keeps that winner and drops the
+    // overridden duplicates instead of allocating a node and overwriting it
+    // (~31% of the 260k custom declarations on getbootstrap are overridden).
+    for (auto it = matched.rbegin(); it != matched.rend(); ++it) {
+        const Candidate& c = *it;
         const std::string& name = c.decl->name;
         if (name.rfind("--", 0) != 0) continue;
         if (!pushed) {
@@ -1841,7 +1911,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         // eagerly in declaration order left --a empty, which silently dropped
         // every colour and background that reached Bootstrap through a var
         // chain (buttons rendered with no background at all).
-        local[name] = c.decl->value;
+        local.emplace(name, c.decl->value);
     }
     if (pushed && g_stats.on) g_stats.scope_props += static_cast<long long>(local.size());
     if (pushed) {
@@ -2066,17 +2136,18 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     }
 
     const ComputedStyle self = style_of(n);
-    for (auto& child : n->children) walk(child.get(), self, props, ctx);
+    const std::uint64_t child_bloom = anc_bloom | bloom_node(n);
+    for (auto& child : n->children) walk(child.get(), self, props, ctx, child_bloom);
     if (pushed) props.pop_back();
 }
 
 void walk(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
-          CascadeCtx& ctx) {
+          CascadeCtx& ctx, std::uint64_t anc_bloom) {
     if (n->type != NodeType::Element) {
-        for (auto& child : n->children) walk(child.get(), parent_style, props, ctx);
+        for (auto& child : n->children) walk(child.get(), parent_style, props, ctx, anc_bloom);
         return;
     }
-    cascade_element(n, parent_style, props, ctx);
+    cascade_element(n, parent_style, props, ctx, anc_bloom);
 }
 
 float root_font_size(const Node* doc) {
@@ -2244,7 +2315,9 @@ int cascade_subtree_with(Node* root, const CascadeSetup& setup, float viewport_w
     // The document node has no style of its own; a document-wide pass starts at
     // the initial 16px root font.
     if (!root->parent || root->parent->type == NodeType::Document) parent_style.font_size = "16px";
-    walk(root, parent_style, props, ctx);
+    std::uint64_t anc_bloom = 0;
+    for (const Node* a = root->parent; a; a = a->parent) anc_bloom |= bloom_node(a);
+    walk(root, parent_style, props, ctx, anc_bloom);
     return elements;
 }
 
@@ -2295,7 +2368,7 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
         ctx.expanded = &setup.expanded;
         ctx.rule_base = setup.rule_base;
         std::vector<const PropScope*> props;
-        walk(doc, root_style, props, ctx);
+        walk(doc, root_style, props, ctx, 0);
     };
 
     pass(16.0f);
