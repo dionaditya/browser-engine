@@ -1445,8 +1445,12 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         Rgb obg = box->overlay_bg.empty() ? Rgb{} : resolve_color(box->overlay_bg, box);
         if (obg.ok) obg.a = static_cast<float>(obg.a) * box->overlay_opacity;
         if (obg.ok && obg.a > 0) {
+            const float ox = box->x + box->overlay_dx;
+            const float ow = box->overlay_w > 0 ? box->overlay_w : box->width;
+            const float oh = box->overlay_h > 0 ? box->overlay_h : box->height;
+            const float oy = box->overlay_bottom ? box->y + box->height - oh : box->y + box->overlay_dy;
             set_source_color(cr, obg);
-            rounded_rect(cr, box->x, box->y, box->width, box->height, radius);
+            rounded_rect(cr, ox, oy, ow, oh, box->overlay_h > 0 ? 0 : radius);
             cairo_fill(cr);
         }
     }

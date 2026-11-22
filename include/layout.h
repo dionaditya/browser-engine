@@ -58,6 +58,12 @@ struct Box {
     std::string overlay_bg;
     std::string overlay_image;
     float overlay_blur = 0;
+    // Geometry of the generated layer from its own declarations (position:absolute
+    // + bottom/left/right/height). Without it a 1px keyline painted the whole
+    // element, which is what turned Wikipedia's title bar into a grey band.
+    float overlay_dx = 0, overlay_dy = 0;
+    float overlay_w = -1, overlay_h = -1;
+    bool overlay_bottom = false;
     float overlay_opacity = 1.0f;   // ::before/::after `opacity`
     int z_index = 0;
     // Scroll port: `overflow-y: scroll|auto` with a definite height. `scroll_y`

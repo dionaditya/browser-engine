@@ -583,6 +583,26 @@ void take_pseudo_overlay(Box* box, const Node* node) {
         if (bg != st.end()) box->overlay_bg = bg->second;
         else if (bgimg != st.end() && bgimg->second != "none") box->overlay_image = bgimg->second;
         if (img != st.end() && img->second != "none") box->overlay_image = img->second;
+        // Generated-layer geometry: `inset:0` / `bottom:0;height:1px` and friends.
+        auto px_of = [](const std::string& v) { return css_px(v, -1.0f); };
+        if (const auto h = st.find("height"); h != st.end()) {
+            const float hv = px_of(h->second);
+            if (hv >= 0) box->overlay_h = hv;
+        }
+        if (const auto b = st.find("bottom"); b != st.end() && b->second == "0")
+            box->overlay_bottom = true;
+        if (const auto l = st.find("left"); l != st.end()) {
+            const float lv = px_of(l->second);
+            if (lv >= 0) box->overlay_dx = lv;
+        }
+        if (const auto t = st.find("top"); t != st.end()) {
+            const float tv = px_of(t->second);
+            if (tv >= 0) box->overlay_dy = tv;
+        }
+        if (const auto ins = st.find("inset"); ins != st.end() && ins->second == "0") {
+            box->overlay_dx = 0;
+            box->overlay_dy = 0;
+        }
         if (blur != st.end()) {
             const size_t open = blur->second.find('(');
             const size_t close = blur->second.find(')');
