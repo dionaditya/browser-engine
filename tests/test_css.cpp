@@ -284,7 +284,12 @@ int main() {
             out += "|";
             for (const auto& kv : n->computed_style) out += kv.first + ":" + kv.second + ";";
             out += "|custom|";
-            for (const auto& kv : n->custom_props) out += kv.first + ":" + kv.second + ";";
+            {
+                std::vector<std::pair<std::string, std::string>> cps(n->custom_props.begin(),
+                                                                    n->custom_props.end());
+                std::sort(cps.begin(), cps.end());
+                for (const auto& kv : cps) out += kv.first + ":" + kv.second + ";";
+            }
             out += "|pseudo|";
             for (const auto& kv : n->pseudo_styles) {
                 out += kv.first + "{";

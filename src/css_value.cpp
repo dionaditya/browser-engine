@@ -538,7 +538,8 @@ std::string resolve_vars(const std::string& value, const VarLookup& lookup, int 
     return trim(out);
 }
 
-std::string resolve_value(const std::string& value, const std::map<std::string, std::string>& props,
+std::string resolve_value(const std::string& value,
+                          const std::unordered_map<std::string, std::string>& props,
                           int depth) {
     VarLookup lookup = [&props](const std::string& name, std::string& out) {
         auto it = props.find(name);

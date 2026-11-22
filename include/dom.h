@@ -3,6 +3,7 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include <unordered_map>
 #include <utility>
 
 namespace nordwind {
@@ -25,7 +26,10 @@ struct Node {
     std::map<std::string, std::string> style_override;
     // Custom properties ("--bs-body-bg" -> value) declared on this element.
     // Consumers inherit these down the tree while applying the cascade.
-    std::map<std::string, std::string> custom_props;
+    // Custom properties this element declares (not inherited ones: those live
+    // on ancestors). Unordered: lookups dominate, and the map was the single
+    // hottest container in the cascade (~457 inserts per element).
+    std::unordered_map<std::string, std::string> custom_props;
 
     // Geometry of the last layout pass (border box, viewport coordinates),
     // published so scripts can read offsetWidth/getBoundingClientRect. Inline

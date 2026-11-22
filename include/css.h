@@ -2,6 +2,7 @@
 #include "dom.h"
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -217,7 +218,7 @@ ComputedStyle style_of(const Node* n);
 // Resolves one specified value (var()/calc() left as text by the cascade)
 // against a node's custom properties. Public for tests.
 std::string resolve_value(const std::string& value,
-                          const std::map<std::string, std::string>& custom_props,
+                          const std::unordered_map<std::string, std::string>& custom_props,
                           int depth = 0);
 
 // Generic var() substitution: `lookup` returns false when a property is not

@@ -367,7 +367,12 @@ int main(int argc, char** argv) {
             }
             for (const auto& kv : n->computed_style) { mix(kv.first); mix(kv.second); }
             mix("--custom--");
-            for (const auto& kv : n->custom_props) { mix(kv.first); mix(kv.second); }
+            {
+                std::vector<std::pair<std::string, std::string>> cps(n->custom_props.begin(),
+                                                                     n->custom_props.end());
+                std::sort(cps.begin(), cps.end());
+                for (const auto& kv : cps) { mix(kv.first); mix(kv.second); }
+            }
             for (const auto& pk : n->pseudo_styles) {
                 mix("::");
                 mix(pk.first);

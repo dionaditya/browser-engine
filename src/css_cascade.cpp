@@ -1423,7 +1423,7 @@ struct CascadeCtx {
     int* elements = nullptr;
 };
 
-using PropScope = std::map<std::string, std::string>;
+using PropScope = std::unordered_map<std::string, std::string>;
 
 bool lookup_prop(std::vector<const PropScope*>& stack, const std::string& name, std::string& out) {
     for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
