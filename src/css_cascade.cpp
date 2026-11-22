@@ -491,16 +491,24 @@ bool has_descendant_match(const Node* n, const std::string& arg) {
     const Parts& parts = nested_parts(sel);
     if (parts.empty()) return false;
     std::vector<const Node*> stack;
-    if (child_only) {
-        for (const auto& c : n->children)
-            if (c->type == NodeType::Element) stack.push_back(c.get());
-    } else {
-        for (const auto& c : n->children) stack.push_back(c.get());
-    }
+    for (const auto& c : n->children)
+        if (!child_only || c->type == NodeType::Element) stack.push_back(c.get());
     while (!stack.empty()) {
         const Node* cur = stack.back();
         stack.pop_back();
-        if (cur->type == NodeType::Element && match_compound(cur, parts.back().c)) return true;
+        if (cur->type == NodeType::Element) {
+            // `:has()` takes a *relative* selector anchored at this element, so
+            // the whole selector has to match, not just its rightmost compound.
+            // Testing the rightmost only made `.doljm:has(.Egmwab :first-child)`
+            // true whenever any descendant was a first child, which turned on
+            // Google's hidden search-field chevron.
+            if (match_parts(cur, parts, parts.size() - 1)) {
+                if (parts.size() == 1) return true;
+                for (const Node* a = cur->parent; a && a != n; a = a->parent) {
+                    if (a->type == NodeType::Element && match_compound(a, parts[0].c)) return true;
+                }
+            }
+        }
         if (!child_only)
             for (const auto& c : cur->children) stack.push_back(c.get());
     }
