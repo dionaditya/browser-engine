@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <unistd.h>
 
@@ -158,7 +159,15 @@ std::vector<std::string> fallback_font_paths() {
 Font* load_font_for_text(const std::string& family, float size_px, bool bold,
                          const std::string& text) {
     Font* primary = load_font_for(family, size_px, bold);
-    if (!primary || text.empty() || font_covers(primary->shape_face, text)) return primary;
+    if (!primary || text.empty()) return primary;
+    // ASCII is covered by every face we load; only non-ASCII can need a fallback.
+    // Scanning coverage per word on a text-heavy page cost more than shaping
+    // itself (Wikipedia's article: 11k unique words).
+    bool non_ascii = false;
+    for (unsigned char c : text)
+        if (c >= 0x80) { non_ascii = true; break; }
+    if (!non_ascii) return primary;
+    if (font_covers(primary->shape_face, text)) return primary;
     for (const std::string& path : fallback_font_paths()) {
         Font* fb = load_font(path, size_px);
         if (fb && font_covers(fb->shape_face, text)) return fb;
@@ -230,12 +239,25 @@ std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
     FT_Face face = font.shape_face ? font.shape_face : font.face;
     if (!face || utf8.empty()) return out;
 
-    hb_buffer_t* buf = hb_buffer_create();
+    // A HarfBuzz font wraps an FT_Face and is expensive to build; one per face
+    // is enough. Reusing the buffer too — line breaking shapes thousands of
+    // words, and create/destroy per call was ~1ms each (11k unique words = 14s
+    // on a Wikipedia article).
+    static std::unordered_map<FT_Face, hb_font_t*> hb_fonts;
+    auto it = hb_fonts.find(face);
+    hb_font_t* hbfont = nullptr;
+    if (it == hb_fonts.end()) {
+        hbfont = hb_ft_font_create_referenced(face);
+        hb_fonts.emplace(face, hbfont);
+    } else {
+        hbfont = it->second;
+    }
+    static hb_buffer_t* buf = nullptr;
+    if (!buf) buf = hb_buffer_create();
+    hb_buffer_clear_contents(buf);
     hb_buffer_add_utf8(buf, utf8.c_str(), static_cast<int>(utf8.size()), 0,
                        static_cast<int>(utf8.size()));
     hb_buffer_guess_segment_properties(buf);
-
-    hb_font_t* hbfont = hb_ft_font_create_referenced(face);
     hb_shape(hbfont, buf, nullptr, 0);
 
     unsigned int count = 0;
@@ -254,8 +276,6 @@ std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
         out.push_back(g);
     }
 
-    hb_buffer_destroy(buf);
-    hb_font_destroy(hbfont);
     return out;
 }
 

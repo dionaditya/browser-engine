@@ -1,4 +1,6 @@
 #include "layout.h"
+
+#include <chrono>
 #include "text.h"
 
 #include <algorithm>
@@ -13,6 +15,7 @@ namespace nordwind {
 long g_measure_hits = 0, g_measure_misses = 0;
 long g_layout_calls = 0;
 long g_intrinsic_calls = 0;
+double g_t_emit = 0, g_t_inline = 0, g_t_pieces = 0;
 
 // Defined in layout_block.cpp; anonymous inline boxes need to be laid out at
 // their intrinsic size while a line is being broken.
@@ -298,6 +301,13 @@ void split_pieces(const std::vector<Run>& runs, std::vector<Piece>& pieces) {
 
 // Emits one TextBox per same-style span of a finished line.
 void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float& out_height) {
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Add {
+        std::chrono::steady_clock::time_point t;
+        ~Add() {
+            g_t_emit += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+        }
+    } add{t0};
     float max_lh = 0;
     for (const Piece& p : line) max_lh = std::max(max_lh, p.line_height);
     if (max_lh == 0) max_lh = 16 * 1.164f;
@@ -365,6 +375,13 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
 }  // namespace
 
 float layout_inline(Box& box, float x, float start_y, float width) {
+    const auto t_inline0 = std::chrono::steady_clock::now();
+    struct AddInline {
+        std::chrono::steady_clock::time_point t;
+        ~AddInline() {
+            g_t_inline += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+        }
+    } add_inline{t_inline0};
     // Layout runs more than once per box (an intrinsic pass to measure, then the
     // final pass). Text boxes are the painted output of one pass, so start from
     // empty: appending left stale glyphs from the measure pass on the page,
