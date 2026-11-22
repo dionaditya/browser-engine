@@ -1255,6 +1255,35 @@ float layout_grid(Box* box, float x, float y, float width) {
         }
     }
 
+    // `grid-template-areas` names cells; an item with `grid-area: name` goes into
+    // that cell, spanning the run of identical names in its row. Vector 2022
+    // places its whole article column this way, so without it the page flowed
+    // siteNotice/columnStart/content/footer into arbitrary cells.
+    std::vector<std::vector<std::string>> area_cells;
+    std::vector<std::vector<char>> area_used;
+    if (!box->style.grid_template_areas.empty()) {
+        std::string cur;
+        std::vector<std::string> row;
+        for (char ch : box->style.grid_template_areas) {
+            if (ch == '"' || ch == '\'') {
+                if (!row.empty() || !cur.empty()) {
+                    if (!cur.empty()) row.push_back(cur);
+                    cur.clear();
+                    area_cells.push_back(row);
+                    row.clear();
+                }
+                continue;
+            }
+            if (std::isspace(static_cast<unsigned char>(ch))) {
+                if (!cur.empty()) { row.push_back(cur); cur.clear(); }
+                continue;
+            }
+            cur.push_back(ch);
+        }
+        if (!cur.empty()) { row.push_back(cur); area_cells.push_back(row); }
+        area_used.assign(area_cells.size(), std::vector<char>(ncols, 0));
+    }
+
     // Items, their spans, and the widest content in each auto track.
     struct Item { Box* b; int col; int span; int row; };
     std::vector<Item> items;
@@ -1262,20 +1291,46 @@ float layout_grid(Box* box, float x, float y, float width) {
     int col_cursor = 0, row_cursor = 0;
     for (Box* c : box->children) {
         if (is_abs_pos(c)) continue;
-        const int span = std::min(ncols, grid_span(c->style.grid_column, ncols));
-        if (col_cursor + span > ncols) {
-            col_cursor = 0;
-            ++row_cursor;
+        int span = std::min(ncols, grid_span(c->style.grid_column, ncols));
+        int col = col_cursor, row = row_cursor;
+        bool placed = false;
+        const std::string& name = c->style.grid_area;
+        if (!name.empty() && name != "auto" && !area_cells.empty()) {
+            for (size_t r = 0; r < area_cells.size() && !placed; ++r) {
+                for (int k = 0; k < ncols; ++k) {
+                    if (k >= static_cast<int>(area_cells[r].size())) break;
+                    if (area_cells[r][static_cast<size_t>(k)] != name) continue;
+                    int sp = 1;
+                    while (k + sp < ncols && k + sp < static_cast<int>(area_cells[r].size()) &&
+                           area_cells[r][static_cast<size_t>(k + sp)] == name)
+                        ++sp;
+                    col = k;
+                    row = static_cast<int>(r);
+                    span = sp;
+                    placed = true;
+                    break;
+                }
+            }
         }
-        items.push_back({c, col_cursor, span, row_cursor});
-        if (span == 1 && tracks[static_cast<size_t>(col_cursor)].auto_size)
-            auto_w[static_cast<size_t>(col_cursor)] =
-                std::max(auto_w[static_cast<size_t>(col_cursor)],
+        if (!placed) {
+            if (col_cursor + span > ncols) {
+                col_cursor = 0;
+                ++row_cursor;
+            }
+            col = col_cursor;
+            row = row_cursor;
+        }
+        items.push_back({c, col, span, row});
+        if (span == 1 && tracks[static_cast<size_t>(col)].auto_size)
+            auto_w[static_cast<size_t>(col)] =
+                std::max(auto_w[static_cast<size_t>(col)],
                          intrinsic_width(*c) + c->margin_left + c->margin_right);
-        col_cursor += span;
+        col_cursor = col + span;
         if (col_cursor >= ncols) {
             col_cursor = 0;
-            ++row_cursor;
+            row_cursor = row + 1;
+        } else {
+            row_cursor = row;
         }
     }
 
@@ -1768,7 +1823,73 @@ void layout_flex_column(Box* box, float x, float y, float width) {
     if (!fixed_main) box->height = (cursor - row_gap - extra_gap) - y + box->padding_bottom + box->border_width;
 }
 
+// Minimal table layout: rows laid out horizontally, columns split evenly across
+// the table's content width, row height = tallest cell. Enough for infoboxes and
+// simple data tables; colspan/rowspan and border-collapse are not modelled.
+void layout_table(Box* box, float x, float y, float width) {
+    box->x = x;
+    box->y = y;
+    box->width = width;
+    const float inset_l = box->padding_left + box->border_width;
+    const float inset_r = box->padding_right + box->border_width;
+    const float content_x = x + inset_l;
+    const float content_w = std::max(0.0f, width - inset_l - inset_r);
+
+    std::vector<Box*> rows;
+    for (Box* c : box->children) {
+        if (c->style.display == "table-row") {
+            rows.push_back(c);
+        } else if (c->style.display == "table-row-group") {
+            for (Box* r : c->children)
+                if (r->style.display == "table-row") rows.push_back(r);
+        }
+    }
+    if (rows.empty()) {
+        // No rows: stack the children (block flow) instead of calling
+        // layout_block(), which would dispatch back into layout_table forever.
+        float cy = y + box->padding_top + box->border_width;
+        for (Box* c : box->children) {
+            layout_block(c, content_x, cy, content_w, true);
+            cy += c->height + c->margin_top + c->margin_bottom;
+        }
+        box->height = cy - y + box->padding_bottom;
+        return;
+    }
+
+    size_t ncols = 1;
+    for (Box* r : rows) {
+        size_t cells = 0;
+        for (Box* c : r->children)
+            if (c->style.display == "table-cell") ++cells;
+        ncols = std::max(ncols, cells);
+    }
+    const float col_w = content_w / static_cast<float>(ncols);
+    float cursor_y = y + box->padding_top + box->border_width;
+    for (Box* r : rows) {
+        r->x = content_x;
+        r->y = cursor_y;
+        r->width = content_w;
+        float cx = content_x;
+        float row_h = 0;
+        size_t col = 0;
+        for (Box* c : r->children) {
+            if (c->style.display != "table-cell") continue;
+            layout_block(c, cx, cursor_y, col_w, true);
+            row_h = std::max(row_h, c->height + c->margin_top + c->margin_bottom);
+            cx += col_w;
+            ++col;
+        }
+        r->height = row_h;
+        cursor_y += row_h;
+    }
+    box->height = cursor_y - y + box->padding_bottom;
+}
+
 void layout_block(Box* box, float x, float y, float width, bool width_final) {
+    if (box->style.display == "table") {
+        layout_table(box, x, y, width);
+        return;
+    }
     // Anonymous boxes only ever hold inline content: flow it, never stack it.
     if (box->kind == BoxKind::Anonymous) {
         box->x = x;

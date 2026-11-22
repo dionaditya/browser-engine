@@ -166,6 +166,8 @@ struct ComputedStyle {
     std::string row_gap = "0";
     std::string column_gap = "0";
     std::string grid_template_columns = "none";
+    std::string grid_template_areas;      // raw `"a b" "c d"` value
+    std::string grid_area = "auto";       // this item's named area
     std::string grid_template_rows = "none";
     std::string grid_auto_flow = "row";
     std::string grid_column = "auto";

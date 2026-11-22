@@ -932,7 +932,7 @@ static bool maybe_expands(const std::string& name) {
         "margin", "padding", "border", "border-top", "border-right", "border-bottom",
         "border-left", "border-color", "border-width", "border-style", "border-radius",
         "font", "background", "flex", "flex-flow", "gap", "grid-gap", "grid-template",
-        "grid-area", "inset", "overflow", "transition", "animation", "outline", "list-style",
+        "grid-area", "grid-template", "inset", "overflow", "transition", "animation", "outline", "list-style",
         "place-items", "place-content", "place-self", "text-decoration", "columns", "column-rule",
         "padding-block", "padding-inline", "margin-block", "margin-inline", "inset-block",
         "inset-inline", "padding-block-start", "padding-block-end", "padding-inline-start",
@@ -1002,6 +1002,35 @@ void expand_declaration(const std::string& name, const std::string& value,
             return;
         }
     }
+    // `grid-template: <rows> / <columns>` sets both tracks. Vector 2022 sizes its
+    // whole article column through this shorthand; ignoring it left the page as a
+    // single 1fr track with zero-width children.
+    if (name == "grid-template") {
+        std::vector<std::string> sides;
+        std::string cur;
+        int depth = 0;
+        bool quoted = false;
+        for (char c : value) {
+            if (c == '"' || c == '\'') quoted = !quoted;
+            if (!quoted) {
+                if (c == '(') ++depth;
+                if (c == ')') --depth;
+                if (c == '/' && depth == 0) {
+                    sides.push_back(trim(cur));
+                    cur.clear();
+                    continue;
+                }
+            }
+            cur.push_back(c);
+        }
+        sides.push_back(trim(cur));
+        if (sides.size() == 2) {
+            out.push_back({"grid-template-rows", sides[0]});
+            out.push_back({"grid-template-columns", sides[1]});
+        }
+        return;
+    }
+
     if (name == "margin" || name == "padding" || name == "inset") {
         expand_box_values(name, value, out);
         return;
@@ -1767,6 +1796,14 @@ void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float
              tag == "rp" || tag == "big" || tag == "tt" || tag == "font" || tag == "picture" ||
              tag == "wbr" || tag == "br" || tag == "img")
         style["display"] = "inline";
+    // Table layout: without these the UA sheet made every <tr>/<td> a block, so
+    // a Wikipedia infobox stacked one cell per line and grew thousands of pixels
+    // tall. layout_table() places rows horizontally.
+    if (tag == "table") style["display"] = "table";
+    else if (tag == "tr") style["display"] = "table-row";
+    else if (tag == "td" || tag == "th") style["display"] = "table-cell";
+    else if (tag == "thead" || tag == "tbody" || tag == "tfoot") style["display"] = "table-row-group";
+    else if (tag == "caption") style["display"] = "table-caption";
     if (tag == "html") style["font-size"] = "16px";
     // Heading sizes are relative to the parent, like the UA sheet's 2em/1.5em.
     auto heading = [&](float factor) {
@@ -2654,6 +2691,8 @@ ComputedStyle style_of(const Node* n) {
     s.row_gap = get("row-gap", s.row_gap);
     s.column_gap = get("column-gap", s.column_gap);
     s.grid_template_columns = get("grid-template-columns", s.grid_template_columns);
+    s.grid_template_areas = get("grid-template-areas", s.grid_template_areas);
+    s.grid_area = get("grid-area", s.grid_area);
     s.grid_template_rows = get("grid-template-rows", s.grid_template_rows);
     s.grid_auto_flow = get("grid-auto-flow", s.grid_auto_flow);
     s.grid_column = get("grid-column", s.grid_column);
