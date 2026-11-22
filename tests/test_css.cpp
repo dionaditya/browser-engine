@@ -311,7 +311,12 @@ int main() {
             out += "[" + std::to_string(static_cast<int>(n->type)) + n->tag;
             for (const auto& a : n->attrs) out += " " + a.first + "=" + a.second;
             out += "|";
-            for (const auto& kv : n->computed_style) out += kv.first + ":" + kv.second + ";";
+            {
+                std::vector<std::pair<std::string, std::string>> cs(n->computed_style.begin(),
+                                                                    n->computed_style.end());
+                std::sort(cs.begin(), cs.end());
+                for (const auto& kv : cs) out += kv.first + ":" + kv.second + ";";
+            }
             out += "|custom|";
             {
                 std::vector<std::pair<std::string, std::string>> cps(n->custom_props.begin(),

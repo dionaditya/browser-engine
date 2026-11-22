@@ -453,7 +453,7 @@ bool is_blank_text(const Node* n) {
 // counter-reset / counter-increment, applied in document order. Only integer
 // counters: `counter(x, upper-roman)` renders as a number, which is honest
 // about the scope.
-void apply_counters_from(Layout& layout, const std::map<std::string, std::string>& decls) {
+void apply_counters_from(Layout& layout, const StyleMap& decls) {
     auto get = [&](const char* key) {
         auto it = decls.find(key);
         return it == decls.end() ? std::string() : it->second;

@@ -1654,7 +1654,7 @@ float css_len_px_local(const std::string& v, float base) {
 
 // The handful of UA defaults that make unstyled HTML readable and give layout
 // a sane starting point. Lowest priority: any author rule overrides them.
-void apply_ua_defaults(Node* n, std::map<std::string, std::string>& style, float parent_size,
+void apply_ua_defaults(Node* n, StyleMap& style, float parent_size,
                        float root_font) {
     static const char* block_tags[] = {
         "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl",
@@ -2113,7 +2113,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
                              c.owner ? c.owner->media.c_str() : "");
         }
     }
-    std::map<std::string, std::string>& style = n->computed_style;
+    StyleMap& style = n->computed_style;
     // Computed style is recomputed from scratch on every cascade run. Keeping
     // stale entries made a second apply_cascade() skip inheritance (the old
     // value was still present, so `style.count(prop)` short-circuited).
@@ -2254,7 +2254,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     n->pseudo_styles.clear();
     for (size_t i = 0; i < pseudo_matched.size(); ++i) {
         const Candidate& c = pseudo_matched[i];
-        std::map<std::string, std::string>& bucket = n->pseudo_styles[pseudo_names[i]];
+        StyleMap& bucket = n->pseudo_styles[pseudo_names[i]];
         if (g_stats.on) ++g_stats.vars;
         const std::string value = resolve_vars(c.decl->value, lookup);
         if (value.empty()) continue;
@@ -2690,7 +2690,7 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
 ComputedStyle style_of(const Node* n) {
     ComputedStyle s;
     if (!n) return s;
-    const std::map<std::string, std::string>& m = n->computed_style;
+    const StyleMap& m = n->computed_style;
     auto get = [&m](const char* k, const std::string& def) {
         auto it = m.find(k);
         return it == m.end() || it->second.empty() ? def : it->second;

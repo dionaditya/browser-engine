@@ -403,7 +403,12 @@ int main(int argc, char** argv) {
                     std::printf("STYLE %s.%s %s=%s\n", n->tag.c_str(),
                                 n->get_attr("class").c_str(), kv.first.c_str(), kv.second.c_str());
             }
-            for (const auto& kv : n->computed_style) { mix(kv.first); mix(kv.second); }
+            {
+                std::vector<std::pair<std::string, std::string>> cs(n->computed_style.begin(),
+                                                                    n->computed_style.end());
+                std::sort(cs.begin(), cs.end());
+                for (const auto& kv : cs) { mix(kv.first); mix(kv.second); }
+            }
             mix("--custom--");
             {
                 std::vector<std::pair<std::string, std::string>> cps(n->custom_props.begin(),
