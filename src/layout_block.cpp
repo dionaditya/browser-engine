@@ -20,6 +20,16 @@ float g_viewport_height = 720.0f;
 // Inline elements that contain block-level boxes (the navbar brand <a> with a
 // display:block logo) must not be wrapped in an anonymous block: they become
 // ordinary block-level boxes so the parent can size them as a flow/flex item.
+// Display-only lookup: `style_of()` builds a 60-field ComputedStyle (~20µs) and
+// box construction asked for `display` a dozen times per node. One map find is
+// enough for that question.
+const std::string& display_of(const Node* n) {
+    static const std::string kBlock = "block";
+    if (!n || n->type != NodeType::Element) return kBlock;
+    const auto it = n->computed_style.find("display");
+    return it == n->computed_style.end() ? kBlock : it->second;
+}
+
 static bool has_block_child(const Node* n) {
     if (n->type != NodeType::Element) return false;
     for (auto& c : n->children) {
@@ -30,7 +40,7 @@ static bool has_block_child(const Node* n) {
         // Those were then hoisted out of the anonymous line box, laid out as
         // blocks of height 0, and their text disappeared from the render.
         if (c->type != NodeType::Element) continue;
-        const std::string d = style_of(c.get()).display;
+        const std::string& d = display_of(c.get());
         if (!d.empty() && d != "inline" && d != "none" && d != "contents") return true;
     }
     return false;
@@ -428,7 +438,7 @@ std::string resolve_generated_content(const std::string& raw, const Node* node,
 bool is_inline_level(const Node* n) {
     if (n->type == NodeType::Text) return true;
     if (n->type != NodeType::Element) return false;
-    const std::string d = style_of(n).display;
+    const std::string& d = display_of(n);
     return d == "inline" || d == "inline-block";
 }
 
@@ -798,7 +808,7 @@ Box* make_box(Layout& layout, const Node* node) {
         if (node->type == NodeType::Element) {
             for (auto& c : node->children) {
                 if (c->type != NodeType::Element) continue;
-                const std::string d = style_of(c.get()).display;
+                const std::string& d = display_of(c.get());
                 if (!d.empty() && d != "inline" && d != "none" && d != "contents") {
                     box->kind = BoxKind::Block;
                     break;
@@ -808,7 +818,7 @@ Box* make_box(Layout& layout, const Node* node) {
         if (node->type == NodeType::Element) {
             for (auto& c : node->children) {
                 if (c->type == NodeType::Comment || c->type == NodeType::Doctype) continue;
-                if (style_of(c.get()).display == "none") continue;
+                if (display_of(c.get()) == "none") continue;
                 if (c->type == NodeType::Element && c->tag == "dialog") {
                     // `open` is a boolean attribute: presence counts, and its
                     // value is the empty string — testing `get_attr().empty()`
@@ -844,9 +854,9 @@ Box* make_box(Layout& layout, const Node* node) {
         for (auto& gc : contents->children) {
             const Node* g = gc.get();
             if (g->type == NodeType::Comment || g->type == NodeType::Doctype) continue;
-            const ComputedStyle gs = style_of(g);
-            if (gs.display == "none") continue;
-            if (g->type == NodeType::Element && gs.display == "contents") {
+            const std::string& gs_display = display_of(g);
+            if (gs_display == "none") continue;
+            if (g->type == NodeType::Element && gs_display == "contents") {
                 append_contents(g);
                 continue;
             }
@@ -888,7 +898,7 @@ Box* make_box(Layout& layout, const Node* node) {
             }
             anonymous->children.push_back(make_box(layout, child));
         } else {
-            if (style_of(child).display == "none") continue;
+            if (display_of(child) == "none") continue;
             if (child->type == NodeType::Element && child->tag == "dialog") {
                 // Boolean attribute: presence, not value (an opened dialog has
                 // `open=""`).
@@ -898,7 +908,7 @@ Box* make_box(Layout& layout, const Node* node) {
                 if (!dlg_open) continue;
             }
             anonymous = nullptr;
-            if (child->type == NodeType::Element && style_of(child).display == "contents") {
+            if (child->type == NodeType::Element && display_of(child) == "contents") {
                 append_contents(child);
                 continue;
             }
