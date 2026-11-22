@@ -42,6 +42,10 @@ Font* load_font(const std::string& path, float size_px);
 // first name is matched loosely.
 const char* font_path_for_family(const std::string& family, bool bold);
 Font* load_font_for(const std::string& family, float size_px, bool bold);
+// Like load_font_for, but falls back to a font that covers `text` when the
+// requested family has no glyphs for it (Thai/CJK labels over a Latin family).
+Font* load_font_for_text(const std::string& family, float size_px, bool bold,
+                         const std::string& text);
 
 // Registers a webfont face from @font-face: `family` is matched before the
 // generic mapping in font_path_for_family(). The file must be a local path the

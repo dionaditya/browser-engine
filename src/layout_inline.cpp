@@ -17,7 +17,7 @@ void layout_block_public(Box* box, float x, float y, float width);
 // P5: real advances from HarfBuzz shaping (the P4 estimate is gone).
 float measure_text_width_family(const std::string& text, float font_size, bool bold,
                                 const std::string& family) {
-    Font* font = load_font_for(family, font_size, bold);
+    Font* font = load_font_for_text(family, font_size, bold, text);
     if (!font) return static_cast<float>(text.size()) * font_size * 0.55f;
     float w = 0;
     for (const Glyph& g : shape_text(*font, text)) w += g.advance;
@@ -320,7 +320,7 @@ void emit_line(Box& box, const std::vector<Piece>& line, float x, float y, float
         tb.line_height = max_lh;
         tb.bold = bold;
         tb.color = color;
-        if (Font* face = load_font_for(family, fs, bold)) tb.glyphs = shape_text(*face, text);
+        if (Font* face = load_font_for_text(family, fs, bold, text)) tb.glyphs = shape_text(*face, text);
         box.textboxes.push_back(std::move(tb));
         cursor += box.textboxes.back().advance;
         i = j;

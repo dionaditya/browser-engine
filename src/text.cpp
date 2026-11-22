@@ -110,6 +110,62 @@ Font* load_font_for(const std::string& family, float size_px, bool bold) {
     return load_font(font_path_for_family(family, bold), size_px);
 }
 
+namespace {
+
+bool font_covers(FT_Face face, const std::string& utf8) {
+    if (!face) return true;
+    size_t i = 0;
+    while (i < utf8.size()) {
+        unsigned char c = static_cast<unsigned char>(utf8[i]);
+        uint32_t cp = 0;
+        size_t n = 0;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+        else { ++i; continue; }
+        if (i + n > utf8.size()) return false;
+        for (size_t k = 1; k < n; ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(utf8[i + k]) & 0x3F);
+        i += n;
+        // Whitespace and controls never need a glyph.
+        if (cp < 0x20 || cp == 0x7F) continue;
+        if (FT_Get_Char_Index(face, cp) == 0) return false;
+    }
+    return true;
+}
+
+std::vector<std::string> fallback_font_paths() {
+    std::vector<std::string> out;
+    if (const char* p = std::getenv("NW_FALLBACK_FONT")) out.push_back(p);
+    if (const char* home = std::getenv("HOME")) {
+        const std::string dir = std::string(home) + "/.hermes/cache/fonts/";
+        out.push_back(dir + "NotoSansThai.ttf");
+        out.push_back(dir + "NotoSansThai-Regular.ttf");
+    }
+    out.push_back("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf");
+    out.push_back("/usr/share/fonts/opentype/noto/NotoSansThai-Regular.ttf");
+    return out;
+}
+
+}  // namespace
+
+// Picks a face that can actually draw `text`. Browsers fall back per glyph; a
+// single primary face here meant a Thai page rendered as boxes because the
+// requested family (Arial/Google Sans) only resolves to DejaVu, which has no
+// Thai coverage. Run-level fallback is enough for labels and paragraphs: the
+// whole run is shaped with the face that covers it.
+Font* load_font_for_text(const std::string& family, float size_px, bool bold,
+                         const std::string& text) {
+    Font* primary = load_font_for(family, size_px, bold);
+    if (!primary || text.empty() || font_covers(primary->shape_face, text)) return primary;
+    for (const std::string& path : fallback_font_paths()) {
+        Font* fb = load_font(path, size_px);
+        if (fb && font_covers(fb->shape_face, text)) return fb;
+    }
+    return primary;
+}
+
 float normal_line_height_ratio(const std::string& family, bool bold) {
     // Browsers derive `normal` from the face metrics: (ascender - descender +
     // lineGap) / unitsPerEm. DejaVu Serif/Sans both come out near 1.164.

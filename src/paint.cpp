@@ -482,7 +482,7 @@ cairo_font_face_t* face_for(const Font& font) {
 
 void draw_text(cairo_t* cr, const TextBox& tb) {
     if (tb.text.empty()) return;
-    Font* font = load_font_for(tb.family, tb.font_size, tb.bold);
+    Font* font = load_font_for_text(tb.family, tb.font_size, tb.bold, tb.text);
     if (!font || !font->face) return;
 
     const Rgb color = parse_color(tb.color);
@@ -1440,7 +1440,8 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
             StageTimer _t(&g_pstats.blur);
             blur_box(cr, box->x, box->y, box->width, box->height, box->overlay_blur);
         }
-        const Rgb obg = box->overlay_bg.empty() ? Rgb{} : resolve_color(box->overlay_bg, box);
+        Rgb obg = box->overlay_bg.empty() ? Rgb{} : resolve_color(box->overlay_bg, box);
+        if (obg.ok) obg.a = static_cast<float>(obg.a) * box->overlay_opacity;
         if (obg.ok && obg.a > 0) {
             set_source_color(cr, obg);
             rounded_rect(cr, box->x, box->y, box->width, box->height, radius);

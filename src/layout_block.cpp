@@ -572,6 +572,14 @@ void take_pseudo_overlay(Box* box, const Node* node) {
                                (img != st.end() && img->second != "none") || blur != st.end() ||
                                (bgimg != st.end() && bgimg->second != "none");
         if (!has_paint) continue;
+        // `opacity:0` pseudo layers are invisible: Google's app-grid button draws
+        // its hover disc as `.gb_C:before{background:#444746;opacity:0}`, and
+        // painting it opaque turned the 24px icon into a 40px black circle.
+        float pseudo_opacity = 1.0f;
+        if (const auto op = st.find("opacity"); op != st.end())
+            pseudo_opacity = css_px(op->second, 1.0f);
+        if (pseudo_opacity <= 0.001f) continue;
+        box->overlay_opacity = pseudo_opacity;
         if (bg != st.end()) box->overlay_bg = bg->second;
         else if (bgimg != st.end() && bgimg->second != "none") box->overlay_image = bgimg->second;
         if (img != st.end() && img->second != "none") box->overlay_image = img->second;
@@ -1069,7 +1077,18 @@ float declared_height(const Box* b, float pct_base = -1.0f) {
     // CSS, and resolving it against the viewport inflates whole pages.
     float v;
     if (h.find('%') != std::string::npos) {
-        if (pct_base < 0) return -1;
+        if (pct_base < 0) {
+            // The initial containing block is the viewport, so `html{height:100%}`
+            // and `body{height:100%}` resolve against it. Without this the whole
+            // rule was dropped (percentage height under an auto parent is auto),
+            // and Google's body stayed 490px instead of 900: no vertical
+            // centring and the footer floated mid-page.
+            const bool rootish = b->node && (b->node->tag == "html" || b->node->tag == "body" ||
+                                             (b->node->parent &&
+                                              (b->node->parent->tag == "body" || b->node->parent->tag == "html")));
+            if (!rootish) return -1;
+            pct_base = g_viewport_height;
+        }
         v = pct_base * static_cast<float>(std::atof(h.c_str())) / 100.0f;
     } else {
         v = css_len(h, g_viewport_height, -1);

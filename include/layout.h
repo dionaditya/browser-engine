@@ -58,6 +58,7 @@ struct Box {
     std::string overlay_bg;
     std::string overlay_image;
     float overlay_blur = 0;
+    float overlay_opacity = 1.0f;   // ::before/::after `opacity`
     int z_index = 0;
     // Scroll port: `overflow-y: scroll|auto` with a definite height. `scroll_y`
     // is the (clamped) offset the children are painted at; `content_h` is the
