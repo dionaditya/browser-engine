@@ -9,6 +9,7 @@
 #include "text.h"
 
 #include "image.h"
+#include "svg_image.h"
 
 #include <cairo.h>
 #include <cairo-ft.h>
@@ -544,6 +545,15 @@ static cairo_surface_t* image_surface(const std::string& url, const Image** out)
 }
 
 void paint_image(cairo_t* cr, const Box* box) {
+    {
+        std::string path = lowered(box->image_url);
+        const size_t q = path.find_first_of("?#");
+        if (q != std::string::npos) path.resize(q);
+        if (path.size() > 4 && path.compare(path.size() - 4, 4, ".svg") == 0) {
+            std::string bytes;
+            if (load_asset_bytes(box->image_url, bytes) && paint_svg_image(cr, box, bytes)) return;
+        }
+    }
     const Image* img = nullptr;
     cairo_surface_t* surf = image_surface(box->image_url, &img);
     if (!surf || box->width <= 0 || box->height <= 0) {
