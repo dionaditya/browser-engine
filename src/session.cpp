@@ -150,11 +150,11 @@ void collect_anchored(const Box* b, Bands& bands, bool& modal, float extra) {
 
 bool Session::render_rgba() {
     if (!layout || !layout->root) return false;
-    const int page_h = static_cast<int>(std::ceil(layout->root->height));
+    const int page_css_height = static_cast<int>(std::ceil(layout->root->height));
     const float max_scroll = std::max(0.0f, layout->root->height - height);
     scroll_y = std::min(std::max(0.0f, scroll_y), max_scroll);
     if (doc) doc->scroll_y = scroll_y;
-    const int view_h = std::max(1, std::min(height, page_h > 0 ? page_h : height));
+    const int view_h = std::max(1, std::min(height, page_css_height > 0 ? page_css_height : height));
     const int device = std::max(1, static_cast<int>(std::lround(scale)));
     const float dy = scroll_y - frame_scroll;
 
@@ -175,6 +175,55 @@ bool Session::render_rgba() {
                     std::getenv("NW_SCROLL_BLIT") != nullptr &&
                     std::getenv("NW_NO_SCROLL_BLIT") == nullptr &&
                     frame_rgba.size() >= static_cast<size_t>(frame_stride) * view_h * device;
+    // ---- whole-page layer ------------------------------------------------
+    // Paint the page once at this width/scale, then a scroll is a memcpy of the
+    // slice that came into view. Exact by construction: same painter, same
+    // pixels. Viewport-anchored content (fixed/sticky), selections and pages
+    // taller than the memory cap fall back to the general path.
+    const bool page_cache_allowed = std::getenv("NW_NO_PAGE_CACHE") == nullptr;
+    const bool anchors_possible = true;
+    if (page_cache_allowed && std::fabs(dy) > 0.4f && anchors_possible &&
+        (doc == nullptr || doc->get_attr("data-nw-selection").empty())) {
+        bool modal = false;
+        Bands anchored;
+        collect_anchored(layout->root, anchored, modal, std::fabs(dy));
+        if (!anchored.any && !modal) {
+            const int page_css = std::min(page_css_height, 20000);
+            const unsigned long long row_bytes =
+                static_cast<unsigned long long>(width) * device * 4ull;
+            const unsigned long long cap_rows =
+                (96ull << 20) / std::max(1ull, row_bytes);   // <= 96 MB of layer
+            const int cap_css = static_cast<int>(cap_rows / static_cast<unsigned long long>(device));
+            const int want_h = std::min(page_css, cap_css);
+            const bool stale = !layer_valid || layer_epoch != layout_epoch ||
+                               layer_device != device || layer_w != width || layer_h != want_h;
+            if (stale && want_h >= view_h) {
+                if (paint_to_rgba_buffer(*layout, layer_rgba, layer_stride, width, want_h, "#ffffff",
+                                         0.0f, 1.0f, device)) {
+                    layer_h = want_h;
+                    layer_w = width;
+                    layer_device = device;
+                    layer_epoch = layout_epoch;
+                    layer_valid = true;
+                } else {
+                    layer_valid = false;
+                }
+            }
+            const int top_rows = static_cast<int>(std::lround(scroll_y)) * device;
+            const int view_rows = view_h * device;
+            if (layer_valid && top_rows >= 0 && top_rows + view_rows <= layer_h * device &&
+                frame_rgba.size() >= static_cast<size_t>(frame_stride) * view_rows) {
+                for (int r = 0; r < view_rows; ++r)
+                    std::memcpy(frame_rgba.data() + static_cast<long>(r) * frame_stride,
+                                layer_rgba.data() + static_cast<long>(top_rows + r) * layer_stride,
+                                static_cast<size_t>(row_bytes));
+                paint_chrome_into(frame_rgba, frame_stride, width, view_h, *layout, scroll_y, device);
+                frame_scroll = scroll_y;
+                dirty = false;
+                return true;
+            }
+        }
+    }
     Bands bands;
     if (can_blit) {
         bool modal = false;

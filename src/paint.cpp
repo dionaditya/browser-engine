@@ -1920,28 +1920,23 @@ cairo_status_t write_png_chunk(void* closure, const unsigned char* data, unsigne
 void scroll_buffer(std::vector<unsigned char>& out, int stride, int width, int height,
                    int device, int dy_rows) {
     if (width < 1 || height < 1 || device < 1 || dy_rows == 0) return;
-    cairo_surface_t* surface = cairo_image_surface_create_for_data(
-        out.data(), CAIRO_FORMAT_ARGB32, width * device, height * device, stride);
-    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surface);
-        return;
-    }
+    // Pure row move on the byte buffer. Wrapping it in a cairo surface meant
+    // cairo saw external writes and its flush could put the pre-shift snapshot
+    // back, which is why a blitted frame never matched a full repaint.
     const long row_bytes = static_cast<long>(width) * device * 4;
     const long total = static_cast<long>(height) * device;
-    unsigned char* p = cairo_image_surface_get_data(surface);
-    if (p && std::labs(static_cast<long>(dy_rows)) < total) {
-        if (dy_rows > 0)
-            std::memmove(p, p + static_cast<long>(dy_rows) * row_bytes,
-                         static_cast<size_t>(total - dy_rows) * row_bytes);
-        else
-            std::memmove(p + (-static_cast<long>(dy_rows)) * row_bytes, p,
-                         static_cast<size_t>(total + dy_rows) * row_bytes);
-    }
-    // cairo has to be told the pixels moved, or its flush writes the pre-shift
-    // snapshot back over them.
-    cairo_surface_mark_dirty(surface);
-    cairo_surface_flush(surface);
-    cairo_surface_destroy(surface);
+    if (stride < row_bytes) return;
+    if (out.size() < static_cast<size_t>(stride) * static_cast<size_t>(std::max(1, height)) *
+                         static_cast<size_t>(device))
+        return;
+    unsigned char* p = out.data();
+    if (std::labs(static_cast<long>(dy_rows)) >= total) return;
+    if (dy_rows > 0)
+        std::memmove(p, p + static_cast<long>(dy_rows) * row_bytes,
+                     static_cast<size_t>(total - dy_rows) * row_bytes);
+    else
+        std::memmove(p + (-static_cast<long>(dy_rows)) * row_bytes, p,
+                     static_cast<size_t>(total + dy_rows) * row_bytes);
 }
 
 bool paint_rows_into(std::vector<unsigned char>& out, int stride, int width, int height,

@@ -106,21 +106,43 @@ int main() {
     const unsigned long long after = px ? checksum(px, w, h, stride) : 0;
     check(px && before_scroll != after, "scrolling repaints different pixels");
 
-    // The scroll blit (NW_SCROLL_BLIT=1) is opt-in because a blitted frame is not
-    // yet pixel-identical to a full repaint — see the note in session.cpp. Do not
-    // turn this into an equality check until that is fixed; assert only that the
-    // path produces a frame and leaves the scroll offset alone.
+    // A blitted scroll must be pixel-identical to a full repaint. Any difference
+    // here is visible as text that thickens every notch, which is why the path
+    // used to be opt-in.
     {
-        NativeView* blitv = view_open(url, 400, 600);
         setenv("NW_SCROLL_BLIT", "1", 1);
-        view_scroll(blitv, 120);
-        view_scroll(blitv, 120);
+        NativeView* blitv = view_open(url, 400, 600);
+        view_scroll(blitv, 240);
         int bw = 0, bh = 0, bs = 0;
         const unsigned char* bp = view_pixels(blitv, &bw, &bh, &bs);
-        check(bp && bw == 400, "blit scroll path produces a frame");
-        std::printf("blit scroll offset %.1f\n", view_scroll_y(blitv));
-        check(view_scroll_y(blitv) > 100.0f, "blit scroll keeps the offset honest");
+        const std::vector<unsigned char> blit_frame(bp, bp + static_cast<size_t>(bs) * bh);
+
+        setenv("NW_NO_SCROLL_BLIT", "1", 1);
+        NativeView* fullv = view_open(url, 400, 600);
+        view_scroll(fullv, 240);
+        int fw = 0, fh = 0, fs = 0;
+        const unsigned char* fpp = view_pixels(fullv, &fw, &fh, &fs);
+        const std::vector<unsigned char> full_frame(fpp, fpp + static_cast<size_t>(fs) * fh);
+        check(view_scroll_y(blitv) == view_scroll_y(fullv), "blit and full scroll land on the same offset");
+        check(bw == fw && bh == fh, "blit and full frames have the same size");
+        if (blit_frame != full_frame) {
+            size_t diffs = 0, first = SIZE_MAX, last = 0, minx = SIZE_MAX, maxx = 0;
+            for (size_t i = 0; i < blit_frame.size(); ++i) {
+                if (blit_frame[i] == full_frame[i]) continue;
+                ++diffs;
+                const size_t y = (i / static_cast<size_t>(bs)) / 4;
+                const size_t x = (i % static_cast<size_t>(bs)) / 4;
+                first = std::min(first, y);
+                last = std::max(last, y);
+                minx = std::min(minx, x);
+                maxx = std::max(maxx, x);
+            }
+            std::printf("BLITDIFF bytes=%zu rows=%zu..%zu cols=%zu..%zu\n", diffs, first, last, minx, maxx);
+        }
+        check(blit_frame == full_frame, "a blitted scroll is pixel-identical to a full repaint");
+        unsetenv("NW_NO_SCROLL_BLIT");
         unsetenv("NW_SCROLL_BLIT");
+        view_close(fullv);
         view_close(blitv);
     }
 
