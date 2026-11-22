@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <functional>
 #include <vector>
@@ -312,6 +313,10 @@ int main(int argc, char** argv) {
     // always leave the DOM changed: re-collect CSS, cascade and lay out again.
     const long long t_cas0 = now_ms();
     const std::string recss = collect_css(doc.get(), page.base_url);
+    if (const char* dump_css = std::getenv("NW_DUMP_CSS")) {
+        std::ofstream out(dump_css, std::ios::binary);
+        out.write(recss.data(), static_cast<std::streamsize>(recss.size()));
+    }
     const long long t_recss = now_ms();
     *sheet_ptr = StyleSheet::parse(recss);
     const long long t_reparse = now_ms();

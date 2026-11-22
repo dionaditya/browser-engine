@@ -7,6 +7,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -516,6 +517,15 @@ bool eval_classic(const std::string& code, const std::string& label) {
     if (!g_host || !g_host->inst) return false;
     uint32_t rc = 0;
     std::string err;
+    if (std::getenv("NW_JS_DEBUG")) {
+        static int script_no = 0;
+        std::fprintf(stderr, "nordwind: eval start label=%s len=%zu head=%.80s\n", label.c_str(),
+                     code.size(), code.c_str());
+        char path[64];
+        std::snprintf(path, sizeof(path), "/tmp/nw_script_%03d.js", script_no++);
+        std::ofstream out(path, std::ios::binary);
+        out.write(code.data(), static_cast<std::streamsize>(code.size()));
+    }
     ++g_host->guest_depth;
     const bool called = g_host->inst->call_with_strings("nw_js_eval", code, label, rc, err);
     --g_host->guest_depth;
@@ -525,6 +535,9 @@ bool eval_classic(const std::string& code, const std::string& label) {
         return false;
     }
     if (rc == 0) return true;
+    if (std::getenv("NW_JS_DEBUG"))
+        std::fprintf(stderr, "nordwind: eval failed label=%s len=%zu head=%.200s\n", label.c_str(),
+                     code.size(), code.c_str());
     g_host->logs += "script error (" + label + "): " + guest_error() + "\n";
     ++g_host->errors;
     return false;
@@ -548,6 +561,9 @@ bool eval_module(const std::string& code, const std::string& label) {
         return false;
     }
     if (rc == 0) return true;
+    if (std::getenv("NW_JS_DEBUG"))
+        std::fprintf(stderr, "nordwind: module failed label=%s len=%zu head=%.200s\n", label.c_str(),
+                     code.size(), code.c_str());
     g_host->logs += "module error (" + label + "): " + guest_error() + "\n";
     ++g_host->errors;
     return false;
@@ -896,6 +912,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
             std::string detail = host.logs.substr(before);
             if (detail.size() > 1200) detail = detail.substr(detail.size() - 1200);
             std::fprintf(stderr, "nordwind: script error (%s): %s\n", label.c_str(), detail.c_str());
+            if (std::getenv("NW_JS_DEBUG")) {
+                std::fprintf(stderr, "nordwind: failing script len=%zu head=%.300s\n",
+                             code.size(), code.c_str());
+            }
         }
     }
 

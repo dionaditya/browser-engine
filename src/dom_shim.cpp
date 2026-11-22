@@ -1045,8 +1045,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
   Object.keys(reflected).forEach(function (k) {
     if (!reflected[k]) return;
     Object.defineProperty(shared, k, {
-      get: function () { return this.getAttribute(k); },
-      set: function (v) { this.setAttribute(k, v); },
+      // IDL string attributes are "" when absent, never null. Google's page
+      // config walks every <img> and calls `d.src.substring(0,5)`; with a null
+      // src the whole config script threw and stopped styling the page.
+      get: function () { var v = this.getAttribute(k); return v == null ? '' : v; },
+      set: function (v) { this.setAttribute(k, String(v)); },
       configurable: true
     });
   });

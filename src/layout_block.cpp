@@ -1329,12 +1329,22 @@ float layout_grid(Box* box, float x, float y, float width) {
         else if (self == "flex-end" || self == "end")
             iy += std::max(0.0f, rh - c->height - c->margin_top - c->margin_bottom);
 
+        // `justify-items` is the item's default `justify-self`: anything other
+        // than stretch makes the item fit-content instead of filling the track.
+        // Laying it out at the full track width first left Google's logo
+        // wrapper 1088px wide, so centring it inside the track did nothing and
+        // the logo sat at the left edge.
+        float place_w = span_w - c->margin_left - c->margin_right;
+        if (!ji.empty() && ji != "normal" && ji != "stretch") {
+            const float iw = intrinsic_width(*c);
+            if (iw > 0) place_w = std::min(place_w, iw);
+        }
         float ix = cell_x + c->margin_left;
-        const int item_w = static_cast<int>(span_w - c->margin_left - c->margin_right);
-        if (ji == "center") ix += std::max(0.0f, (span_w - c->width - c->margin_left - c->margin_right) / 2.0f);
+        if (ji == "center")
+            ix += std::max(0.0f, (span_w - place_w - c->margin_left - c->margin_right) / 2.0f);
         else if (ji == "end" || ji == "flex-end")
-            ix += std::max(0.0f, span_w - c->width - c->margin_left - c->margin_right);
-        layout_block(c, ix, iy, static_cast<float>(std::max(0, item_w)));
+            ix += std::max(0.0f, span_w - place_w - c->margin_left - c->margin_right);
+        layout_block(c, ix, iy, std::max(0.0f, place_w));
         c->x = ix;
         c->y = iy;
     }
@@ -1792,7 +1802,12 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
         }
         if (w <= 0 && h > 0 && vh > 0) w = h * vw / vh;
         if (h <= 0 && w > 0 && vw > 0) h = w * vh / vw;
-        if (w <= 0) w = 300;
+        // SVG2: an outermost <svg> with `auto` width/height is 100% of its
+        // containing block, not the 300x300 replaced default. Chromium measures
+        // a 24px icon slot's unspecified svg at 24x24 and a body-level one at
+        // the body width; the 300 default painted Google's app-grid icon at
+        // 300px over the page.
+        if (w <= 0) w = width;
         if (h <= 0) h = vw > 0 ? w * vh / vw : w;
         box->x = x;
         box->y = y;
