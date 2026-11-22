@@ -456,7 +456,7 @@ int run_native_window(const ViewConfig& cfg) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NWInstallMenu();
 
-        NativeView* page = view_open(cfg.url, cfg.width, cfg.height);
+        NativeView* page = view_open_lazy(cfg.url, cfg.width, cfg.height);
         if (!view_error(page).empty())
             std::fprintf(stderr, "nordwind: %s\n", view_error(page).c_str());
 

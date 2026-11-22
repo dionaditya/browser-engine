@@ -29,6 +29,12 @@ void Session::read_title() {
 }
 
 bool Session::load(const std::string& url_in, int w, int h) {
+    if (!load_shell(url_in, w, h)) return false;
+    run_pending_scripts();
+    return layout && layout->root != nullptr;
+}
+
+bool Session::load_shell(const std::string& url_in, int w, int h) {
     width = w;
     height = h;
     g_viewport_height = static_cast<float>(h);
@@ -52,8 +58,17 @@ bool Session::load(const std::string& url_in, int w, int h) {
         if (l && l->root) layout = std::move(l);
     });
     mark_layout_dirty();
+    // Present a styled frame first: scripts are the multi-second part.
+    relayout();
+    scripts_pending = true;
+    return true;
+}
+
+bool Session::run_pending_scripts() {
+    if (!scripts_pending || !doc || !sheet) return false;
+    scripts_pending = false;
     const JsReport js = run_scripts(doc, base_url);
-    std::printf("nordwind: live %s: js %d/%d scripts (%d failed)\n", url_in.c_str(),
+    std::printf("nordwind: live %s: js %d/%d scripts (%d failed)\n", url.c_str(),
                 js.scripts_run, js.scripts_seen, js.scripts_failed);
     if (!js.first_error.empty()) std::printf("nordwind: js: %s\n", js.first_error.c_str());
     read_title();

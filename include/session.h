@@ -52,9 +52,17 @@ struct Session {
     int layer_stride = 0, layer_h = 0, layer_w = 0, layer_device = 1;
     unsigned long long layer_epoch = 0;
     bool layer_valid = false;
+    bool scripts_pending = false;
 
     void read_title();
     bool load(const std::string& url_in, int w, int h);
+    // Progressive load: fetch/parse/cascade/layout only, so a host can present a
+    // styled frame before page scripts run (they are what take seconds).
+    bool load_shell(const std::string& url_in, int w, int h);
+    bool has_pending_scripts() const { return scripts_pending; }
+    // Runs the deferred scripts and re-lays out. Returns true when a frame
+    // changed and the host should repaint.
+    bool run_pending_scripts();
     bool relayout();
     void resize(int w, int h);
     // One frame of page time: timers/rAF run, and the cascade/layout re-run if

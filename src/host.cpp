@@ -88,6 +88,21 @@ bool loadable(const std::string& url) {
 
 }  // namespace
 
+NativeView* view_open_lazy(const std::string& url, int width, int height) {
+    auto v = std::make_unique<NativeView>();
+    v->s = std::make_unique<Session>();
+    if (!v->s->load_shell(url, width, height)) {
+        v->error = "cannot load " + url;
+    }
+    repaint(v.get());   // styled shell, before page scripts
+    return v.release();
+}
+
+bool view_has_pending_scripts(const NativeView* v) {
+    const Session* s = S(v);
+    return s && s->has_pending_scripts();
+}
+
 NativeView* view_open(const std::string& url, int width, int height) {
     auto v = std::make_unique<NativeView>();
     v->s = std::make_unique<Session>();
@@ -155,6 +170,12 @@ void view_set_scale(NativeView* v, float scale) {
 bool view_tick(NativeView* v, float ms) {
     Session* s = S(v);
     if (!s) return false;
+    // Deferred page scripts (progressive load) run on the first tick, so the
+    // host has already presented the styled shell.
+    if (s->has_pending_scripts()) {
+        s->run_pending_scripts();
+        return repaint(v);
+    }
     const bool ran = s->tick(ms);
     if (!ran && !s->dirty) return false;
     return repaint(v);
@@ -181,7 +202,7 @@ void view_frame_size(const NativeView* v, int* css_w, int* css_h) {
 bool view_click(NativeView* v, float x, float y) {
     Session* s = S(v);
     if (!s || !s->layout || !s->layout->root) return false;
-    if (const Box* hit = box_at(s->layout->root, x, y, s->scroll_y)) {
+    if (const Box* hit = box_at_modal(s->layout->root, x, y, s->scroll_y)) {
         if (hit->node) {
             Node* target = const_cast<Node*>(hit->node);
             set_hover_node(target);
@@ -213,7 +234,7 @@ bool view_click(NativeView* v, float x, float y) {
 bool view_move(NativeView* v, float x, float y) {
     Session* s = S(v);
     if (!s || !s->layout || !s->layout->root) return false;
-    const Box* hit = box_at(s->layout->root, x, y, s->scroll_y);
+    const Box* hit = box_at_modal(s->layout->root, x, y, s->scroll_y);
     const Node* target = hit ? hit->node : nullptr;
     // Hover only repaints when the target really changed: a mousemove on a page
     // with :hover rules would otherwise repaint on every pixel of movement.

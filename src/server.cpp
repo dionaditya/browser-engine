@@ -339,7 +339,7 @@ int run_view_server(const ViewConfig& cfg) {
                 json_field(body, "y", y);
                 const float cx = static_cast<float>(std::atof(x.c_str()));
                 const float cy = static_cast<float>(std::atof(y.c_str()));
-                if (const Box* hit = box_at(session.layout->root, cx, cy, session.scroll_y)) {
+                if (const Box* hit = box_at_modal(session.layout->root, cx, cy, session.scroll_y)) {
                     if (hit->node) {
                         Node* target = const_cast<Node*>(hit->node);
                         set_hover_node(target);
@@ -370,7 +370,7 @@ int run_view_server(const ViewConfig& cfg) {
                 const float cx = static_cast<float>(std::atof(x.c_str()));
                 const float cy = static_cast<float>(std::atof(y.c_str()));
                 const Box* hit = session.layout && session.layout->root
-                                     ? box_at(session.layout->root, cx, cy, session.scroll_y)
+                                     ? box_at_modal(session.layout->root, cx, cy, session.scroll_y)
                                      : nullptr;
                 const Node* target = hit ? hit->node : nullptr;
                 if (target != hover_node()) {

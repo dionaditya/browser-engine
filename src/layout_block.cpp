@@ -2223,6 +2223,41 @@ static void place_absolutes(Box* b, float cbx, float cby, float cbw, float cbh) 
     }
 }
 
+namespace {
+const Box* find_modal_box(const Box* b) {
+    if (!b) return nullptr;
+    if (b->node && b->node->type == NodeType::Element &&
+        b->node->get_attr("data-nw-modal") == "1")
+        return b;
+    for (const Box* c : b->children)
+        if (const Box* m = find_modal_box(c)) return m;
+    return nullptr;
+}
+
+bool node_is_inside(const Node* n, const Node* ancestor) {
+    for (const Node* p = n; p; p = p->parent)
+        if (p == ancestor) return true;
+    return false;
+}
+}  // namespace
+
+const Box* box_at_modal(const Box* root, float x, float y, float scroll_y) {
+    const Box* hit = box_at(root, x, y, scroll_y);
+    const Box* modal = find_modal_box(root);
+    if (std::getenv("NW_DEBUG_MODAL"))
+        std::fprintf(stderr, "[modal] hit=%s modal=%s\n",
+                     hit && hit->node ? hit->node->tag.c_str() : "-",
+                     modal && modal->node ? modal->node->tag.c_str() : "-");
+    if (!modal || !modal->node) return hit;
+    // Inside the dialog: normal hit testing. Outside it (the ::backdrop): the
+    // click belongs to the dialog so a "click outside to close" handler fires.
+    if (hit && hit->node && node_is_inside(hit->node, modal->node)) return hit;
+    if (x >= modal->x && x <= modal->x + modal->width && y >= modal->y - scroll_y &&
+        y <= modal->y + modal->height - scroll_y)
+        return hit;
+    return modal;
+}
+
 const Box* box_at(const Box* root, float x, float y, float scroll_y) {
     if (!root) return nullptr;
     const float py = y + scroll_y;   // the page is laid out unscrolled

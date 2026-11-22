@@ -108,6 +108,10 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
 // Deepest box containing the point, searched in paint order (later siblings win),
 // which is what `--click x,y` dispatches at.
 const Box* box_at(const Box* root, float x, float y, float scroll_y = 0);
+// Hit test with modal semantics: while a modal dialog is open, a click on the
+// backdrop belongs to the dialog, not to whatever sits underneath it (that is
+// what makes "click outside to close" work).
+const Box* box_at_modal(const Box* root, float x, float y, float scroll_y = 0);
 
 // Re-runs only the sticky pass for a new document scroll offset. Scrolling does
 // not change any box's size, so a full re-layout is wasted work: shifting the

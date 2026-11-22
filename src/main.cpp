@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
 
     float hx = 0, hy = 0;
     if (!hover_at.empty() && parse_xy(hover_at, hx, hy)) {
-        const Box* hit = box_at(layout->root, hx, hy, scroll_y);
+        const Box* hit = box_at_modal(layout->root, hx, hy, scroll_y);
         if (hit) {
             set_hover_node(hit->node);
             relayout_now();
@@ -467,7 +467,7 @@ int main(int argc, char** argv) {
 
     float cx = 0, cy = 0;
     if (!click_at.empty() && parse_xy(click_at, cx, cy)) {
-        const Box* hit = box_at(layout->root, cx, cy, scroll_y);
+        const Box* hit = box_at_modal(layout->root, cx, cy, scroll_y);
         Node* target = hit ? const_cast<Node*>(hit->node) : nullptr;
         if (target && js_available()) {
             set_hover_node(target);

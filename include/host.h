@@ -22,6 +22,11 @@ struct NativeView;   // opaque
 // view_error() after opening (an unreadable URL leaves a blank view with the
 // message set, rather than crashing a GUI).
 NativeView* view_open(const std::string& url, int width, int height);
+// Progressive variant: returns after the styled shell is laid out, with page
+// scripts deferred to the next view_tick(). The host can present a frame in
+// ~1s instead of waiting for bundles that take seconds.
+NativeView* view_open_lazy(const std::string& url, int width, int height);
+bool view_has_pending_scripts(const NativeView* v);
 void view_close(NativeView* v);
 
 const std::string& view_error(const NativeView* v);
