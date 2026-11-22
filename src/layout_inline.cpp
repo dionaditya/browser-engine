@@ -15,7 +15,7 @@ namespace nordwind {
 long g_measure_hits = 0, g_measure_misses = 0;
 long g_layout_calls = 0;
 long g_intrinsic_calls = 0;
-double g_t_emit = 0, g_t_inline = 0, g_t_pieces = 0;
+double g_t_emit = 0, g_t_inline = 0, g_t_pieces = 0, g_t_collect = 0;
 
 // Defined in layout_block.cpp; anonymous inline boxes need to be laid out at
 // their intrinsic size while a line is being broken.
@@ -388,7 +388,9 @@ float layout_inline(Box& box, float x, float start_y, float width) {
     // which is what made headings look doubled and "skewed".
     box.textboxes.clear();
     std::vector<Run> runs;
+    const auto t_collect0 = std::chrono::steady_clock::now();
     collect_runs(box, runs);
+    g_t_collect += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_collect0).count();
     std::vector<Piece> pieces;
     split_pieces(runs, pieces);
 
