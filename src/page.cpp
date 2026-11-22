@@ -399,7 +399,9 @@ void load_font_faces(const std::vector<FontFace>& faces, const std::string& base
         std::string weight = lowercase(face.weight);
         const bool bold = weight.find("bold") != std::string::npos ||
                           (!weight.empty() && std::atoi(weight.c_str()) >= 600);
-        const std::string key = face.family + "\x1f" + path + (bold ? "\x1fb" : "\x1fn");
+        // "\x1fb" would parse as one hex escape (0x1fb, out of range) and clang
+        // rejects it; split the literal so the escape ends at the separator.
+        const std::string key = face.family + "\x1f" + path + (bold ? "\x1f" "b" : "\x1f" "n");
         if (!registered_keys.insert(key).second) {
             ++deduped;
             continue;
