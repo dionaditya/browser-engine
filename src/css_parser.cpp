@@ -1,5 +1,6 @@
 #include "css.h"
 
+#include <atomic>
 #include <cctype>
 #include <string>
 #include <vector>
@@ -378,7 +379,9 @@ int StyleSheet::layer_index(const std::string& name) {
 }
 
 StyleSheet StyleSheet::parse(const std::string& raw_css) {
+    static std::atomic<unsigned long long> next_generation{0};
     StyleSheet sheet;
+    sheet.generation = ++next_generation;
     const std::string css = strip_comments(raw_css);
     Ctx ctx{css, sheet};
     parse_rules(ctx, 0, css.size(), Pre{});

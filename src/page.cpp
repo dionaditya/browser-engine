@@ -5,6 +5,7 @@
 #include <curl/curl.h>
 
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -63,8 +65,22 @@ bool wants_stylesheet(const Node* n) {
     return rel.find("stylesheet") != std::string::npos && !n->get_attr("href").empty();
 }
 
-void walk_css(const Node* n, const std::string& base_url, std::string& out,
-              std::map<std::string, std::string>& cache) {
+// Raw stylesheet text by absolute URL, process-wide. A load collects the sheets
+// twice — once before scripts, once after they run — and that second pass used
+// to re-download every sheet (423-452ms of a 780-860ms "cascade" line). Same
+// URL, same bytes, so the second pass is a map lookup. Cleared per top-level
+// load (clear_css_cache) so a reload picks up changed CSS.
+std::map<std::string, std::string>& sheet_cache() {
+    static std::map<std::string, std::string> cache;
+    return cache;
+}
+
+CssCacheCounters& cache_counters() {
+    static CssCacheCounters counters;
+    return counters;
+}
+
+void walk_css(const Node* n, const std::string& base_url, std::string& out) {
     if (n->tag == "style" && !n->children.empty()) {
         std::string css;
         for (const auto& c : n->children) {
@@ -74,21 +90,26 @@ void walk_css(const Node* n, const std::string& base_url, std::string& out,
         out += "\n";
     } else if (wants_stylesheet(n)) {
         const std::string url = url_join(base_url, n->get_attr("href"));
+        auto& cache = sheet_cache();
         auto it = cache.find(url);
         if (it == cache.end()) {
             std::string body, err;
+            ++cache_counters().fetches;
             if (is_http(url) && fetch_url(url, body, err)) {
+                cache_counters().bytes += body.size();
                 it = cache.emplace(url, body).first;
             } else {
                 it = cache.emplace(url, std::string()).first;
                 std::fprintf(stderr, "nordwind: stylesheet skipped: %s (%s)\n", url.c_str(),
                              err.c_str());
             }
+        } else {
+            ++cache_counters().hits;
         }
         out += it->second;
         out += "\n";
     }
-    for (const auto& c : n->children) walk_css(c.get(), base_url, out, cache);
+    for (const auto& c : n->children) walk_css(c.get(), base_url, out);
 }
 
 }  // namespace
@@ -264,37 +285,69 @@ LoadedPage load_page(const std::string& arg) {
 
 std::string collect_css(const Node* doc, const std::string& base_url) {
     std::string out;
-    std::map<std::string, std::string> cache;
-    walk_css(doc, base_url, out, cache);
+    walk_css(doc, base_url, out);
     return out;
+}
+
+void clear_css_cache() {
+    sheet_cache().clear();
+    cache_counters() = CssCacheCounters{};
+}
+
+CssCacheCounters css_cache_counters() {
+    return cache_counters();
 }
 
 void load_font_faces(const std::vector<FontFace>& faces, const std::string& base_url) {
     if (faces.empty()) return;
+    const bool debug = std::getenv("NW_DEBUG_TIME") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    int fetched = 0, from_disk = 0, registered = 0, deduped = 0, unsupported = 0;
+    long long fetched_bytes = 0;
+    // A @font-face URL is content-addressed on every CDN this engine targets, so
+    // the on-disk copy is authoritative: re-downloading it was 1.4s of the
+    // load-time "cascade" figure, paid twice per page (before scripts and after
+    // the post-script CSS re-collect).
+    static std::set<std::string> registered_keys;
     const char* home = std::getenv("HOME");
     const std::string dir = std::string(home ? home : ".") + "/.hermes/cache/fonts";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 
-    for (const FontFace& face : faces) {
-        const size_t at = lowercase(face.src).find("url(");
-        if (at == std::string::npos) continue;
-        const size_t close = face.src.find(')', at);
-        if (close == std::string::npos) continue;
-        const std::string ref = strip_quotes(face.src.substr(at + 4, close - at - 4));
-        if (ref.empty() || ref.rfind("data:", 0) == 0) continue;
-        std::string url = ref;
-        if (!is_http(url)) url = is_http(base_url) ? url_join(base_url, ref) : ref;
+    // This FreeType build has no Brotli, so a .woff2 face fails FT_New_Face with
+    // "unknown file format". Downloading it anyway cost ~1.4s per page load for
+    // zero glyphs. Prefer the first src url() this build can actually decode;
+    // NW_FT_WOFF2=1 forces the attempt on a build that does have Brotli.
+    static const bool woff2_ok = std::getenv("NW_FT_WOFF2") != nullptr;
+    auto supported = [](const std::string& u) {
+        if (woff2_ok) return true;
+        std::string path = lowercase(u);
+        const size_t q = path.find_first_of("?#");
+        if (q != std::string::npos) path.resize(q);
+        return !(path.size() >= 6 && path.compare(path.size() - 6, 6, ".woff2") == 0);
+    };
 
-        std::string body;
-        if (is_http(url)) {
-            std::string err;
-            if (!fetch_url(url, body, err) || body.empty()) continue;
-        } else {
-            body = read_file(url);
-            if (body.empty()) continue;
+    for (const FontFace& face : faces) {
+        const std::string src_l = lowercase(face.src);
+        std::string url;
+        for (size_t at = src_l.find("url("); at != std::string::npos;
+             at = src_l.find("url(", at + 4)) {
+            const size_t close = face.src.find(')', at);
+            if (close == std::string::npos) break;
+            const std::string ref = strip_quotes(face.src.substr(at + 4, close - at - 4));
+            if (ref.empty() || ref.rfind("data:", 0) == 0) continue;
+            std::string candidate = ref;
+            if (!is_http(candidate))
+                candidate = is_http(base_url) ? url_join(base_url, ref) : ref;
+            if (!supported(candidate)) continue;
+            url = candidate;
+            break;
         }
-        if (body.size() < 64) continue;
+        if (url.empty()) {
+            ++unsupported;
+            if (debug) std::fprintf(stderr, "fonts-detail: skip unsupported %s\n", face.src.c_str());
+            continue;
+        }
 
         std::string ext = ".ttf";
         const std::string lu = lowercase(url);
@@ -303,19 +356,65 @@ void load_font_faces(const std::vector<FontFace>& faces, const std::string& base
             if (lu.size() > n && lu.compare(lu.size() - n, n, e) == 0) { ext = e; break; }
         }
         const std::string path = dir + "/" + std::to_string(std::hash<std::string>{}(url)) + ext;
-        {
+
+        std::string body = read_file(path);
+        bool disk = body.size() >= 64;
+        if (disk) {
+            ++from_disk;
+        } else {
+            body.clear();
+            if (is_http(url)) {
+                std::string err;
+                if (!fetch_url(url, body, err) || body.empty()) continue;
+            } else {
+                body = read_file(url);
+                if (body.empty()) continue;
+            }
+            if (body.size() < 64) continue;
+            ++fetched;
+            fetched_bytes += static_cast<long long>(body.size());
             std::ofstream out(path, std::ios::binary);
             if (!out) continue;
             out.write(body.data(), static_cast<std::streamsize>(body.size()));
         }
+
         // Only register a face FreeType can actually open: a registered path
-        // that fails to load would paint no glyphs at all.
-        if (!load_font(path, 16.0f)) continue;
+        // that fails to load would paint no glyphs at all. A cached file that
+        // FreeType rejects is a truncated earlier write, not a valid font:
+        // delete it and fetch once more.
+        if (!load_font(path, 16.0f)) {
+            if (!disk) continue;
+            std::filesystem::remove(path, ec);
+            if (!is_http(url)) continue;
+            std::string err;
+            if (!fetch_url(url, body, err) || body.size() < 64) continue;
+            ++fetched;
+            fetched_bytes += static_cast<long long>(body.size());
+            std::ofstream out(path, std::ios::binary);
+            if (!out) continue;
+            out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            if (!load_font(path, 16.0f)) continue;
+        }
 
         std::string weight = lowercase(face.weight);
         const bool bold = weight.find("bold") != std::string::npos ||
                           (!weight.empty() && std::atoi(weight.c_str()) >= 600);
+        const std::string key = face.family + "\x1f" + path + (bold ? "\x1fb" : "\x1fn");
+        if (!registered_keys.insert(key).second) {
+            ++deduped;
+            continue;
+        }
         register_font_face(face.family, path, bold);
+        ++registered;
+    }
+    if (debug) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr,
+                     "fonts-detail: faces %zu registered %d deduped %d unsupported %d | "
+                     "disk %d fetch %d (%lld bytes) | %.1fms\n",
+                     faces.size(), registered, deduped, unsupported, from_disk, fetched,
+                     fetched_bytes, ms);
     }
 }
 

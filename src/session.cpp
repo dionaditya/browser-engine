@@ -39,6 +39,7 @@ bool Session::load(const std::string& url_in, int w, int h) {
     }
     base_url = page.base_url;
     url = url_in;
+    clear_css_cache();
     doc = parse_html(page.html).release();
     if (!doc) return false;
     const std::string css_text = collect_css(doc, base_url);

@@ -100,6 +100,7 @@ int main(int argc, char** argv) {
     bool dump_none = false;
     bool dump_boxes = false;
     bool dump_hidden = false;
+    bool dump_style_hash = false;
     std::string click_at, hover_at;
     float scroll_y = 0;
     float page_time_ms = 16;   // one frame of page time by default
@@ -121,6 +122,8 @@ int main(int argc, char** argv) {
             dump_boxes = true;
         } else if (a == "--dump-hidden") {
             dump_hidden = true;
+        } else if (a == "--dump-style-hash") {
+            dump_style_hash = true;
         } else if ((a == "-w" || a == "--width") && i + 1 < argc) {
             width = std::atoi(argv[++i]);
         } else if (a == "--state" && i + 1 < argc) {
@@ -220,6 +223,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nordwind: %s\n", page.error.c_str());
         return 1;
     }
+    // Fresh document: its stylesheets must be fetched, not served from the
+    // previous page's cache.
+    clear_css_cache();
 
     auto doc = parse_html(page.html);
     if (!doc) {
@@ -305,15 +311,63 @@ int main(int argc, char** argv) {
     // Scripts may have injected stylesheets (a <style> element or a <link>) and
     // always leave the DOM changed: re-collect CSS, cascade and lay out again.
     const long long t_cas0 = now_ms();
-    *sheet_ptr = StyleSheet::parse(collect_css(doc.get(), page.base_url));
+    const std::string recss = collect_css(doc.get(), page.base_url);
+    const long long t_recss = now_ms();
+    *sheet_ptr = StyleSheet::parse(recss);
+    const long long t_reparse = now_ms();
     load_font_faces(sheet_ptr->font_faces, page.base_url);
+    const long long t_refonts = now_ms();
     apply_cascade(doc.get(), *sheet_ptr);
+    if (std::getenv("NW_DEBUG_TIME")) {
+        const CssCacheCounters cc = css_cache_counters();
+        std::fprintf(stderr,
+                     "css-detail: recollect %.0fms | reparse %.0fms | fonts %.0fms | "
+                     "css-cache %zu hit / %zu fetched (%.1f KB)\n",
+                     (t_recss - t_cas0) / 1000.0, (t_reparse - t_recss) / 1000.0,
+                     (t_refonts - t_reparse) / 1000.0, cc.hits, cc.fetches,
+                     cc.bytes / 1024.0);
+    }
     const long long t_cas1 = now_ms();
     auto layout = relayout();
     const long long t_lay1 = now_ms();
     if (!layout || !layout->root) {
         std::fprintf(stderr, "nordwind: layout failed\n");
         return 1;
+    }
+
+    // --dump-style-hash: one line per element with a hash of its complete
+    // computed style (declarations, custom properties, pseudo layers, inline
+    // style). Two builds that produce the same lines are style-identical, and
+    // the number of *distinct* hashes bounds what style sharing can save.
+    if (dump_style_hash) {
+        std::vector<const Node*> stack{doc.get()};
+        while (!stack.empty()) {
+            const Node* n = stack.back();
+            stack.pop_back();
+            for (const auto& c : n->children) stack.push_back(c.get());
+            if (n->type != NodeType::Element) continue;
+            std::uint64_t h = 1469598103934665603ull;
+            auto mix = [&h](const std::string& s) {
+                for (unsigned char ch : s) {
+                    h ^= ch;
+                    h *= 1099511628211ull;
+                }
+                h ^= 0x1f;
+                h *= 1099511628211ull;
+            };
+            for (const auto& kv : n->computed_style) { mix(kv.first); mix(kv.second); }
+            mix("--custom--");
+            for (const auto& kv : n->custom_props) { mix(kv.first); mix(kv.second); }
+            for (const auto& pk : n->pseudo_styles) {
+                mix("::");
+                mix(pk.first);
+                for (const auto& kv : pk.second) { mix(kv.first); mix(kv.second); }
+            }
+            mix(n->get_attr("style"));
+            std::printf("STYLEHASH %016llx %s %s\n",
+                        static_cast<unsigned long long>(h), n->tag.c_str(),
+                        n->get_attr("class").c_str());
+        }
     }
 
     // ---- page time ----------------------------------------------------------

@@ -58,6 +58,10 @@ struct FontFace {
 };
 
 struct StyleSheet {
+    // Monotonic identity of this rule set. A sheet is reassigned in place
+    // (`*sheet_ptr = StyleSheet::parse(...)` after scripts run), so its address
+    // alone cannot key a cache whose entries hold pointers into `rules`.
+    unsigned long long generation = 0;
     std::vector<Rule> rules;
     // Layer order as declared (first mention wins): `@layer a, b;` registers
     // both before any rule inside them is seen.

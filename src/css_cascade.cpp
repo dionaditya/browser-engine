@@ -20,6 +20,57 @@
 namespace nordwind {
 namespace {
 
+// ---- cascade instrumentation ---------------------------------------------
+// Per-element stage timers and work counters, off unless NW_DEBUG_CASCADE_STATS
+// is set. The top-level `time: cascade` line bundles CSS parse + the document
+// cascade; these numbers say which part of the cascade the time is in.
+struct CascadeStats {
+    bool on = false;
+    long long elements = 0;
+    long long candidates = 0;   // candidate rules offered by the index
+    long long matched_decls = 0;// declarations in rules that matched
+    long long applied = 0;      // longhands written to computed_style
+    long long cand_el = 0;      // declarations routed to the element
+    long long cand_pseudo = 0;  // declarations routed to pseudo buckets
+    long long empty_values = 0; // declarations dropped as invalid (empty resolved value)
+    long long iterated = 0;     // candidates visited by the declaration-apply loop
+    long long custom_decls = 0; // --* declarations seen by the apply loop
+    long long scope_props = 0;  // --* entries resolved per element
+    long long expanded_n = 0;   // longhands produced by expand_declaration
+    long long vars = 0;         // resolve_vars calls
+    double setup_ms = 0, collect_ms = 0, match_ms = 0, sort_ms = 0;
+    double custom_ms = 0, apply_ms = 0, pseudo_ms = 0;
+};
+
+CascadeStats g_stats;
+
+void stats_begin() {
+    g_stats = CascadeStats{};
+    g_stats.on = std::getenv("NW_DEBUG_CASCADE_STATS") != nullptr;
+}
+
+void report_cascade_stats(const char* why) {
+    if (!g_stats.on) return;
+    std::fprintf(stderr,
+                 "cascade: %s elements %lld candidates %lld matched-decls %lld applied %lld "
+                 "vars %lld cand-el %lld cand-pseudo %lld empty %lld iter %lld exp %lld "
+                 "custom %lld scope %lld | "
+                 "setup %.1fms collect %.1fms match %.1fms sort %.1fms "
+                 "custom %.1fms apply %.1fms pseudo %.1fms\n",
+                 why, g_stats.elements, g_stats.candidates, g_stats.matched_decls,
+                 g_stats.applied, g_stats.vars, g_stats.cand_el, g_stats.cand_pseudo,
+                 g_stats.empty_values, g_stats.iterated, g_stats.expanded_n,
+                 g_stats.custom_decls, g_stats.scope_props,
+                 g_stats.setup_ms, g_stats.collect_ms,
+                 g_stats.match_ms, g_stats.sort_ms, g_stats.custom_ms, g_stats.apply_ms,
+                 g_stats.pseudo_ms);
+}
+
+using StageClock = std::chrono::steady_clock;
+inline double ms_between(StageClock::time_point a, StageClock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
 std::string trim(const std::string& s) {
     size_t b = 0, e = s.size();
     while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
@@ -1687,8 +1738,12 @@ std::string animation_name_of(const std::string& shorthand, const std::string& l
 void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<const PropScope*>& props,
                      CascadeCtx& ctx) {
     if (ctx.elements) ++*ctx.elements;
+    const StageClock::time_point t_entry = StageClock::now();
+    if (g_stats.on) ++g_stats.elements;
     std::vector<const Rule*> rules;
     collect_candidates(n, *ctx.index, rules);
+    const StageClock::time_point t_collect = StageClock::now();
+    if (g_stats.on) g_stats.candidates += static_cast<long long>(rules.size());
 
     // Which ::before/::after layers generate a box (`content` is a real value):
     // precomputed per stylesheet in CascadeCtx, not per element.
@@ -1714,15 +1769,18 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         if (best < 0) continue;
         if (!rule->container.empty() && !container_matches(n, rule->container, ctx.viewport))
             continue;
+        if (g_stats.on) g_stats.matched_decls += static_cast<long long>(rule->decls.size());
         const char* seltext = rule->selectors.empty() ? "" : rule->selectors.front().text.c_str();
         const bool generating = !pseudo.empty() && generates.count(pseudo) > 0 && generates.at(pseudo);
         for (const Declaration& d : rule->decls) {
             Candidate cand{best, rule->order, d.important, &d, rule, seltext};
             if (pseudo.empty()) {
                 matched.push_back(cand);
+                if (g_stats.on) ++g_stats.cand_el;
                 continue;
             }
             pseudo_matched.push_back(cand);
+            if (g_stats.on) ++g_stats.cand_pseudo;
             pseudo_names.push_back(pseudo);
             // A generated box paints its own background; without one the paint
             // properties still ride on the element. `::backdrop` is the exception:
@@ -1733,6 +1791,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
                 matched.push_back(cand);
         }
     }
+    const StageClock::time_point t_match = StageClock::now();
     // Cascade order: !important, then layer (unlayered last = highest), then
     // specificity, then document order. Layers compare *before* specificity:
     // that inversion is the whole point of @layer.
@@ -1754,6 +1813,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         return a.order < b.order;
     });
 
+    const StageClock::time_point t_sort = StageClock::now();
     // Pass 1: custom properties (they are visible to every declaration on the
     // element and to its descendants).
     PropScope local;
@@ -1772,11 +1832,16 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         // chain (buttons rendered with no background at all).
         local[name] = c.decl->value;
     }
+    if (pushed && g_stats.on) g_stats.scope_props += static_cast<long long>(local.size());
     if (pushed) {
         VarLookup lookup = [&](const std::string& key, std::string& out) { return lookup_prop(props, key, out); };
-        for (auto& kv : local) kv.second = resolve_vars(kv.second, lookup);
+        for (auto& kv : local) {
+            if (g_stats.on) ++g_stats.vars;
+            kv.second = resolve_vars(kv.second, lookup);
+        }
     }
 
+    const StageClock::time_point t_custom = StageClock::now();
     if (const char* dbg = std::getenv("NW_DEBUG_CSS")) {
         if (!n->tag.empty() && n->tag == dbg) {
             for (const Candidate& c : matched)
@@ -1801,10 +1866,21 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     // the expansion itself on a framework-sized sheet.
     std::vector<std::pair<std::string, std::string>> expanded;
     for (const Candidate& c : matched) {
+        if (g_stats.on) ++g_stats.iterated;
         const std::string& name = c.decl->name;
-        if (name.rfind("--", 0) == 0) continue;
+        if (name.rfind("--", 0) == 0) {
+            if (g_stats.on) ++g_stats.custom_decls;
+            continue;
+        }
+        if (g_stats.on) ++g_stats.vars;
         std::string value = resolve_vars(c.decl->value, lookup);
         if (value.empty()) {
+            if (g_stats.on) {
+                if (g_stats.empty_values < 8)
+                    std::fprintf(stderr, "cascade-empty: %s { %s: %s }\n", c.sel,
+                                 name.c_str(), c.decl->value.c_str());
+                ++g_stats.empty_values;
+            }
             // An unresolvable var() makes the declaration invalid at computed-
             // value time, and CSS says that behaves like `unset` — it does NOT
             // fall through to a lower-priority rule. Skipping it here left the
@@ -1824,7 +1900,9 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         const std::string lv = lower(value);
         expanded.clear();
         expand_declaration(name, value, expanded);
+        if (g_stats.on) g_stats.expanded_n += static_cast<long long>(expanded.size());
         for (auto& kv : expanded) {
+            if (g_stats.on) ++g_stats.applied;
             std::string prop = kv.first;
             std::string val = kv.second;
             const std::string lval = lower(val);
@@ -1855,6 +1933,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
         }
     }
 
+    const StageClock::time_point t_apply = StageClock::now();
     // Inheritance for properties the element did not set itself.
     for (const std::string& prop : inherited_props()) {
         if (style.count(prop)) continue;
@@ -1880,6 +1959,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
                     std::string val = trim(cur.substr(colon + 1));
                     if (!prop.empty() && !val.empty()) {
                         std::vector<std::pair<std::string, std::string>> expanded;
+                        if (g_stats.on) ++g_stats.vars;
                         expand_declaration(prop, resolve_vars(val, lookup), expanded);
                         for (auto& kv : expanded) decls.push_back(kv);
                     }
@@ -1903,6 +1983,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
     for (size_t i = 0; i < pseudo_matched.size(); ++i) {
         const Candidate& c = pseudo_matched[i];
         std::map<std::string, std::string>& bucket = n->pseudo_styles[pseudo_names[i]];
+        if (g_stats.on) ++g_stats.vars;
         const std::string value = resolve_vars(c.decl->value, lookup);
         if (value.empty()) continue;
         std::vector<std::pair<std::string, std::string>> expanded;
@@ -1935,6 +2016,7 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
                 if (!chosen) chosen = &kb.steps.front();
                 for (const Declaration& d : chosen->decls) {
                     if (d.name == "animation" || d.name == "transition") continue;
+                    if (g_stats.on) ++g_stats.vars;
                     const std::string value = resolve_vars(d.value, lookup);
                     if (value.empty()) continue;
                     std::vector<std::pair<std::string, std::string>> expanded;
@@ -1944,6 +2026,16 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
                 break;
             }
         }
+    }
+
+    const StageClock::time_point t_pseudo = StageClock::now();
+    if (g_stats.on) {
+        g_stats.collect_ms += ms_between(t_entry, t_collect);
+        g_stats.match_ms += ms_between(t_collect, t_match);
+        g_stats.sort_ms += ms_between(t_match, t_sort);
+        g_stats.custom_ms += ms_between(t_sort, t_custom);
+        g_stats.apply_ms += ms_between(t_custom, t_apply);
+        g_stats.pseudo_ms += ms_between(t_apply, t_pseudo);
     }
 
     const ComputedStyle self = style_of(n);
@@ -1993,8 +2085,34 @@ struct CascadeSetup {
     const std::vector<KeyframeBlock>* keyframes = nullptr;
 };
 
-CascadeSetup build_setup(const StyleSheet& sheet, float viewport_width) {
-    CascadeSetup setup;
+// Building the setup costs 12-13 ms on a framework-sized sheet (4.7k rules),
+// and an interactive page builds one per cascade — every click, every
+// mutation-driven reflow. It is a pure function of (rules, generation,
+// viewport), so keep the last one. `generation` is what makes an in-place sheet
+// reassignment (`*sheet_ptr = StyleSheet::parse(...)`) a miss even though the
+// StyleSheet address is unchanged; without it the index would hand out pointers
+// into a freed rules vector.
+//
+// The returned reference lives until the next build_setup() call. Cascade code
+// only reads it, and no cascade path re-enters build_setup mid-walk, so a single
+// slot is enough.
+const CascadeSetup& build_setup(const StyleSheet& sheet, float viewport_width) {
+    struct Cache {
+        const StyleSheet* sheet = nullptr;
+        unsigned long long generation = 0;
+        float viewport = -1.0f;
+        CascadeSetup setup;
+    };
+    static Cache cache;
+    if (cache.sheet == &sheet && cache.generation == sheet.generation &&
+        std::fabs(cache.viewport - viewport_width) < 0.01f)
+        return cache.setup;
+
+    CascadeSetup& setup = cache.setup;
+    const StageClock::time_point t_setup0 = StageClock::now();
+    // Drop the previous index first: its const Rule* point into a sheet the
+    // caller may already have reassigned or destroyed.
+    setup = CascadeSetup{};
     MediaEnv env;
     env.width = viewport_width;
     env.height = viewport_width * 9.0f / 16.0f;
@@ -2020,7 +2138,12 @@ CascadeSetup build_setup(const StyleSheet& sheet, float viewport_width) {
         }
     }
     setup.keyframes = &sheet.keyframes;
-    return setup;
+
+    cache.sheet = &sheet;
+    cache.generation = sheet.generation;
+    cache.viewport = viewport_width;
+    g_stats.setup_ms += ms_between(t_setup0, StageClock::now());
+    return cache.setup;
 }
 
 // The custom-property stack a document-wide pass would have carried into `root`:
@@ -2091,7 +2214,8 @@ int selector_specificity(const std::string& selector) {
 }
 
 void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
-    CascadeSetup setup = build_setup(sheet, viewport_width);
+    stats_begin();
+    const CascadeSetup& setup = build_setup(sheet, viewport_width);
 
     ComputedStyle root_style;
     root_style.font_size = "16px";
@@ -2115,6 +2239,7 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
     // heavily while its scripts run would carry those roots into the first live
     // reflow and fall back to a full cascade on it.
     take_dirty_nodes();
+    report_cascade_stats("document");
 }
 
 void apply_cascade_subtree(Node* root, const StyleSheet& sheet, float viewport_width) {
@@ -2126,8 +2251,10 @@ void apply_cascade_subtree(Node* root, const StyleSheet& sheet, float viewport_w
     // The root font is a property of <html>, which a subtree re-cascade never
     // touches (its own root is below it), so it is read, not re-detected.
     const Node* doc = document_of(root);
-    const CascadeSetup setup = build_setup(sheet, viewport_width);
+    stats_begin();
+    const CascadeSetup& setup = build_setup(sheet, viewport_width);
     cascade_subtree_with(root, setup, viewport_width, doc ? root_font_size(doc) : 16.0f);
+    report_cascade_stats("subtree");
 }
 
 void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewport_width) {
@@ -2211,8 +2338,9 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
         return;
     }
 
+    stats_begin();
     const auto t0 = std::chrono::steady_clock::now();
-    const CascadeSetup setup = build_setup(sheet, viewport_width);
+    const CascadeSetup& setup = build_setup(sheet, viewport_width);
     const auto t1 = std::chrono::steady_clock::now();
     const float root_font = root_font_size(doc);
     int elements = 0;
@@ -2227,6 +2355,7 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
                      "(setup %.1fms + walk %.1fms)\n",
                      roots.size(), elements, ms(t0, t2), ms(t0, t1), ms(t1, t2));
     }
+    report_cascade_stats("incremental");
 }
 
 ComputedStyle style_of(const Node* n) {

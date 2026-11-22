@@ -32,6 +32,20 @@ void load_font_faces(const std::vector<FontFace>& faces, const std::string& base
 
 // Concatenates every stylesheet the document references, in document order:
 // <style> content plus <link rel="stylesheet" href> fetched from `base_url`.
+// Raw sheet text is cached per URL for the life of the process, so the
+// post-script re-collect costs no network.
 std::string collect_css(const Node* doc, const std::string& base_url);
+
+// Per-process CSS fetch counters, for the NW_DEBUG_TIME "css-cache:" line.
+struct CssCacheCounters {
+    size_t hits = 0;
+    size_t fetches = 0;
+    size_t bytes = 0;
+};
+CssCacheCounters css_cache_counters();
+
+// Drop the stylesheet cache. Call once per top-level load (reload included) so
+// a page that changed its CSS is not served the previous bytes.
+void clear_css_cache();
 
 }  // namespace nordwind
