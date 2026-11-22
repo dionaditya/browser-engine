@@ -10,6 +10,10 @@
 
 namespace nordwind {
 
+long g_measure_hits = 0, g_measure_misses = 0;
+long g_layout_calls = 0;
+long g_intrinsic_calls = 0;
+
 // Defined in layout_block.cpp; anonymous inline boxes need to be laid out at
 // their intrinsic size while a line is being broken.
 void layout_block_public(Box* box, float x, float y, float width);
@@ -17,10 +21,40 @@ void layout_block_public(Box* box, float x, float y, float width);
 // P5: real advances from HarfBuzz shaping (the P4 estimate is gone).
 float measure_text_width_family(const std::string& text, float font_size, bool bold,
                                 const std::string& family) {
+    // Line breaking asks for the same word width over and over (once per line it
+    // could fit on, plus intrinsic-size passes). Shaping every time made a
+    // text-heavy Wikipedia article take 33 s to lay out; the width of a string at
+    // a given face is deterministic, so memoise it.
+    struct Key {
+        std::string text, family;
+        float size;
+        bool bold;
+        bool operator==(const Key& o) const {
+            return size == o.size && bold == o.bold && family == o.family && text == o.text;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            size_t h = std::hash<std::string>{}(k.text);
+            h ^= std::hash<std::string>{}(k.family) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= std::hash<float>{}(k.size) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.bold) * 0x9e3779b97f4a7c15ull;
+            return h;
+        }
+    };
+    static std::unordered_map<Key, float, KeyHash> cache;
+    const Key key{text, family, font_size, bold};
+    auto it = cache.find(key);
+    if (it != cache.end()) { ++g_measure_hits; return it->second; }
+    ++g_measure_misses;
     Font* font = load_font_for_text(family, font_size, bold, text);
-    if (!font) return static_cast<float>(text.size()) * font_size * 0.55f;
     float w = 0;
-    for (const Glyph& g : shape_text(*font, text)) w += g.advance;
+    if (!font) {
+        w = static_cast<float>(text.size()) * font_size * 0.55f;
+    } else {
+        for (const Glyph& g : shape_text(*font, text)) w += g.advance;
+    }
+    if (cache.size() < 200000) cache.emplace(key, w);
     return w;
 }
 

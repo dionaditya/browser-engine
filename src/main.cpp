@@ -230,7 +230,12 @@ int main(int argc, char** argv) {
     // previous page's cache.
     clear_css_cache();
 
+    const auto t_parse0 = std::chrono::steady_clock::now();
     auto doc = parse_html(page.html);
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: html parse %.0fms (%zu bytes)\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count(),
+                     page.html.size());
     if (!doc) {
         std::fprintf(stderr, "nordwind: parse failed\n");
         return 1;
@@ -265,7 +270,11 @@ int main(int argc, char** argv) {
     // (render-blocking CSS) and what makes getComputedStyle and layout reads
     // meaningful while a script is still executing.
     auto sheet_ptr = std::make_shared<StyleSheet>(std::move(sheet));
+    const auto t_cas0b = std::chrono::steady_clock::now();
     apply_cascade(doc.get(), *sheet_ptr);
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: cascade %.0fms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cas0b).count());
 
     // Layout in one place, with the viewport scrollbar handled the way a browser
     // does it: a document taller than the viewport reserves the classic 15px
@@ -302,7 +311,11 @@ int main(int argc, char** argv) {
     // No layout has been published yet: the first geometry read must build it.
     mark_layout_dirty();
 
+    const auto t_js0b = std::chrono::steady_clock::now();
     const JsReport js = run_scripts(doc.get(), page.base_url);
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: js %.0fms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_js0b).count());
     if (js.available) {
         std::printf("nordwind: js %d/%d scripts ran (%d failed)%s%s\n", js.scripts_run,
                     js.scripts_seen, js.scripts_failed, js.first_error.empty() ? "" : ": ",
@@ -345,7 +358,11 @@ int main(int argc, char** argv) {
                      cc.bytes / 1024.0);
     }
     const long long t_cas1 = now_ms();
+    const auto t_lay0 = std::chrono::steady_clock::now();
     auto layout = relayout();
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: layout %.0fms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count());
     const long long t_lay1 = now_ms();
     if (!layout || !layout->root) {
         std::fprintf(stderr, "nordwind: layout failed\n");

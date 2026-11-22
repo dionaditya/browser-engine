@@ -107,6 +107,9 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
 
 // Deepest box containing the point, searched in paint order (later siblings win),
 // which is what `--click x,y` dispatches at.
+// Layout instrumentation counters (only read by NW_DEBUG_LAYOUT_STATS).
+extern long g_layout_calls, g_measure_hits, g_measure_misses, g_intrinsic_calls;
+
 const Box* box_at(const Box* root, float x, float y, float scroll_y = 0);
 // Hit test with modal semantics: while a modal dialog is open, a click on the
 // backdrop belongs to the dialog, not to whatever sits underneath it (that is

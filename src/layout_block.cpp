@@ -962,6 +962,7 @@ bool replaced_intrinsic_size(const Box& b, float* out_w, float* out_h) {
 }
 
 float intrinsic_width(const Box& b) {
+    ++g_intrinsic_calls;
     if (b.kind == BoxKind::Text) {
         if (!b.node) return 0;
         const float fs = css_px(b.style.font_size, 16);
@@ -1886,6 +1887,7 @@ void layout_table(Box* box, float x, float y, float width) {
 }
 
 void layout_block(Box* box, float x, float y, float width, bool width_final) {
+    ++g_layout_calls;
     if (box->style.display == "table") {
         layout_table(box, x, y, width);
         return;
@@ -2475,6 +2477,17 @@ void update_scroll(Box* root, float doc_scroll) {
 
 std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
                                        const std::string& base_url) {
+    g_layout_calls = 0;
+    g_measure_hits = 0;
+    g_measure_misses = 0;
+    g_intrinsic_calls = 0;
+    struct StatsDump {
+        ~StatsDump() {
+            if (std::getenv("NW_DEBUG_LAYOUT_STATS"))
+                std::fprintf(stderr, "layout-stats: blocks=%ld measure hits=%ld misses=%ld intrinsic=%ld\n",
+                             g_layout_calls, g_measure_hits, g_measure_misses, g_intrinsic_calls);
+        }
+    } stats_dump;
     g_frame_base = base_url;
     // Gather document styles (inline <style> content only; no network yet).
     std::string css;
