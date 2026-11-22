@@ -48,6 +48,9 @@ struct Node {
 
     Node* find_by_id(const std::string& id);
     std::string get_attr(const std::string& name) const;
+    // Non-allocating lookup for hot paths (selector matching, layout reads).
+    // Returns nullptr when the attribute is absent.
+    const std::string* attr(const std::string& name) const;
     // Presence, not value: `<input checked>` and `setAttribute('checked','')`
     // both store an empty string, and `get_attr(x) != ""` is false for them.
     bool has_attr(const std::string& name) const;

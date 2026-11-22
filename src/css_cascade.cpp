@@ -702,17 +702,11 @@ bool match_pseudo(const Node* n, const Pseudo& p) {
 }
 
 bool match_attr(const Node* n, const AttrSel& a) {
-    std::string actual = n->get_attr(a.name);
-    bool has = false;
-    for (const auto& kv : n->attrs)
-        if (kv.first == a.name) has = true;
-    if (!has && actual.empty()) return false;
+    const std::string* found = n->attr(a.name);
+    if (!found) return false;
     if (a.op.empty()) return true;
-    std::string expected = a.value;
-    if (a.ci) {
-        actual = lower(actual);
-        expected = lower(expected);
-    }
+    const std::string actual = a.ci ? lower(*found) : *found;
+    std::string expected = a.ci ? lower(a.value) : a.value;
     if (a.op == "=") return actual == expected;
     if (a.op == "~=") {
         for (const std::string& tok : [&] {
@@ -741,10 +735,26 @@ bool match_attr(const Node* n, const AttrSel& a) {
     return false;
 }
 
+// Case-insensitive, allocation-free tag compare. `lower(n->tag)` allocated a
+// string for every candidate rule tested against every element.
+bool tag_is(const std::string& tag, const std::string& want) {
+    if (tag.size() != want.size()) return false;
+    for (size_t i = 0; i < tag.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(tag[i]);
+        const unsigned char b = static_cast<unsigned char>(want[i]);
+        if (a == b) continue;
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
 bool match_compound(const Node* n, const Compound& c) {
     if (!n || n->type != NodeType::Element) return false;
-    if (!c.tag.empty() && c.tag != "*" && lower(n->tag) != c.tag) return false;
-    if (!c.id.empty() && n->get_attr("id") != c.id) return false;
+    if (!c.tag.empty() && c.tag != "*" && !tag_is(n->tag, c.tag)) return false;
+    if (!c.id.empty()) {
+        const std::string* id = n->attr("id");
+        if (!id || *id != c.id) return false;
+    }
     for (const std::string& cls : c.classes)
         if (!n->has_class(cls)) return false;
     for (const AttrSel& a : c.attrs)

@@ -146,6 +146,12 @@ std::string Node::get_attr(const std::string& name) const {
     return {};
 }
 
+const std::string* Node::attr(const std::string& name) const {
+    for (const auto& kv : attrs)
+        if (kv.first == name) return &kv.second;
+    return nullptr;
+}
+
 bool Node::has_attr(const std::string& name) const {
     for (const auto& kv : attrs) {
         if (kv.first == name) return true;
@@ -166,8 +172,11 @@ void Node::set_attr(const std::string& name, const std::string& value) {
 }
 
 bool Node::has_class(const std::string& cls) const {
-    const std::string classes = get_attr("class");
-    if (classes.empty()) return false;
+    // `get_attr` returns a copy; matching calls this for every class of every
+    // candidate rule, so the copy dominated selector matching.
+    const std::string* classes_ptr = attr("class");
+    if (!classes_ptr || classes_ptr->empty()) return false;
+    const std::string& classes = *classes_ptr;
     size_t i = 0;
     while (i < classes.size()) {
         while (i < classes.size() && std::isspace(static_cast<unsigned char>(classes[i]))) ++i;
