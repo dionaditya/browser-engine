@@ -123,6 +123,8 @@ int main(int argc, char** argv) {
             dump_boxes = true;
         } else if (a == "--dump-hidden") {
             dump_hidden = true;
+        } else if (a == "--no-js") {
+            setenv("NW_NO_JS", "1", 1);
         } else if (a == "--dump-style-hash") {
             dump_style_hash = true;
         } else if ((a == "-w" || a == "--width") && i + 1 < argc) {

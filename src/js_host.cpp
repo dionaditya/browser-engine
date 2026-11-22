@@ -833,6 +833,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     }
     trace("engine ready");
     report.available = true;
+    // Some bundles never return under the wasm interpreter (Wikipedia's
+    // ResourceLoader startup is one). `--no-js` keeps the DOM shim — so clicks
+    // and hover still work — but does not execute page scripts.
+    const bool skip_page_js = std::getenv("NW_NO_JS") != nullptr;
     // No early return for a page without scripts: the shim is what implements
     // hover, click activation (a checkbox, a link, `<details>`) and text entry,
     // so a static page needs it just as much as a scripted one. Without this,
@@ -869,6 +873,7 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
 
     std::vector<Node*> initial = scripts;
     for (Node* script : initial) {
+        if (skip_page_js) break;
         const ScriptKind kind = script_kind(script->get_attr("type"));
         if (kind == ScriptKind::Data) continue;
 
