@@ -957,7 +957,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         const char* probe =
             "try{var st=(typeof mw!=='undefined'&&mw.loader)?mw.loader.state(['skins.vector.js']):null;"
             "var d=document.createElement('div');d.id='nwprobe';"
-            "d.textContent='STATE '+JSON.stringify(st)+' REG '+(typeof mw!=='undefined'&&mw.loader?Object.keys(mw.loader.moduleRegistry||{}).length:-1);"
+            "d.textContent='RLQ '+(window.RLQ?(window.RLQ.length!==undefined?window.RLQ.length:'obj'):'none')"
+            "+' LOAD '+(typeof mw!=='undefined'&&mw.loader&&typeof mw.loader.load==='function'?'fn':'no')"
+            "+' READY '+JSON.stringify(typeof mw!=='undefined'&&mw.loader?mw.loader.state(['mediawiki.page.ready']):null)"
+            "+' REG '+(typeof mw!=='undefined'&&mw.loader?Object.keys(mw.loader.moduleRegistry||{}).length:-1);"
             "document.body.appendChild(d);}catch(e){var d2=document.createElement('div');d2.id='nwprobe';d2.textContent='ERR '+e;document.body.appendChild(d2);}";
         uint32_t rc = 0;
         std::string err;
