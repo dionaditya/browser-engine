@@ -318,9 +318,12 @@ int main(int argc, char** argv) {
 
     const auto t_js0b = std::chrono::steady_clock::now();
     const JsReport js = run_scripts(doc.get(), page.base_url);
-    if (std::getenv("NW_DEBUG_TIME"))
-        std::fprintf(stderr, "phase: js %.0fms\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_js0b).count());
+    if (std::getenv("NW_DEBUG_TIME")) {
+        const double js_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_js0b).count();
+        std::fprintf(stderr, "phase: js %.0fms (network %.0fms in %lld requests, cumulative)\n", js_ms,
+                     g_fetch_us / 1000.0, g_fetch_count);
+    }
     if (js.available) {
         std::printf("nordwind: js %d/%d scripts ran (%d failed)%s%s\n", js.scripts_run,
                     js.scripts_seen, js.scripts_failed, js.first_error.empty() ? "" : ": ",

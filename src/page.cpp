@@ -20,6 +20,12 @@
 #include <vector>
 
 namespace nordwind {
+
+// Network accounting for NW_DEBUG_TIME: request count and time spent fetching.
+// Outside the anonymous namespace so main.cpp can report them.
+long long g_fetch_count = 0;
+long long g_fetch_us = 0;
+
 namespace {
 
 size_t write_cb(char* data, size_t size, size_t nmemb, void* user) {
@@ -115,6 +121,14 @@ void walk_css(const Node* n, const std::string& base_url, std::string& out) {
 }  // namespace
 
 bool fetch_url(const std::string& url, std::string& body, std::string& error) {
+    struct FetchTimer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~FetchTimer() {
+            ++g_fetch_count;
+            g_fetch_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - t0).count();
+        }
+    } fetch_timer;
     // file:// URLs are read directly; libcurl is happy to do it, but the
     // sandboxed engine asks for them when a local page loads a local script and
     // the path may be relative to cwd.

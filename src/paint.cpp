@@ -1412,8 +1412,24 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     // Off-screen subtree: nothing it paints can land on the surface. Shadows and
     // transforms can reach outside the box, so the band carries a margin.
     if (cull && g_band_valid && box->height >= 0 &&
-        (box->y > g_band_bottom || box->y + box->height < g_band_top))
-        return;
+        (box->y > g_band_bottom || box->y + box->height < g_band_top)) {
+        // Only skip when the subtree cannot paint outside this box: its own
+        // children are clipped in (overflow != visible) or there are none. A
+        // zero-height wrapper with visible overflow (Vector's .vector-body,
+        // .mw-body wrappers) paints its whole content outside its own rect, so
+        // culling it dropped the article: scrolling one screen blanked the page.
+        const std::string& ovf = box->style.overflow;
+        const bool clips = (!ovf.empty() && ovf != "visible") || box->scroll_port || box->frame;
+        if (box->children.empty() || clips) {
+            if (std::getenv("NW_DEBUG_CULL"))
+                std::fprintf(stderr, "cull y=%.0f h=%.0f band=[%.0f,%.0f] tag=%s cls=%s kids=%d ovf=%s\n",
+                             box->y, box->height, g_band_top, g_band_bottom,
+                             box->node ? box->node->tag.c_str() : "anon",
+                             box->node ? box->node->get_attr("class").substr(0, 40).c_str() : "-",
+                             (int)box->children.size(), box->style.overflow.c_str());
+            return;
+        }
+    }
 
     const double radius = corner_radius(box);
     ++g_pstats.boxes;
@@ -1452,6 +1468,11 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         paint_box_shadow(cr, box, radius);
     }
 
+    if (std::getenv("NW_DEBUG_BG") && !box->background.empty() &&
+        box->width * box->height > 100000)
+        std::fprintf(stderr, "bg %-28s y=%.0f h=%.0f w=%.0f %s\n",
+                     box->node ? (box->node->tag + "." + box->node->get_attr("class")).substr(0, 28).c_str() : "anon",
+                     box->y, box->height, box->width, box->background.c_str());
     if (box->style.mask_image.empty() &&
         (!box->background.empty() || !box->background_image.empty() || radius > 0.5)) {
         StageTimer _t(&g_pstats.bg);
@@ -1778,6 +1799,9 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     for (const TextBox& tb : box->textboxes) {
         StageTimer _t(&g_pstats.text);
         ++g_pstats.textruns;
+        if (std::getenv("NW_DEBUG_TEXT") && tb.y > 150 && tb.y < 400)
+            std::fprintf(stderr, "text y=%.0f x=%.0f lh=%.0f color=%s \"%s\"\n", tb.y, tb.x,
+                         tb.line_height, tb.color.c_str(), tb.text.substr(0, 24).c_str());
         draw_text(cr, tb);
     }
 
@@ -1922,8 +1946,8 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     // `device` (Retina) multiplies that again without touching layout.
     if (scale * device != 1.0f) cairo_scale(cr, scale * device, scale * device);
     // Visible band in page coordinates, with room for shadows and sticky boxes.
-    g_band_top = scroll_y - 80.0f;
-    g_band_bottom = scroll_y + static_cast<float>(height) / std::max(0.1f, scale) + 80.0f;
+    g_band_top = std::getenv("NW_NO_CULL_TOP") ? -1e9f : (std::getenv("NW_NO_CULL") ? -1e9f : scroll_y - 80.0f);
+    g_band_bottom = std::getenv("NW_NO_CULL_BOTTOM") ? 1e9f : (std::getenv("NW_NO_CULL") ? 1e9f : scroll_y + static_cast<float>(height) / std::max(0.1f, scale) + 80.0f);
     g_band_valid = true;
     // Scroll offset: the page is painted at absolute coordinates, so scrolling
     // is a translation of everything except `position: fixed` (which is anchored

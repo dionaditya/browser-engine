@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <fstream>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -75,6 +76,10 @@ std::vector<Node*> g_dirty_nodes;
 
 // Page extent published by the last layout pass (see layout.h content_height).
 float g_doc_content_h = 0;
+
+// Defined below (module blocklist); nat_fetch/nat_run_script both use it.
+bool filter_load_php(const std::string& url, std::string& filtered_url, std::string& stub);
+bool module_blocked(const std::string& name);
 
 int intern(Node* n) {
     if (!n) return 0;
@@ -340,7 +345,15 @@ int32_t nat_fetch(wasm_exec_env_t, char* url, char* buf, int32_t max) {
     if (!url || !buf || max <= 1) return -1;
     std::string body;
     std::string err;
-    if (!fetch_url(url, body, err)) {
+    // The shim fetches script sources through this call too (XMLHttpRequest and
+    // its own loader), so the module filter has to apply here as well.
+    std::string stub;
+    std::string filtered;
+    if (!filter_load_php(url, filtered, stub)) {
+        if (std::getenv("NW_DEBUG_TIME")) std::fprintf(stderr, "blocked %s\n", url);
+        return copy_out(stub, buf, max);
+    }
+    if (!fetch_url(filtered, body, err)) {
         if (g_host) g_host->logs += std::string("fetch failed ") + url + ": " + err + "\n";
         return -1;
     }
@@ -785,7 +798,38 @@ std::string guest_error() {
     return out;
 }
 
-bool eval_classic(const std::string& code, const std::string& label) {
+bool eval_classic_impl(const std::string& code, const std::string& label);
+
+bool eval_classic(const std::string& src, const std::string& label) {
+    // Module blocklist, applied at the last gate: whichever path fetched the
+    // payload (script element, drain queue, XHR), a load.php bundle whose modules
+    // are all blocked is replaced by a ready-state stub instead of being
+    // executed. ext.centralNotice alone is 722 KB and 2.2 s of eval here.
+    std::string blocked_stub;
+    std::string unused_filtered;
+    if (label.find("load.php") != std::string::npos &&
+        !filter_load_php(label, unused_filtered, blocked_stub) && !blocked_stub.empty()) {
+        if (std::getenv("NW_DEBUG_TIME")) std::fprintf(stderr, "skipped eval %s\n", label.substr(0, 100).c_str());
+        return eval_classic_impl(blocked_stub, "<blocked-modules>");
+    }
+    return eval_classic_impl(src, label);
+}
+
+bool eval_classic_impl(const std::string& code, const std::string& label) {
+    const auto t0 = std::chrono::steady_clock::now();
+    struct EvalTimer {
+        std::chrono::steady_clock::time_point t0;
+        const std::string& label;
+        size_t bytes;
+        ~EvalTimer() {
+            if (!std::getenv("NW_DEBUG_PHASE")) return;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            if (std::getenv("NW_DEBUG_PHASE_ALL") || ms >= 20)
+                std::fprintf(stderr, "eval-time %5lld ms  %7zu B  %s\n", (long long)ms, bytes,
+                             label.substr(0, 80).c_str());
+        }
+    } eval_timer{t0, label, code.size()};
     if (std::getenv("NW_DEBUG_PHASE"))
         std::fprintf(stderr, "eval %zu %s\n", code.size(), label.substr(0, 100).c_str());
     if (!g_host || !g_host->inst) return false;
@@ -873,6 +917,125 @@ int32_t nat_diag(wasm_exec_env_t, char* msg) {
     return 0;
 }
 
+// ---- module blocklist -----------------------------------------------------
+// NW_BLOCK_MODULES="ext.centralNotice.*,ext.visualEditor.*" drops modules from
+// ResourceLoader requests before they are fetched. Vector loads feature bundles
+// that never reach the page -- ext.centralNotice alone is 790 KB and 2.6 s of
+// eval on Main_Page (65% of all script time) -- which is what a browser with
+// those features disabled also skips. Blocked modules answer with a ready-state
+// stub so dependents resolve instead of hanging.
+bool module_blocked(const std::string& name) {
+    static const std::string pats = [] {
+        const char* e = std::getenv("NW_BLOCK_MODULES");
+        return std::string(e ? e : "");
+    }();
+    if (pats.empty()) return false;
+    size_t i = 0;
+    while (i <= pats.size()) {
+        size_t comma = pats.find(',', i);
+        std::string pat = pats.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+        while (!pat.empty() && pat.front() == ' ') pat.erase(pat.begin());
+        while (!pat.empty() && pat.back() == ' ') pat.pop_back();
+        if (!pat.empty()) {
+            if (pat.back() == '*') {
+                if (name.compare(0, pat.size() - 1, pat, 0, pat.size() - 1) == 0) return true;
+            } else if (name == pat) {
+                return true;
+            }
+        }
+        if (comma == std::string::npos) break;
+        i = comma + 1;
+    }
+    return false;
+}
+
+// Rewrites a load.php request to the allowed modules. Returns false when every
+// requested module is blocked, after filling `stub` with a ready-state payload.
+bool filter_load_php(const std::string& url, std::string& filtered_url, std::string& stub) {
+    if (url.find("load.php") == std::string::npos) return true;
+    const size_t m = url.find("modules=");
+    if (m == std::string::npos) return true;
+    size_t end = url.find('&', m);
+    if (end == std::string::npos) end = url.size();
+    std::string raw = url.substr(m + 8, end - (m + 8));
+
+    // Decode the few separators ResourceLoader uses, then split on '|' groups.
+    std::string dec;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            const std::string hex = raw.substr(i + 1, 2);
+            const int v = std::stoi(hex, nullptr, 16);
+            dec.push_back(static_cast<char>(v));
+            i += 2;
+        } else if (raw[i] == '+') {
+            dec.push_back(' ');
+        } else {
+            dec.push_back(raw[i]);
+        }
+    }
+    std::vector<std::string> kept;
+    std::vector<std::string> blocked_names;
+    size_t pos = 0;
+    while (pos <= dec.size()) {
+        const size_t bar = dec.find('|', pos);
+        const std::string group = dec.substr(pos, bar == std::string::npos ? std::string::npos : bar - pos);
+        if (!group.empty()) {
+            // ResourceLoader writes a group as `prefix.first,second,...` where the
+            // first entry carries the whole module name and the rest are relative
+            // to the prefix up to its last dot: `ext.centralNotice.display,
+            // geoIP,...` means ext.centralNotice.display and
+            // ext.centralNotice.geoIP. Splitting at the *first* dot ("ext.") made
+            // every blocked pattern miss.
+            std::vector<std::string> names;
+            size_t np = 0;
+            while (np <= group.size()) {
+                const size_t comma = group.find(',', np);
+                names.push_back(group.substr(np, comma == std::string::npos ? std::string::npos : comma - np));
+                if (comma == std::string::npos) break;
+                np = comma + 1;
+            }
+            std::string prefix;
+            if (!names.empty()) {
+                const size_t dot = names[0].rfind('.');
+                if (dot != std::string::npos) prefix = names[0].substr(0, dot + 1);
+            }
+            std::vector<std::string> keep_full;
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (names[i].empty()) continue;
+                const std::string full = i == 0 ? names[i] : prefix + names[i];
+                if (module_blocked(full)) blocked_names.push_back(full);
+                else keep_full.push_back(full);
+            }
+            if (!keep_full.empty()) {
+                std::string g = keep_full[0];
+                for (size_t i = 1; i < keep_full.size(); ++i) {
+                    g += ',';
+                    g += (prefix.size() && keep_full[i].compare(0, prefix.size(), prefix) == 0)
+                             ? keep_full[i].substr(prefix.size())
+                             : keep_full[i];
+                }
+                kept.push_back(g);
+            }
+        }
+        if (bar == std::string::npos) break;
+        pos = bar + 1;
+    }
+
+    std::string enc;
+    for (size_t i = 0; i < kept.size(); ++i) {
+        const std::string& g = kept[i];
+        if (i) enc += "%7C";
+        std::string part;
+        for (char c : g) {
+            if (c == ',') part += "%2C";
+            else part += c;
+        }
+        enc += part;
+    }
+    filtered_url = url.substr(0, m + 8) + enc + url.substr(end);
+    return true;
+}
+
 int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module, int32_t handle) {
     if (!g_host || !url) return -1;
     if (handle && g_host->ran_scripts.count(handle)) return 0;
@@ -884,7 +1047,17 @@ int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module, int32_t ha
     }
     std::string body;
     std::string err;
-    if (!fetch_url(url, body, err)) {
+    std::string stub;
+    std::string filtered;
+    if (!filter_load_php(url, filtered, stub)) {
+        if (std::getenv("NW_DEBUG_TIME")) std::fprintf(stderr, "blocked %s\n", url);
+        const bool ok = eval_classic(stub, "<blocked-modules>");
+        return ok ? 0 : 1;
+    }
+    const std::string& target = filtered;
+    if (target != url && std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "filtered %s -> %s\n", url, target.c_str());
+    if (!fetch_url(target, body, err)) {
         g_host->logs += std::string("fetch failed ") + url + ": " + err + "\n";
         return -1;
     }
@@ -1085,7 +1258,14 @@ static void drain_pending_scripts(Host& host, JsReport& report) {
         host.pending_scripts.erase(host.pending_scripts.begin());
         std::string body;
         std::string err;
-        if (!fetch_url(item.url, body, err)) {
+        std::string stub;
+        std::string filtered;
+        if (!filter_load_php(item.url, filtered, stub)) {
+            if (std::getenv("NW_DEBUG_TIME")) std::fprintf(stderr, "blocked %s\n", item.url.c_str());
+            eval_classic(stub, "<blocked-modules>");
+            continue;
+        }
+        if (!fetch_url(filtered, body, err)) {
             host.logs += "fetch failed " + item.url + ": " + err + "\n";
             ++report.scripts_failed;
             continue;
@@ -1277,6 +1457,30 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     }
 
     drain_pending_scripts(host, report);
+
+    // Module blocklist. MediaWiki loads feature bundles (central banners,
+    // visual editor, popups) that never contribute to the rendered page, and
+    // they cost more than everything else together: ext.centralNotice alone is
+    // 790 KB and 2.6 s of eval on Main_Page -- 65% of all script time. Dropping
+    // their requests is what a browser does when those features are disabled.
+    if (const char* blocked = std::getenv("NW_BLOCK_MODULES")) {
+        std::string js = "window.__nwBlocked = '" + std::string(blocked) + "';(function(){";
+        js += "function list(s){return (s||'').split(',').map(function(x){return x.trim();}).filter(Boolean);}";
+        js += "var pats=list(window.__nwBlocked);";
+        js += "function hit(m){for(var i=0;i<pats.length;i++){var p=pats[i];"
+              "if(p.slice(-2)==='*'?String(m).indexOf(p.slice(0,-1))===0:String(m)===p)return true;}return false;}";
+        js += "function patch(){if(typeof mw==='undefined'||!mw.loader)return;var L=mw.loader;if(L.__nwPatched)return;"
+              "L.__nwPatched=true;['using','load'].forEach(function(fn){var orig=L[fn];if(typeof orig!=='function')return;"
+              "L[fn]=function(mods){if(typeof mods==='string'||Array.isArray(mods)){var a=Array.isArray(mods)?mods:[mods];"
+              "var keep=a.filter(function(m){return !hit(m);});"
+              "if(!keep.length){for(var i=0;i<a.length;i++){try{L.register&&L.register(a[i]);}catch(e){}}return {then:function(cb){if(cb)cb();return this;},catch:function(){return this;}};}"
+              "mods=Array.isArray(mods)?keep:keep[0];}return orig.apply(this,arguments);};});}";
+        js += "patch();setInterval(patch,50);})();";
+        uint32_t prc = 0;
+        std::string perr;
+        eval_from_host(inst.get(), js, "<module-blocklist>", prc, perr);
+        if (std::getenv("NW_DEBUG_TIME")) std::fprintf(stderr, "blocked modules: %s\n", blocked);
+    }
 
     // Fire DOMContentLoaded + load (deferred scripts and RLQ run here), then
     // drain whatever they queued.

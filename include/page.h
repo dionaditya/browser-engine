@@ -21,6 +21,11 @@ LoadedPage load_page(const std::string& arg);
 // Fetches one URL (http/https, follows redirects, gzip aware).
 bool fetch_url(const std::string& url, std::string& body, std::string& error);
 
+// Network accounting (NW_DEBUG_TIME): total requests and microseconds spent
+// fetching. Defined in page.cpp.
+extern long long g_fetch_count;
+extern long long g_fetch_us;
+
 // Resolves `ref` against `base` (both may be relative for base == "").
 std::string url_join(const std::string& base, const std::string& ref);
 
