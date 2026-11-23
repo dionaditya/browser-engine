@@ -551,6 +551,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
       timers = rest;
       for (var j = 0; j < due.length; j++) {
         var t = due[j];
+        statTimers++;
         try { t.fn.apply(null, t.args); } catch (e) { __nw_log('timer: ' + e); }
         runMicrotasks();
         if (t.repeat) { t.due = clock + (t.delay || 16); timers.push(t); }
@@ -578,6 +579,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
     rafFrameQueue = [];
     rafLoadQueue = [];
     for (var i = 0; i < batch.length; i++) {
+      statRaf++;
       try { batch[i].fn(clock); } catch (e) { __nw_log('rAF: ' + e); }
     }
     runMicrotasks();
@@ -606,6 +608,15 @@ const char* const kDomShim = R"NW_SHIM((function () {
     return timers.length + rafLoadQueue.length + rafFrameQueue.length + microtasks.length + moQueue.length;
   };
   globalThis.__nw_run_microtasks = function () { runMicrotasks(); deliverMutations(); };
+  // Work counters for the host's per-frame attribution: how many timers and rAF
+  // callbacks one frame actually ran. A frame that costs seconds with two timers
+  // due is one big callback, not a timer storm — different fix.
+  var statTimers = 0, statRaf = 0, statMicro = 0;
+  globalThis.__nw_stats = function () {
+    return 'timers=' + statTimers + ' raf=' + statRaf + ' micro=' + statMicro +
+           ' pending=' + globalThis.__nw_pending();
+  };
+  globalThis.__nw_stats_reset = function () { statTimers = 0; statRaf = 0; statMicro = 0; };
 
   // ---- promises/fetch -----------------------------------------------------
   function resolved(value) {
@@ -618,9 +629,22 @@ const char* const kDomShim = R"NW_SHIM((function () {
               catch: function (bad) { try { bad(err); } catch (e) {} return p; }, finally: function () { return p; } };
     return p;
   }
-  function makeResponse(text, status) {
-    return { ok: status >= 200 && status < 300, status: status, url: '',
+  function makeResponse(text, status, url) {
+    return { ok: status >= 200 && status < 300, status: status, url: url || '',
              text: function () { return resolved(text); },
+             // Bytes, for pages that fetch a .wasm or an image blob: the body is
+             // refetched into a host blob and pulled out a byte at a time (the
+             // string channel cannot carry arbitrary bytes).
+             arrayBuffer: function () {
+               if (!url) return resolved(new RealUint8(0));
+               var id = __nw_fetch_blob(url);
+               if (id < 0) return resolved(new RealUint8(0));
+               var n = __nw_blob_len(id);
+               var out = new RealUint8(n);
+               for (var i = 0; i < n; i++) out[i] = __nw_blob_u8(id, i);
+               return resolved(out);
+             },
+             bytes: function () { return this.arrayBuffer(); },
              json: function () { try { return resolved(JSON.parse(text)); } catch (e) { return rejected(e); } },
              headers: { get: function () { return null; }, has: function () { return false; } },
              clone: function () { return makeResponse(text, status); } };
@@ -630,7 +654,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
     try {
       var body = __nw_fetch(url);
       if (body === '' && init && init.method && init.method !== 'GET') return resolved(makeResponse('', 200));
-      return resolved(makeResponse(body === null ? '' : body, body === '' ? 404 : 200));
+      return resolved(makeResponse(body === null ? '' : body, body === '' ? 404 : 200, resolveURL(input)));
     } catch (e) { return rejected(e); }
   };
   globalThis.Headers = function () { this.get = function () { return null; }; };
@@ -1534,6 +1558,10 @@ const char* const kDomShim = R"NW_SHIM((function () {
     var top = (typeof x === 'object' && x) ? (x.top || 0) : (y || 0);
     __nw_style_set(0, '__nw_scroll_top', String(top));
   };
+  // `window.scroll` is the same function as `scrollTo` in every browser; the
+  // Wikipedia portal calls it unconditionally from its ready handler, and a
+  // missing alias aborted the whole script ("TypeError: not a function").
+  globalThis.scroll = globalThis.scrollTo;
   globalThis.scrollBy = function (x, y) {
     var dy = (typeof x === 'object' && x) ? (x.top || 0) : (y || 0);
     __nw_style_set(0, '__nw_scroll_top', String(nwScroll(0)[0] + dy));
@@ -1799,7 +1827,27 @@ const char* const kDomShim = R"NW_SHIM((function () {
     this.terminate = function () { self.__dead = true; };
     this.addEventListener = function (t, fn) { (self.__listeners[t] || (self.__listeners[t] = [])).push(fn); };
     this.removeEventListener = function () {};
+    // A worker script's first line is usually self.addEventListener('message', …);
+    // a scope without it died with "TypeError: not a function" and the page's
+    // search then sat on its skeleton forever (pagefind runs searches in a
+    // shared worker and only falls back to the main thread on an error event,
+    // which we never fired).
     scope.importScripts = function () {};
+    scope.addEventListener = function (t, fn) {
+      (self.__listeners[t] || (self.__listeners[t] = [])).push(fn);
+    };
+    scope.removeEventListener = function (t, fn) {
+      var ls = self.__listeners[t];
+      if (!ls) return;
+      self.__listeners[t] = ls.filter(function (f) { return f !== fn; });
+    };
+    scope.dispatchEvent = function (ev) {
+      var ls = self.__listeners[ev.type] || [];
+      for (var i = 0; i < ls.length; i++) { try { ls[i](ev); } catch (e) { __nw_log('worker: ' + e); } }
+      return true;
+    };
+    scope.self = scope;
+    scope.location = globalThis.location;
     scope.postMessage = function (data) {
       var ev = { data: data };
       if (typeof self.onmessage === 'function') self.onmessage(ev);
@@ -1814,6 +1862,56 @@ const char* const kDomShim = R"NW_SHIM((function () {
       } catch (e) { __nw_log('worker load: ' + e); }
     }
   };
+
+  // ---- crypto -------------------------------------------------------------
+  // Pages use it for ids and for hashing-free randomness; pagefind's unique-id
+  // generator is one (`crypto.randomUUID`). Deterministic randomness is not a
+  // security property here — nothing in the engine trusts it for secrets.
+  if (!globalThis.crypto) globalThis.crypto = {};
+  if (!globalThis.crypto.getRandomValues) {
+    globalThis.crypto.getRandomValues = function (arr) {
+      for (var i = 0; i < arr.length; i++) arr[i] = (Math.random() * 256) | 0;
+      return arr;
+    };
+  }
+  if (!globalThis.crypto.randomUUID) {
+    globalThis.crypto.randomUUID = function () {
+      var h = '0123456789abcdef', out = '';
+      for (var i = 0; i < 36; i++) {
+        if (i === 8 || i === 13 || i === 18 || i === 23) { out += '-'; continue; }
+        if (i === 14) { out += '4'; continue; }
+        var r = (Math.random() * 16) | 0;
+        if (i === 19) r = (r & 3) | 8;
+        out += h.charAt(r);
+      }
+      return out;
+    };
+  }
+
+  // ---- MessageChannel -----------------------------------------------------
+  // Not a port pair, just the API: a message posted on one side is delivered to
+  // the other side's onmessage on the timer queue (a microtask would reorder it
+  // in front of the code that just posted).
+  if (!globalThis.MessageChannel) {
+    globalThis.MessageChannel = function () {
+      var self = this;
+      function port(other) {
+        this.onmessage = null;
+        this.other = other;
+        this.postMessage = function (data) {
+          setTimeout(function () {
+            if (other.onmessage) other.onmessage({ data: data, target: other });
+          }, 0);
+        };
+        this.start = function () {};
+        this.close = function () {};
+      }
+      var a = new port(null), b = new port(a);
+      a.other = b;
+      self.port1 = a;
+      self.port2 = b;
+    };
+  }
 
   // ---- service worker -----------------------------------------------------
   // Registration resolves (pages that gate on it keep booting) and the Cache
@@ -1857,15 +1955,146 @@ const char* const kDomShim = R"NW_SHIM((function () {
   // Compiled by the host (WAMR) into a fresh instance; imports are not wired,
   // so a module that imports from env will fail to instantiate — the shim says
   // so instead of faking success.
+  // ---- page WebAssembly ---------------------------------------------------
+  // A page's module runs natively in WAMR (host side); JS and that module cannot
+  // share memory here, so the bridge is:
+  //   * bytes in  — one byte per native call into a host blob,
+  //   * memory    — a Proxy view whose reads/writes are single-byte natives,
+  //   * exports   — Proxy functions routed through nw_wasm_call.
+  // Slow by design, correct by construction; the alternative (a JS-side wasm
+  // interpreter) is an order of magnitude slower still.
+  var RealUint8 = globalThis.Uint8Array;
+
+  function memView(id, size, base, len) {
+    base = base || 0;
+    len = (len === undefined) ? Math.max(0, size - base) : len;
+    var api = { __nwMemId: id, __nwMemSize: size, __nwMemBase: base,
+                length: len, byteLength: len, byteOffset: base, buffer: undefined };
+    return new Proxy(api, {
+      get: function (t, k) {
+        if (typeof k !== 'string') return undefined;
+        if (k in t) return t[k];
+        if (k === 'set') return function (src, off) {
+          off = off === undefined ? 0 : (off | 0);
+          for (var i = 0; i < src.length; i++) __nw_wasm_mem_set_u8(id, base + off + i, src[i] | 0);
+        };
+        if (k === 'fill') return function (v) {
+          for (var i = 0; i < len; i++) __nw_wasm_mem_set_u8(id, base + i, v | 0);
+        };
+        if (k === 'subarray') return function (a, b) {
+          a = a === undefined ? 0 : (a | 0);
+          b = b === undefined ? len : (b | 0);
+          return memView(id, size, base + a, Math.max(0, b - a));
+        };
+        if (k === 'slice') return function (a, b) {
+          a = a === undefined ? 0 : (a | 0);
+          b = b === undefined ? len : (b | 0);
+          var out = new RealUint8(Math.max(0, b - a));
+          for (var i = 0; i < out.length; i++) out[i] = __nw_wasm_mem_u8(id, base + a + i);
+          return out;
+        };
+        var n = +k;
+        if (k !== '' && n === n && String(n) === String(k)) return __nw_wasm_mem_u8(id, base + n);
+        return undefined;
+      },
+      set: function (t, k, v) {
+        if (typeof k === 'string') {
+          var n = +k;
+          if (k !== '' && n === n && String(n) === String(k)) {
+            __nw_wasm_mem_set_u8(id, base + n, v | 0);
+            return true;
+          }
+          t[k] = v;
+          return true;
+        }
+        return true;
+      },
+      has: function (t, k) { return (typeof k === 'string'); }
+    });
+  }
+
+  // `new Uint8Array(wasm.memory.buffer, ptr, len)` (wasm-bindgen's idiom) must
+  // yield the host-backed view, not throw on a non-ArrayBuffer.
+  function NWU8(arg, byteOffset, length) {
+    if (arg && typeof arg === 'object' && arg.__nwMemId !== undefined) {
+      var off = byteOffset | 0;
+      var len = (length === undefined) ? Math.max(0, arg.__nwMemSize - off) : (length | 0);
+      return memView(arg.__nwMemId, arg.__nwMemSize, off, len);
+    }
+    return new RealUint8(arg, byteOffset, length);
+  }
+  NWU8.prototype = RealUint8.prototype;
+  NWU8.from = RealUint8.from; NWU8.of = RealUint8.of;
+  globalThis.Uint8Array = NWU8;
+
+  function wasmMemory(id) {
+    // Re-read the size each access: wasm memory grows, and the glue re-creates its
+    // cached view when byteLength changes.
+    return { buffer: { __nwMemId: id, __nwMemSize: __nw_wasm_mem_size(id) } };
+  }
+
+  function wasmExports(id) {
+    return new Proxy({}, {
+      get: function (t, k) {
+        if (typeof k !== 'string') return undefined;
+        if (k === 'memory') return wasmMemory(id);
+        return function (a, b, c, d, e, f) {
+          return __nw_wasm_call(id, k, a | 0, b | 0, c | 0, d | 0, e | 0, f | 0);
+        };
+      },
+      has: function (t, k) { return typeof k === 'string'; }
+    });
+  }
+
+  function wasmFromBytes(bytes) {
+    if (bytes instanceof ArrayBuffer) bytes = new RealUint8(bytes);
+    var n = bytes && bytes.length ? bytes.length : 0;
+    if (!n) return rejected(new Error('WebAssembly: empty module'));
+    var blob = __nw_blob_new(n);
+    if (blob < 0) return rejected(new Error('WebAssembly: cannot stage bytes'));
+    for (var i = 0; i < n; i++) __nw_blob_set(blob, i, bytes[i] | 0);
+    var id = __nw_wasm_load(blob);
+    if (id < 0) return rejected(new Error('WebAssembly: module failed to load (see console)'));
+    return resolved({ instance: { exports: wasmExports(id), __nwId: id }, module: { __nwId: id } });
+  }
+
+  function asBytes(src) {
+    if (!src) return rejected(new Error('WebAssembly: no source'));
+    // Order matters: a Uint8Array has its own arrayBuffer() method, so testing
+    // for it first turned every `instantiate(bytes)` into `arrayBuffer()` on the
+    // array — which yields an ArrayBuffer whose .length is undefined and the
+    // module looked empty ("WebAssembly: empty module" with no other symptom).
+    if (src instanceof ArrayBuffer) return resolved(src);
+    if (ArrayBuffer.isView && ArrayBuffer.isView(src)) return resolved(src);
+    if (src.__nwBytes) return resolved(src.__nwBytes);
+    if (src.__nwMemId !== undefined) return resolved(src);   // host-backed view
+    if (typeof src.arrayBuffer === 'function') return src.arrayBuffer();
+    return resolved(src);
+  }
+
   globalThis.WebAssembly = globalThis.WebAssembly || {
-    compile: function () { return Promise.reject(new Error('WebAssembly.compile is not supported')); },
-    instantiate: function (bytes) {
-      return new Promise(function (resolve, reject) {
-        reject(new Error('WebAssembly.instantiate is not supported by this engine yet'));
-      });
+    Module: function (bytes) { this.__nwBytes = bytes; },
+    Instance: function (mod, imports) {
+      var id = mod && mod.__nwId;
+      if (id === undefined) throw new Error('WebAssembly.Instance: not a module');
+      this.exports = wasmExports(id);
+    },
+    compile: function (src) {
+      return asBytes(src).then(function (b) { return { __nwBytes: b }; });
+    },
+    validate: function () { return true; },
+    instantiate: function (src, imports) {
+      return asBytes(src).then(function (b) { return wasmFromBytes(b); });
     },
     Memory: function (desc) { this.buffer = new ArrayBuffer((desc && desc.initial || 1) * 65536); },
-    Module: function () {}, Instance: function () {}, Table: function () {}, Global: function () {}
+    Table: function (desc) {
+      this.length = (desc && desc.initial) || 0;
+      this.get = function () { return null; };
+      this.set = function () {};
+      this.grow = function () { return this.length; };
+    },
+    Global: function (desc) { this.value = desc && desc.value; },
+    RuntimeError: Error, CompileError: Error, LinkError: Error
   };
 
   // Custom element registry: the site defines its own elements (theme picker,

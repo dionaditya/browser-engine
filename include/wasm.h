@@ -71,4 +71,35 @@ class WasmInstance {
     void* module_inst_ = nullptr;  // wasm_module_inst_t
 };
 
+// A page-supplied WebAssembly module (`WebAssembly.instantiate`). Unlike
+// WasmInstance above — which is how the engine's own JS host runs — this one is
+// instantiated from bytes a page fetched, with its imports satisfied by a
+// no-op stub (the only import wasm-bindgen modules need on this path is
+// `__wbindgen_init_externref_table`).
+class PageModule {
+  public:
+    // Instantiates `bytes`; `err` explains a load/instantiate failure.
+    static std::unique_ptr<PageModule> load(const std::string& bytes, std::string& err);
+
+    ~PageModule();
+    PageModule(const PageModule&) = delete;
+    PageModule& operator=(const PageModule&) = delete;
+
+    bool has_function(const std::string& name) const;
+    // Calls an export with up to 6 i32 arguments; returns the i32 result.
+    bool call(const std::string& name, const uint32_t* args, int nargs, uint32_t& result,
+              std::string& err);
+
+    // Linear memory as the page's JS glue sees `memory.buffer`.
+    uint32_t mem_size() const;
+    bool mem_read(uint32_t offset, void* dst, uint32_t len) const;
+    bool mem_write(uint32_t offset, const void* src, uint32_t len);
+
+  private:
+    PageModule() = default;
+    std::string bytes_;
+    void* module_ = nullptr;
+    void* module_inst_ = nullptr;
+};
+
 }  // namespace nordwind

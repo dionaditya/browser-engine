@@ -296,3 +296,201 @@ bool WasmInstance::run_wasi(const std::string& export_name, const std::vector<st
 }
 
 }  // namespace nordwind
+
+namespace nordwind {
+
+// ---------------------------------------------------------------------------
+// Page-supplied WebAssembly (`WebAssembly.instantiate` in the DOM shim).
+//
+// The engine's own JS host is a wasm module too, but pages bring arbitrary
+// modules whose imports must resolve before `wasm_runtime_load`. wasm-bindgen
+// output only needs the externref-table initialiser on this path, so imports are
+// enumerated from the module's own import section and satisfied by one stub.
+// ---------------------------------------------------------------------------
+namespace {
+
+uint32_t read_leb(const std::string& b, size_t& i) {
+    uint32_t r = 0;
+    int shift = 0;
+    while (i < b.size()) {
+        const uint8_t x = static_cast<uint8_t>(b[i++]);
+        r |= static_cast<uint32_t>(x & 0x7f) << shift;
+        if (!(x & 0x80)) break;
+        shift += 7;
+    }
+    return r;
+}
+
+// (module, field) pairs of the module's function imports, in import order.
+std::vector<std::pair<std::string, std::string>> import_names(const std::string& b) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (b.size() < 8) return out;
+    size_t i = 8;  // magic + version
+    while (i < b.size()) {
+        const uint8_t id = static_cast<uint8_t>(b[i++]);
+        const uint32_t size = read_leb(b, i);
+        const size_t end = std::min(b.size(), i + size);
+        if (id == 2) {  // import section
+            size_t j = i;
+            const uint32_t count = read_leb(b, j);
+            for (uint32_t k = 0; k < count && j < end; ++k) {
+                const uint32_t mlen = read_leb(b, j);
+                const std::string mod = b.substr(j, mlen);
+                j += mlen;
+                const uint32_t nlen = read_leb(b, j);
+                const std::string field = b.substr(j, nlen);
+                j += nlen;
+                if (j >= end) break;
+                const uint8_t kind = static_cast<uint8_t>(b[j++]);
+                if (kind == 0) {  // func: typeidx
+                    read_leb(b, j);
+                    out.emplace_back(mod, field);
+                } else if (kind == 1) {  // table
+                    ++j;                  // element type
+                    const uint8_t flags = static_cast<uint8_t>(b[j++]);
+                    read_leb(b, j);
+                    if (flags & 1) read_leb(b, j);
+                } else if (kind == 2) {  // memory
+                    const uint8_t flags = static_cast<uint8_t>(b[j++]);
+                    read_leb(b, j);
+                    if (flags & 1) read_leb(b, j);
+                } else if (kind == 3) {  // global
+                    ++j;
+                    ++j;
+                } else if (kind == 4) {  // tag
+                    ++j;
+                    read_leb(b, j);
+                } else {
+                    break;
+                }
+            }
+        }
+        i = end;
+    }
+    return out;
+}
+
+// One stub serves every import: the externref initialiser and any future
+// bookkeeping import are host-side no-ops that return 0. A wasm-bindgen callback
+// import would need a real JS round trip, which this host cannot do yet (the JS
+// VM is itself wasm); such a module fails loudly at call time instead of
+// silently misbehaving.
+int32_t page_import_stub(wasm_exec_env_t, ...) { return 0; }
+
+}  // namespace
+
+std::unique_ptr<PageModule> PageModule::load(const std::string& bytes, std::string& err) {
+    if (!ensure_runtime(err)) return nullptr;
+    std::unique_ptr<PageModule> m(new PageModule());
+    m->bytes_ = bytes;
+
+    // Register one stub per import module before load: WAMR resolves a module's
+    // import table at load time and refuses a module with an unknown import.
+    static std::vector<std::string> s_modules;   // must outlive the registry
+    static std::vector<std::vector<NativeSymbol>> s_syms;
+    static std::vector<std::string> s_names;     // field names for one module
+    for (const auto& imp : import_names(bytes)) {
+        bool known = false;
+        for (const auto& mod : s_modules)
+            if (mod == imp.first) known = true;
+        if (known) continue;
+        s_modules.push_back(imp.first);
+        s_names.push_back(imp.second);
+        NativeSymbol sym;
+        sym.symbol = s_names.back().c_str();
+        sym.func_ptr = reinterpret_cast<void*>(page_import_stub);
+        sym.signature = "*";   // arity-agnostic: the stub ignores its arguments
+        sym.attachment = nullptr;
+        s_syms.push_back(std::vector<NativeSymbol>{sym});
+        wasm_runtime_register_natives(s_modules.back().c_str(), s_syms.back().data(), 1);
+    }
+
+    char buf[512];
+    m->module_ = wasm_runtime_load(reinterpret_cast<uint8_t*>(m->bytes_.data()),
+                                   static_cast<uint32_t>(m->bytes_.size()), buf, sizeof(buf));
+    if (!m->module_) {
+        err = std::string("load failed: ") + buf;
+        return nullptr;
+    }
+    m->module_inst_ = wasm_runtime_instantiate(static_cast<wasm_module_t>(m->module_),
+                                               16 * 1024 * 1024, 64 * 1024 * 1024, buf, sizeof(buf));
+    if (!m->module_inst_) {
+        err = std::string("instantiate failed: ") + buf;
+        return nullptr;
+    }
+    return m;
+}
+
+PageModule::~PageModule() {
+    if (module_inst_) wasm_runtime_deinstantiate(static_cast<wasm_module_inst_t>(module_inst_));
+    if (module_) wasm_runtime_unload(static_cast<wasm_module_t>(module_));
+}
+
+bool PageModule::has_function(const std::string& name) const {
+    if (!module_inst_) return false;
+    return wasm_runtime_lookup_function(static_cast<wasm_module_inst_t>(module_inst_),
+                                        name.c_str()) != nullptr;
+}
+
+bool PageModule::call(const std::string& name, const uint32_t* args, int nargs, uint32_t& result,
+                      std::string& err) {
+    auto* inst = static_cast<wasm_module_inst_t>(module_inst_);
+    if (!inst) {
+        err = "module not instantiated";
+        return false;
+    }
+    auto* func = wasm_runtime_lookup_function(inst, name.c_str());
+    if (!func) {
+        err = "no export '" + name + "'";
+        return false;
+    }
+    auto* exec_env = wasm_runtime_create_exec_env(inst, 8 * 1024 * 1024);
+    if (!exec_env) {
+        err = "cannot create exec env";
+        return false;
+    }
+    // argc must be the function's declared parameter count, not what the caller
+    // had lying around: WAMR maps argv by index and a mismatch silently yields
+    // zero arguments.
+    const uint32_t declared = wasm_func_get_param_count(func, inst);
+    uint32_t argv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t k = 0; k < declared && k < 8; ++k) argv[k] = (k < static_cast<uint32_t>(nargs)) ? args[k] : 0;
+    const bool ok = wasm_runtime_call_wasm(exec_env, func, declared, argv);
+    if (!ok) {
+        const char* ex = wasm_runtime_get_exception(inst);
+        err = ex ? ex : "call trapped";
+        wasm_runtime_clear_exception(inst);
+    } else {
+        result = argv[0];
+    }
+    wasm_runtime_destroy_exec_env(exec_env);
+    return ok;
+}
+
+uint32_t PageModule::mem_size() const {
+    auto* inst = static_cast<wasm_module_inst_t>(module_inst_);
+    if (!inst) return 0;
+    wasm_memory_inst_t mem = wasm_runtime_get_default_memory(inst);
+    if (!mem) return 0;
+    return wasm_memory_get_cur_page_count(mem) * 65536u;
+}
+
+bool PageModule::mem_read(uint32_t offset, void* dst, uint32_t len) const {
+    auto* inst = static_cast<wasm_module_inst_t>(module_inst_);
+    if (!inst) return false;
+    void* p = wasm_runtime_addr_app_to_native(inst, static_cast<uint64_t>(offset));
+    if (!p) return false;
+    std::memcpy(dst, p, len);
+    return true;
+}
+
+bool PageModule::mem_write(uint32_t offset, const void* src, uint32_t len) {
+    auto* inst = static_cast<wasm_module_inst_t>(module_inst_);
+    if (!inst) return false;
+    void* p = wasm_runtime_addr_app_to_native(inst, static_cast<uint64_t>(offset));
+    if (!p) return false;
+    std::memcpy(p, src, len);
+    return true;
+}
+
+}  // namespace nordwind

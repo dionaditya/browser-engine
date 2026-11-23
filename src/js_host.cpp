@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <thread>
 #include <vector>
 
 #ifdef __APPLE__
@@ -369,6 +370,7 @@ int32_t nat_fetch(wasm_exec_env_t, char* url, char* buf, int32_t max) {
         if (std::getenv("NW_DEBUG_TIME")) std::fprintf(stderr, "blocked %s\n", url);
         return copy_out(stub, buf, max);
     }
+    if (std::getenv("NW_DEBUG_NET")) std::fprintf(stderr, "fetch %.120s\n", url);
     if (!fetch_url(filtered, body, err)) {
         if (g_host) g_host->logs += std::string("fetch failed ") + url + ": " + err + "\n";
         return -1;
@@ -929,6 +931,147 @@ int32_t nat_viewport(wasm_exec_env_t, int32_t which) {
 // Host-level diagnostics from page JS: prints immediately to stderr so an
 // initialisation failure is visible even when the page never paints. This is the
 // Phase 0 channel; console.log stays in host.logs.
+// ---- page WebAssembly ---------------------------------------------------
+// Instances created by `WebAssembly.instantiate` in the shim, addressed by a
+// small integer id. Bytes never cross the guest boundary as bytes: the shim
+// hands over a latin-1 string (one char per byte) and reads memory back the same
+// way, because QuickJS strings are the only channel the sandbox exposes.
+std::vector<std::unique_ptr<PageModule>>& page_modules() {
+    static std::vector<std::unique_ptr<PageModule>> v;
+    return v;
+}
+
+// Bytes a page hands to `WebAssembly.instantiate` arrive one at a time (the
+// sandbox has no way to expose a JS typed array's storage), so they collect in a
+// host blob and the module is loaded from it in one call.
+std::vector<std::string>& wasm_blobs() {
+    static std::vector<std::string> v;
+    return v;
+}
+
+// Binary fetch: a Response's arrayBuffer() needs bytes, and the text channel
+// (JS strings) cannot carry them. The body lands in a blob and the shim pulls it
+// a byte at a time.
+int32_t nat_fetch_blob(wasm_exec_env_t, char* url) {
+    if (!url) return -1;
+    std::string body, err, stub, filtered;
+    if (!filter_load_php(url, filtered, stub)) return -1;
+    if (std::getenv("NW_DEBUG_NET")) std::fprintf(stderr, "fetch-bin %s\n", url);
+    if (!fetch_url(filtered, body, err)) {
+        if (g_host) g_host->logs += std::string("fetch failed ") + url + ": " + err + "\n";
+        return -1;
+    }
+    wasm_blobs().emplace_back(std::move(body));
+    return static_cast<int32_t>(wasm_blobs().size()) - 1;
+}
+
+int32_t nat_blob_len(wasm_exec_env_t, int32_t id) {
+    if (id < 0 || static_cast<size_t>(id) >= wasm_blobs().size()) return -1;
+    return static_cast<int32_t>(wasm_blobs()[static_cast<size_t>(id)].size());
+}
+
+int32_t nat_blob_u8(wasm_exec_env_t, int32_t id, int32_t off) {
+    if (id < 0 || static_cast<size_t>(id) >= wasm_blobs().size()) return -1;
+    const std::string& b = wasm_blobs()[static_cast<size_t>(id)];
+    if (off < 0 || static_cast<size_t>(off) >= b.size()) return -1;
+    return static_cast<unsigned char>(b[static_cast<size_t>(off)]);
+}
+
+int32_t nat_blob_new(wasm_exec_env_t, int32_t len) {
+    if (len < 0 || len > (64 << 20)) return -1;
+    wasm_blobs().emplace_back(std::string(static_cast<size_t>(len), '\0'));
+    return static_cast<int32_t>(wasm_blobs().size()) - 1;
+}
+
+int32_t nat_blob_set(wasm_exec_env_t, int32_t id, int32_t off, int32_t byte) {
+    if (id < 0 || static_cast<size_t>(id) >= wasm_blobs().size()) return -1;
+    std::string& b = wasm_blobs()[static_cast<size_t>(id)];
+    if (off < 0 || static_cast<size_t>(off) >= b.size()) return -1;
+    b[static_cast<size_t>(off)] = static_cast<char>(byte & 0xff);
+    return 1;
+}
+
+int32_t nat_wasm_load(wasm_exec_env_t, int32_t blob, char* errbuf, int32_t errmax) {
+    std::string err;
+    if (blob < 0 || static_cast<size_t>(blob) >= wasm_blobs().size()) return -1;
+    auto mod = PageModule::load(wasm_blobs()[static_cast<size_t>(blob)], err);
+    wasm_blobs()[static_cast<size_t>(blob)].clear();
+    if (!mod) {
+        if (g_host) g_host->logs += "wasm: " + err + "\n";
+        copy_out(err, errbuf, errmax);
+        return -1;
+    }
+    page_modules().push_back(std::move(mod));
+    return static_cast<int32_t>(page_modules().size()) - 1;
+}
+
+PageModule* page_module(int32_t id) {
+    if (id < 0 || static_cast<size_t>(id) >= page_modules().size()) return nullptr;
+    return page_modules()[static_cast<size_t>(id)].get();
+}
+
+int32_t nat_wasm_has(wasm_exec_env_t, int32_t id, char* name) {
+    PageModule* m = page_module(id);
+    return m && name ? (m->has_function(name) ? 1 : 0) : 0;
+}
+
+int32_t nat_wasm_mem_size(wasm_exec_env_t, int32_t id) {
+    PageModule* m = page_module(id);
+    return m ? static_cast<int32_t>(m->mem_size()) : 0;
+}
+
+// One byte at a time, because that is all a JS Proxy needs: the page's glue
+// touches memory in small windows (a query, a JSON result), and syncing whole
+// megabytes per access would cost more than the per-byte calls do.
+int32_t nat_wasm_mem_u8(wasm_exec_env_t, int32_t id, int32_t addr) {
+    PageModule* m = page_module(id);
+    if (!m || addr < 0) return -1;
+    unsigned char b = 0;
+    return m->mem_read(static_cast<uint32_t>(addr), &b, 1) ? static_cast<int32_t>(b) : -1;
+}
+
+int32_t nat_wasm_mem_set_u8(wasm_exec_env_t, int32_t id, int32_t addr, int32_t v) {
+    PageModule* m = page_module(id);
+    if (!m || addr < 0) return -1;
+    const unsigned char b = static_cast<unsigned char>(v & 0xff);
+    return m->mem_write(static_cast<uint32_t>(addr), &b, 1) ? 1 : -1;
+}
+
+int32_t nat_wasm_call(wasm_exec_env_t, int32_t id, char* name, int32_t a0, int32_t a1,
+                      int32_t a2, int32_t a3, int32_t a4, int32_t a5) {
+    PageModule* m = page_module(id);
+    if (!m || !name) return 0;
+    const uint32_t args[6] = {static_cast<uint32_t>(a0), static_cast<uint32_t>(a1),
+                              static_cast<uint32_t>(a2), static_cast<uint32_t>(a3),
+                              static_cast<uint32_t>(a4), static_cast<uint32_t>(a5)};
+    uint32_t result = 0;
+    std::string err;
+    // WAMR keeps exactly one exec env per thread (its hardware-bound-check path
+    // stores it in TLS and refuses a second one), so calling a page module from
+    // inside the JS module's native would trap with "invalid exec env". Hand the
+    // call to a worker thread: the TLS there is empty, the JS thread is blocked
+    // for the duration, and nothing runs concurrently.
+    // Always on a worker thread: this native only ever runs from inside the guest
+    // JS call, where WAMR already owns the thread's exec env.
+    bool ok = false;
+    std::thread t([&] {
+        // The hardware-bound-check path needs this thread's signal environment;
+        // a fresh thread has none and WAMR answers "thread signal env not inited".
+        const bool env_ok = wasm_runtime_init_thread_env();
+        ok = m->call(name, args, 6, result, err);
+        if (env_ok) wasm_runtime_destroy_thread_env();
+    });
+    t.join();
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "wasm-call %s ok=%d result=%u a0=%u a1=%u %s\n", name, (int)ok, result,
+                     args[0], args[1], err.c_str());
+    if (!ok) {
+        if (g_host) g_host->logs += std::string("wasm call ") + name + ": " + err + "\n";
+        return 0;
+    }
+    return static_cast<int32_t>(result);
+}
+
 int32_t nat_focus_mark(wasm_exec_env_t, int32_t h) {
     g_focus_node = node_for(h);
     return 0;
@@ -1099,6 +1242,17 @@ int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module, int32_t ha
 NativeSymbol kSymbols[] = {
     {"nw_log", reinterpret_cast<void*>(nat_log), "($)", nullptr},
     {"nw_focus_mark", reinterpret_cast<void*>(nat_focus_mark), "(i)i", nullptr},
+    {"nw_blob_new", reinterpret_cast<void*>(nat_blob_new), "(i)i", nullptr},
+    {"nw_fetch_blob", reinterpret_cast<void*>(nat_fetch_blob), "($)i", nullptr},
+    {"nw_blob_len", reinterpret_cast<void*>(nat_blob_len), "(i)i", nullptr},
+    {"nw_blob_u8", reinterpret_cast<void*>(nat_blob_u8), "(ii)i", nullptr},
+    {"nw_blob_set", reinterpret_cast<void*>(nat_blob_set), "(iii)i", nullptr},
+    {"nw_wasm_load", reinterpret_cast<void*>(nat_wasm_load), "(i*~)i", nullptr},
+    {"nw_wasm_has", reinterpret_cast<void*>(nat_wasm_has), "(i$)i", nullptr},
+    {"nw_wasm_mem_size", reinterpret_cast<void*>(nat_wasm_mem_size), "(i)i", nullptr},
+    {"nw_wasm_mem_u8", reinterpret_cast<void*>(nat_wasm_mem_u8), "(ii)i", nullptr},
+    {"nw_wasm_mem_set_u8", reinterpret_cast<void*>(nat_wasm_mem_set_u8), "(iii)i", nullptr},
+    {"nw_wasm_call", reinterpret_cast<void*>(nat_wasm_call), "(i$iiiiii)i", nullptr},
     {"nw_base_url", reinterpret_cast<void*>(nat_base_url), "(*~)i", nullptr},
     {"nw_fetch", reinterpret_cast<void*>(nat_fetch), "($*~)i", nullptr},
     {"nw_query_count", reinterpret_cast<void*>(nat_query_count), "($)i", nullptr},
@@ -1686,6 +1840,12 @@ std::vector<Node*> take_dirty_nodes() {
 // geometry or paints.
 bool js_frame(float until_ms) {
     if (!js_available()) return false;
+    const bool dbg = std::getenv("NW_DEBUG_TIME") != nullptr;
+    if (dbg) {
+        uint32_t rrc = 0;
+        std::string rerr;
+        eval_from_host(g_live_inst.get(), "__nw_stats_reset && __nw_stats_reset()", "<stats-reset>", rrc, rerr);
+    }
     char code[64];
     std::snprintf(code, sizeof(code), "__nw_frame(%g)", static_cast<double>(until_ms));
     uint32_t rc = 0;
@@ -1696,6 +1856,7 @@ bool js_frame(float until_ms) {
         ++g_host->errors;
         return false;
     }
+    if (dbg) std::fprintf(stderr, "frame-work %s\n", js_eval("__nw_stats()").c_str());
     return true;
 }
 
