@@ -54,7 +54,7 @@ ran, updated state, and the list grew by the item it appended:
 | Colour | `#rgb`/`#rrggbbaa`, `rgb()`/`hsl()`, `oklch()`/`oklab()`, `color-mix(in oklch, …)` with premultiplied alpha |
 | Layout | Block flow, margin collapsing, floats, inline formatting with line boxes, tables, flexbox (`flex-direction`, `wrap`, `grow`/`shrink`/`basis`, intrinsic widths), CSS grid (`repeat()`, `minmax()`, `fr`, spans, gaps, item alignment), `position: absolute/fixed/sticky`, `box-sizing: border-box` |
 | Text | HarfBuzz shaping + FreeType rasterisation, fontconfig family matching, bold/italic and generic-family fallbacks, `@font-face` webfonts |
-| Paint | Backgrounds (solid, gradients, `url()` layers), borders, border-radius, box-shadow, `clip-path`, `transform`, stacking contexts, text decoration, `overflow` clipping, `backdrop-filter: blur()` (emulated in place), cairo rasterisation, PNG via stb_image_write |
+| Paint | Backgrounds (solid, gradients, `url()` layers — including `data:image/svg+xml` and extensionless SVG endpoints), borders (rounded uniform borders paint an even-odd ring), border-radius, box-shadow, `clip-path`, `transform`, stacking contexts, text decoration, `overflow` clipping, off-screen culling on the subtree extent, `backdrop-filter: blur()` (emulated in place), cairo rasterisation, PNG via stb_image_write |
 | JS | Page scripts run in QuickJS built with wasi-sdk and executed by WAMR — scripts never touch native code. Classic and ES module scripts, DOM shim with `getElementById`, `querySelector(All)`, `textContent`, `innerHTML`, `style.setProperty`, `addEventListener`, reflected attributes, timers, observers; page modules as large as Bootstrap's Pagefind search run to completion |
 | Events | Capture → target → bubble propagation with `target`/`currentTarget`/`preventDefault`/`stopImmediatePropagation`; listeners keyed by node handle rather than wrapper identity; `box_at()` hit testing so `--click`/`--hover` land on the element the render actually put there; `:hover`/`:focus` follow the synthetic pointer and its ancestors; `alert`/`confirm`/`prompt` answer to `--dialogs`, `<dialog>` paints `::backdrop`, form controls render as widgets (checkbox/radio/range/colour/select/progress/meter) |
 | Frameworks | React 18 (UMD) mounts, re-renders on a dispatched click and runs its scheduler: node wrappers are cached per handle, DOM constructors exist with `Symbol.hasInstance`, `ownerDocument` is real. Document-level delegation — what React's root container and Bootstrap's widgets use — dispatches correctly |
@@ -66,9 +66,9 @@ ran, updated state, and the list grew by the item it appended:
 | Selection | Drag selection over glyphs: two points are hit-tested to a character (measured prefix by prefix), the range is highlighted, `getSelection().toString()` returns exactly what is highlighted, and the live viewer turns a drag into a selection. `--select x1,y1,x2,y2` on the CLI |
 | Network | libcurl fetch, redirect handling, `file://` inputs, `srcset` selection |
 
-Not implemented yet: no scroll model — `overflow: scroll/auto` clips instead of
-scrolling and `position: sticky` behaves like `relative`, with `--scroll` shifting
-painted content only; `<iframe srcdoc|src>` documents render but their scripts do
+Not implemented yet: wheel scrolling is host-driven (the CLI sets the document
+offset with `--scroll`, the live view repaints from it), so a scroll port has no
+momentum/rubber-band of its own; `<iframe srcdoc|src>` documents render but their scripts do
 not run, so third-party ad slots stay empty; CSS keyframes/transitions are sampled
 at `--anim-time` (the clock advances, but the cascade only re-runs when the DOM
 changes, so a pure-CSS animation does not walk frame by frame yet);
@@ -141,6 +141,36 @@ incrementally, and every computed style, custom property and pseudo style must
 match. Renders are also byte-identical on `samples/mutation.html`, the Bootstrap 6
 docs markup, python.org and Wikipedia — set `NW_NO_SUBTREE_CASCADE=1` to force the
 full path and diff the PNGs.
+
+### Where the script phase goes
+
+Per-stage timing hides the biggest term: work the *page's* scripts trigger lands
+inside the js phase. `NW_DEBUG_TIME=1` prints a `js-detail` line that separates
+it, plus `timers-pass N` and a `reflow-layout` split. Wikipedia Main_Page at
+1280x900, module blocklist on:
+
+```
+js-detail: boot 272 | eval 2262 (reflow 1336 in 1) | timers 2717 |
+           raf 397 | ready 9 | network 1254 | other -946 = 5966
+```
+
+- **eval** is QuickJS-in-wasm time for every `<script>`/`load.php` payload;
+  **timers/raf** are the host's pump of `setTimeout`/`requestAnimationFrame`;
+  **network** overlaps timers (a module fetch happens inside the pump), which is
+  why `other` can come out negative.
+- **`reflow`** is cascade + full layout spent inside a script that read geometry
+  after mutating the DOM. One such read cost 1.34 s here — the first layout pays
+  every cold image and font. Prefetching images before scripts (behind
+  `NW_PREFETCH_EARLY`, off by default) overlapped them with the JS phase but
+  starved a 1-core host: js 6.0 s → 5.5–7.2 s.
+- **The blocklist is not where the remaining bytes are.** The 790 KB
+  `modules=ext.centralNotice…` request is one bundle of ~40 module groups;
+  `ext.centralNotice` alone is 68 KB of it. With it blocked the surviving 700 KB
+  is jquery / `mediawiki.*` / `skins.vector.*` and still evaluates for 1.7 s.
+  Bytecode caching is what would shorten that, and only for repeat loads.
+- **Off-screen culling** uses the subtree extent, not the box rect (`body` is
+  900 px tall, the article 5,504 px). A scrolled paint is pixel-identical to an
+  unculled one and still costs 122 ms against 306 ms.
 
 ## Rasteriser backends
 
