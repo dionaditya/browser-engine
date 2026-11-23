@@ -1403,10 +1403,44 @@ bool apply_clip_path(cairo_t* cr, const Box* box) {
     return true;
 }
 
+static long g_paint_seen = 0;   // boxes visited in this pass (paint order)
+
 void paint_box(cairo_t* cr, const Box* box, bool cull) {
-    // `visibility:hidden` keeps the box in flow but paints nothing.
-    if (box->style.visibility == "hidden") return;
     if (!box) return;
+    // NW_PAINT_LIMIT=N stops the walk after N boxes: the cheapest way to bisect
+    // "what painted over this content" without a compositor.
+    ++g_paint_seen;
+    if (const char* lim_s = std::getenv("NW_PAINT_LIMIT")) {
+        const long lim = std::atol(lim_s);
+        if (lim > 0 && g_paint_seen > lim) return;
+    }
+    // Walk trace: which boxes the painter actually visits, in paint order. A
+    // subtree that is in the box tree and hit-tested but paints nothing shows up
+    // here as "never visited" or "visited with no textboxes".
+    if (const char* ymax = std::getenv("NW_DEBUG_PAINT_Y")) {
+        const double lim = std::atof(ymax);
+        if (box->y < lim)
+            std::fprintf(stderr, "PB #%ld y=%.0f h=%.0f w=%.0f %s.%s texts=%zu kids=%zu vis=%s",
+                         g_paint_seen,
+                         box->y, box->height, box->width,
+                         box->node ? box->node->tag.c_str() : "anon",
+                         box->node ? box->node->get_attr("class").substr(0, 30).c_str() : "-",
+                         box->textboxes.size(), box->children.size(),
+                         box->style.visibility.c_str());
+            for (size_t i = 0; i < box->textboxes.size() && i < 2; ++i)
+                std::fprintf(stderr, " [tb x=%.0f y=%.0f adv=%.0f '%s']",
+                             box->textboxes[i].x, box->textboxes[i].y, box->textboxes[i].advance,
+                             box->textboxes[i].text.substr(0, 18).c_str());
+            std::fprintf(stderr, "\n");
+    }
+    auto why_ret = [box](const char* why) {
+        if (std::getenv("NW_DEBUG_PAINT_RET") && !box->textboxes.empty())
+            std::fprintf(stderr, "RET %s y=%.0f h=%.0f %s.%s\n", why, box->y, box->height,
+                         box->node ? box->node->tag.c_str() : "anon",
+                         box->node ? box->node->get_attr("class").substr(0, 24).c_str() : "-");
+    };
+    // `visibility:hidden` keeps the box in flow but paints nothing.
+    if (box->style.visibility == "hidden") { why_ret("visibility"); return; }
 
     // `opacity` composites the whole element as one group, so overlapping
     // children never double-darken. 1 is the overwhelmingly common case, so it
@@ -1418,7 +1452,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     // opacity:0 paints nothing. Without this the element still built a group
     // (a full-frame surface when no clip was active) and composited it — four
     // hidden checkboxes on the Wikipedia Cairo article cost 1.8s.
-    if (opacity <= 0.001) return;
+    if (opacity <= 0.001) { why_ret("opacity0"); return; }
     const bool grouped = opacity < 0.999;
     cairo_save(cr);
     if (grouped) nw_push_group_rect(cr, box->x, box->y, box->width, box->height);
@@ -1450,6 +1484,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         float top = box->y, bottom = box->y + box->height;
         subtree_extent(box, top, bottom);
         if (top > g_band_bottom || bottom < g_band_top) {
+            why_ret("cull");
             if (std::getenv("NW_DEBUG_CULL"))
                 std::fprintf(stderr, "cull y=%.0f h=%.0f extent=[%.0f,%.0f] band=[%.0f,%.0f] tag=%s cls=%s kids=%d ovf=%s\n",
                              box->y, box->height, top, bottom, g_band_top, g_band_bottom,
@@ -1889,6 +1924,10 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         StageTimer _t(&g_pstats.svg);
         paint_svg(cr, box);
     }
+    if (std::getenv("NW_DEBUG_PAINT_RET"))
+        for (const TextBox& tb0 : box->textboxes)
+            if (tb0.x > 400) std::fprintf(stderr, "DRAW y=%.0f x=%.0f adv=%.0f '%s'\n", tb0.y, tb0.x,
+                                          tb0.advance, tb0.text.substr(0, 20).c_str());
     for (const TextBox& tb : box->textboxes) {
         StageTimer _t(&g_pstats.text);
         ++g_pstats.textruns;
