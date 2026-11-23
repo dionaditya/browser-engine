@@ -126,6 +126,8 @@ int main(int argc, char** argv) {
             dump_hidden = true;
         } else if (a == "--no-js") {
             setenv("NW_NO_JS", "1", 1);
+        } else if (a == "--dump-dom") {
+            setenv("NW_DUMP_DOM", "1", 1);
         } else if (a == "--dump-style-hash") {
             dump_style_hash = true;
         } else if ((a == "-w" || a == "--width") && i + 1 < argc) {
@@ -426,6 +428,20 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(h), n->tag.c_str(),
                         n->get_attr("class").c_str());
         }
+    }
+
+    if (std::getenv("NW_DUMP_DOM")) {
+        std::function<void(const Node*, int)> dump = [&](const Node* n, int depth) {
+            if (n->type == NodeType::Element) {
+                const auto it = n->computed_style.find("display");
+                const std::string disp = it == n->computed_style.end() ? "-" : it->second;
+                std::printf("DOM %*s%s.%s display=%s\n", depth * 2, "", n->tag.c_str(),
+                            n->get_attr("class").c_str(), disp.c_str());
+                ++depth;
+            }
+            for (const auto& c : n->children) dump(c.get(), depth);
+        };
+        dump(doc.get(), 0);
     }
 
     // ---- page time ----------------------------------------------------------
