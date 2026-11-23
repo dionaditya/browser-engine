@@ -356,6 +356,40 @@ int32_t nat_query_at(wasm_exec_env_t, char* sel, int32_t index) {
     return intern(all[static_cast<size_t>(index)]);
 }
 
+// Scoped queries. query_all() already takes a root, but the shim used to call
+// the document-wide natives for element.querySelector too, so
+// `#vector-appearance.querySelectorAll('div')` returned every div on the page.
+// Vector's clientPreferences resolves its containers with element-scoped
+// selectors, found nothing consistent and built no controls.
+int32_t nat_query_count_within(wasm_exec_env_t, int32_t h, char* sel) {
+    Node* root = h ? node_for(h) : (g_host ? g_host->doc : nullptr);
+    if (!root || !sel) return 0;
+    return static_cast<int32_t>(query_all(root, sel).size());
+}
+
+int32_t nat_query_at_within(wasm_exec_env_t, int32_t h, char* sel, int32_t index) {
+    Node* root = h ? node_for(h) : (g_host ? g_host->doc : nullptr);
+    if (!root || !sel || index < 0) return 0;
+    const std::vector<Node*> all = query_all(root, sel);
+    if (static_cast<size_t>(index) >= all.size()) return 0;
+    return intern(all[static_cast<size_t>(index)]);
+}
+
+// Element.matches(): the node itself against a complex selector. Testing via
+// the parent's descendant list keeps one matcher for both paths.
+int32_t nat_matches(wasm_exec_env_t, int32_t h, char* sel) {
+    Node* n = node_for(h);
+    if (!n || !sel) return 0;
+    if (!n->parent) {
+        const std::vector<Node*> all = query_all(n, sel);
+        for (Node* m : all) if (m == n) return 1;
+        return 0;
+    }
+    const std::vector<Node*> all = query_all(n->parent, sel);
+    for (Node* m : all) if (m == n) return 1;
+    return 0;
+}
+
 int32_t nat_tag(wasm_exec_env_t, int32_t h, char* buf, int32_t max) {
     Node* n = node_for(h);
     if (!n) return copy_out("#document", buf, max);
@@ -788,6 +822,9 @@ NativeSymbol kSymbols[] = {
     {"nw_fetch", reinterpret_cast<void*>(nat_fetch), "($*~)i", nullptr},
     {"nw_query_count", reinterpret_cast<void*>(nat_query_count), "($)i", nullptr},
     {"nw_query_at", reinterpret_cast<void*>(nat_query_at), "($i)i", nullptr},
+    {"nw_qcount_within", reinterpret_cast<void*>(nat_query_count_within), "(i$)i", nullptr},
+    {"nw_qat_within", reinterpret_cast<void*>(nat_query_at_within), "(i$i)i", nullptr},
+    {"nw_matches", reinterpret_cast<void*>(nat_matches), "(i$)i", nullptr},
     {"nw_tag", reinterpret_cast<void*>(nat_tag), "(i*~)i", nullptr},
     {"nw_parent", reinterpret_cast<void*>(nat_parent), "(i)i", nullptr},
     {"nw_child_count", reinterpret_cast<void*>(nat_child_count), "(i)i", nullptr},
@@ -1064,6 +1101,21 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         // instead of letting every script fail with a confusing later error.
         std::fprintf(stderr, "nordwind: DOM shim failed: %s\n", err.c_str());
         report.first_error = "DOM shim: " + err;
+    }
+
+    // NW_PRE_JS_URL evaluates a probe *before* the page's own scripts, so it can
+    // wrap APIs (mw.util.addPortlet, mw.message) before a skin module calls them.
+    // NW_EXTRA_JS_URL runs after the load drain and can only read state.
+    if (const char* pre = std::getenv("NW_PRE_JS_URL")) {
+        std::string body;
+        std::string fetch_err;
+        if (fetch_url(pre, body, fetch_err)) {
+            if (std::getenv("NW_DEBUG_PHASE")) std::fprintf(stderr, "pre-js %s (%zu bytes)\n", pre, body.size());
+            eval_classic(body, pre);
+        } else {
+            std::fprintf(stderr, "NW_PRE_JS_URL fetch failed: %s\n", fetch_err.c_str());
+        }
+        drain_pending_scripts(host, report);
     }
 
     std::vector<Node*> initial = scripts;

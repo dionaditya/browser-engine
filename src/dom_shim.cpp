@@ -1001,20 +1001,19 @@ const char* const kDomShim = R"NW_SHIM((function () {
       while (n) { if (n.__h === this.__h) return true; n = n.parentElement; }
       return false;
     },
-    querySelector: function (sel) { return makeElement(__nw_qat(String(sel), 0)); },
+    // Element-scoped: the query runs inside this node's subtree, not the whole
+    // document. Vector's clientPreferences resolves its containers this way and
+    // built no controls while these were document-wide (220 divs instead of 2).
+    querySelector: function (sel) { return makeElement(__nw_qat_within(this.__h, String(sel), 0)); },
     querySelectorAll: function (sel) {
-      var s = String(sel), n = __nw_qcount(s), out = [];
-      for (var i = 0; i < n; i++) { var e = makeElement(__nw_qat(s, i)); if (e) out.push(e); }
+      var s = String(sel), n = __nw_qcount_within(this.__h, s), out = [];
+      for (var i = 0; i < n; i++) { var e = makeElement(__nw_qat_within(this.__h, s, i)); if (e) out.push(e); }
       out.item = function (i) { return this[i] || null; };
       return out;
     },
     getElementsByClassName: function (c) { return this.querySelectorAll('.' + String(c).trim().split(/\s+/).join('.')); },
     getElementsByTagName: function (t) { return this.querySelectorAll(String(t)); },
-    matches: function (sel) {
-      var s = String(sel), n = __nw_qcount(s);
-      for (var i = 0; i < n; i++) if (__nw_qat(s, i) === this.__h) return true;
-      return false;
-    },
+    matches: function (sel) { return !!__nw_matches(this.__h, String(sel)); },
     webkitMatchesSelector: function (s) { return this.matches(s); },
     closest: function (sel) {
       var n = this;

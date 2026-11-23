@@ -1072,6 +1072,19 @@ void collapse_through(Box* box) {
     for (Box* c : box->children) collapse_through(c);
     if (box->kind != BoxKind::Block) return;
 
+    // A box that establishes its own formatting context does not collapse
+    // margins with its children (CSS 2.1 §8.3.1): grid and flex containers, a
+    // non-visible overflow, a float or out-of-flow positioning. Collapsing
+    // through a grid container lifted Vector's first grid item's 24px margin out
+    // into `.mw-page-container-inner`, which pushed the whole page 24px down and
+    // every text band out of alignment.
+    const std::string& disp = box->style.display;
+    const std::string& pos = box->style.position;
+    const std::string& ovf = box->style.overflow;
+    if (disp.find("grid") != std::string::npos || disp.find("flex") != std::string::npos ||
+        (!ovf.empty() && ovf != "visible") || pos == "absolute" || pos == "fixed")
+        return;
+
     if (box->padding_top == 0 && box->border_width == 0) {
         float merged = box->margin_top;
         Box* first = nullptr;
@@ -1318,7 +1331,7 @@ float layout_grid(Box* box, float x, float y, float width) {
     }
 
     // Items, their spans, and the widest content in each auto track.
-    struct Item { Box* b; int col; int span; int row; };
+    struct Item { Box* b; int col; int span; int row; int row_span = 1; };
     std::vector<Item> items;
     std::vector<float> auto_w(static_cast<size_t>(ncols), 0.0f);
     int col_cursor = 0, row_cursor = 0;
@@ -1326,6 +1339,7 @@ float layout_grid(Box* box, float x, float y, float width) {
         if (is_abs_pos(c)) continue;
         int span = std::min(ncols, grid_span(c->style.grid_column, ncols));
         int col = col_cursor, row = row_cursor;
+        int row_span = 1;
         bool placed = false;
         const std::string& name = c->style.grid_area;
         if (!name.empty() && name != "auto" && !area_cells.empty()) {
@@ -1337,9 +1351,27 @@ float layout_grid(Box* box, float x, float y, float width) {
                     while (k + sp < ncols && k + sp < static_cast<int>(area_cells[r].size()) &&
                            area_cells[r][static_cast<size_t>(k + sp)] == name)
                         ++sp;
+                    // An area is a rectangle: the same columns can be named in
+                    // consecutive rows, and the item spans all of them. Vector
+                    // 2022's mw-body names `columnEnd` in both the toolbar and
+                    // the content row; without the row span the sidebar was
+                    // squeezed into one min-content row, which pushed the
+                    // toolbar 112px down the page.
+                    int rs = 1;
+                    bool grew = true;
+                    while (grew && r + rs < area_cells.size()) {
+                        grew = false;
+                        const std::vector<std::string>& next = area_cells[r + rs];
+                        if (static_cast<int>(next.size()) < k + sp) break;
+                        bool all = true;
+                        for (int q = 0; q < sp; ++q)
+                            if (next[static_cast<size_t>(k + q)] != name) { all = false; break; }
+                        if (all) { ++rs; grew = true; }
+                    }
                     col = k;
                     row = static_cast<int>(r);
                     span = sp;
+                    row_span = rs;
                     placed = true;
                     break;
                 }
@@ -1353,7 +1385,7 @@ float layout_grid(Box* box, float x, float y, float width) {
             col = col_cursor;
             row = row_cursor;
         }
-        items.push_back({c, col, span, row});
+        items.push_back({c, col, span, row, row_span});
         if (span == 1 && tracks[static_cast<size_t>(col)].auto_size)
             auto_w[static_cast<size_t>(col)] =
                 std::max(auto_w[static_cast<size_t>(col)],
@@ -1386,7 +1418,7 @@ float layout_grid(Box* box, float x, float y, float width) {
 
     // Row heights come from a measuring pass at each item's track width.
     int rows = 0;
-    for (const Item& it : items) rows = std::max(rows, it.row + 1);
+    for (const Item& it : items) rows = std::max(rows, it.row + it.row_span);
     std::vector<float> row_h(static_cast<size_t>(rows), 0.0f);
     float cursor_y = y + box->padding_top + box->border_width;
     for (const Item& it : items) {
@@ -1396,8 +1428,14 @@ float layout_grid(Box* box, float x, float y, float width) {
         span_w = std::max(0.0f, span_w - col_gap);
         layout_block(it.b, content_x, cursor_y,
                      std::max(0.0f, span_w - it.b->margin_left - it.b->margin_right));
-        float& rh = row_h[static_cast<size_t>(it.row)];
-        rh = std::max(rh, it.b->height + it.b->margin_top + it.b->margin_bottom);
+        // A spanning item does not grow any single row: its box is laid out over
+        // the whole span (the rows it crosses are sized by their own content, and
+        // the spanning item may overflow them, which is what a browser does when
+        // the span's fixed rows are smaller than the item).
+        if (it.row_span <= 1) {
+            float& rh = row_h[static_cast<size_t>(it.row)];
+            rh = std::max(rh, it.b->height + it.b->margin_top + it.b->margin_bottom);
+        }
     }
 
     // Placement pass: position each item inside its cell.
@@ -1434,6 +1472,19 @@ float layout_grid(Box* box, float x, float y, float width) {
         else if (ac == "end" || ac == "flex-end") start_y += slack;
     }
 
+    if (const char* dbg = std::getenv("NW_DEBUG_GRID_ROWS")) {
+        const std::string cls = box->node ? box->node->get_attr("class") : std::string();
+        if (cls.find(dbg) != std::string::npos) {
+            std::fprintf(stderr, "grid .%s y=%.2f start_y=%.2f pad_t=%.2f rg=%.2f rows=%d", cls.substr(0, 40).c_str(), y, start_y,
+                         box->padding_top, row_gap, rows);
+            for (int r = 0; r < rows; ++r)
+                std::fprintf(stderr, " [%d h=%.2f]", r, row_h[static_cast<size_t>(r)]);
+            for (const Item& it : items)
+                std::fprintf(stderr, " {item row=%d span=%d rows_span=%d h=%.1f mt=%.1f mb=%.1f}", it.row, it.span,
+                             it.row_span, it.b->height, it.b->margin_top, it.b->margin_bottom);
+            std::fprintf(stderr, "\n");
+        }
+    }
     std::vector<float> row_y(static_cast<size_t>(rows), 0.0f);
     float acc = start_y;
     for (int r = 0; r < rows; ++r) {
@@ -2199,6 +2250,14 @@ void layout_block(Box* box, float x, float y, float width, bool width_final) {
             // the parent already contributed instead of stacking on top of it.
             if (first_child && box->padding_top == 0 && box->border_width == 0) {
                 inset = std::max(0.0f, child->margin_top - box->margin_top);
+            }
+            if (const char* dbg = std::getenv("NW_DEBUG_PLACE")) {
+                const std::string pcls = box->node ? box->node->get_attr("class") : std::string();
+                const std::string ccls = child->node ? child->node->get_attr("class") : std::string();
+                if (pcls.find(dbg) != std::string::npos)
+                    std::fprintf(stderr, "place .%s > .%s cy=%.2f mt=%.2f mb=%.2f inset=%.2f\n",
+                                 pcls.substr(0, 32).c_str(), ccls.substr(0, 32).c_str(), cy,
+                                 child->margin_top, child->margin_bottom, inset);
             }
             cy += inset;
             first_child = false;
