@@ -9,6 +9,7 @@
 #include "text.h"
 
 #include "image.h"
+#include "js.h"          // focused_node(): the caret belongs to the keyboard target
 #include "svg_image.h"
 
 #include <cairo.h>
@@ -1786,10 +1787,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
                     text = box->node->get_attr("placeholder");
                     placeholder = !text.empty();
                 }
-                if (!text.empty()) {
-                    // Password fields show bullets; this font's bullet is plain
-                    // '*' — one honest approximation instead of a mangled glyph.
-                    if (type == "password") text.assign(text.size(), '*');
+                {
                     const float pl = static_cast<float>(css_px(box->style.padding_left, 0));
                     const float pt = static_cast<float>(css_px(box->style.padding_top, 0));
                     const float fs = static_cast<float>(css_px(box->style.font_size, 16.0f));
@@ -1798,11 +1796,16 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
                                          ? fs * 1.2f
                                          : static_cast<float>(css_px(lhv, fs * 1.2f));
                     const std::string& fw = box->style.font_weight;
+                    const bool bold = fw == "bold" || std::atoi(fw.c_str()) >= 600;
+                    float text_end = bx + pl + 1;
+                    // Password fields show bullets; this font's bullet is plain
+                    // '*' — one honest approximation instead of a mangled glyph.
+                    if (type == "password") text.assign(text.size(), '*');
                     TextBox tb;
                     tb.text = text;
                     tb.font_size = fs;
                     tb.line_height = lh;
-                    tb.bold = fw == "bold" || std::atoi(fw.c_str()) >= 600;
+                    tb.bold = bold;
                     tb.family = box->style.font_family;
                     tb.color = placeholder ? "#808080" : box->style.color;
                     tb.x = bx + pl + 1;
@@ -1810,7 +1813,30 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
                     if (tb.y < by) tb.y = by;
                     tb.advance = measure_text_width_family(text, fs, tb.bold, tb.family);
                     tb.max_x = tb.x + tb.advance;
-                    draw_text(cr, tb);
+                    if (!text.empty()) draw_text(cr, tb);
+                    text_end = tb.x + tb.advance;
+                    // Caret: the focused field shows where typing lands. Steady,
+                    // not blinking — a repaint timer per focused field would cost
+                    // a full frame every 500 ms for a 1 px line.
+                    if (box->node == focused_node()) {
+                        const bool placeholder_only = placeholder;
+                        const float cx = std::floor(placeholder_only ? bx + pl + 1 : text_end + 0.5f) + 0.5f;
+                        const float cy = by + pt + (bh - pt * 2 - lh) / 2 < by
+                                             ? by
+                                             : by + pt + (bh - pt * 2 - lh) / 2;
+                        cairo_save(cr);
+                        const std::string& col = box->style.color;
+                        cairo_set_source_rgb(cr, 0.07, 0.07, 0.07);
+                        if (!col.empty()) {
+                            const Rgb c = resolve_color(col, box);
+                            if (c.ok && c.a > 0) set_source_color(cr, c);
+                        }
+                        cairo_set_line_width(cr, 1.0);
+                        cairo_move_to(cr, cx, cy + 1);
+                        cairo_line_to(cr, cx, cy + lh - 1);
+                        cairo_stroke(cr);
+                        cairo_restore(cr);
+                    }
                 }
             }
         } else if (tag == "progress" || tag == "meter") {

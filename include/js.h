@@ -36,6 +36,9 @@ extern long long g_reflow_count;
 // document.scrollingElement.scrollHeight when `html{height:100%}` pins the root
 // box to the viewport.
 void note_page_height(float h);
+// The focused element as the page's own focus state sees it (nullptr = none).
+// Paint uses it for the caret; it is published by the shim on every focus change.
+Node* focused_node();
 void mark_layout_dirty();
 // True when a script mutated the DOM since the last layout pass.
 bool layout_dirty();
@@ -80,6 +83,13 @@ bool js_key(const std::string& key, const std::string& code, int mods);
 bool js_type_text(const std::string& text);
 // Focus the first element matching a CSS selector (`--focus "#q"`).
 bool js_focus_selector(const std::string& selector);
+// Console output and error lines collected while the engine was alive. Only
+// meaningful before js_shutdown; used by NW_JS_DEBUG to see what a page logged
+// (a panel that stays empty is usually a caught error, not silence).
+std::string js_logs();
+// Runs page JS and returns the log lines it produced (`--eval`). Used to probe
+// live page state from the CLI instead of guessing at it.
+std::string js_eval(const std::string& code);
 void js_shutdown();
 
 // Runs a standalone JS file inside the same wasm engine (`--run-js`).

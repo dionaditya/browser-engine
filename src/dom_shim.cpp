@@ -288,6 +288,9 @@ const char* const kDomShim = R"NW_SHIM((function () {
     if (next === focusedH) return;
     var prev = focusedH ? makeElement(focusedH) : null;
     focusedH = next;
+    // Publish it for the painter: the caret belongs to whatever this function
+    // made the keyboard target.
+    try { if (typeof __nw_focus_mark === 'function') __nw_focus_mark(next); } catch (e) {}
     if (prev && prev.dispatchEvent) fire(prev, 'blur', { bubbles: false, cancelable: false });
     if (next) {
       // focusin bubbles (that is how delegated listeners see it), focus does not.

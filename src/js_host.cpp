@@ -77,6 +77,13 @@ std::vector<Node*> g_dirty_nodes;
 // Page extent published by the last layout pass (see layout.h content_height).
 float g_doc_content_h = 0;
 
+// The element the page considers focused. The shim owns focus (it is the one that
+// routes keys), and paint needs the same answer to draw a caret; publishing it
+// here keeps the two from disagreeing. Deliberately *not* an attribute on the
+// node: an attribute write marks the subtree dirty and a focus change would cost
+// a re-cascade.
+Node* g_focus_node = nullptr;
+
 // Script-phase attribution (printed by run_scripts under NW_DEBUG_TIME). The
 // phase total on Main_Page was 6.9 s while evals summed to 2.1 s and network to
 // 2.7 s; the missing seconds are here, not in QuickJS.
@@ -922,6 +929,11 @@ int32_t nat_viewport(wasm_exec_env_t, int32_t which) {
 // Host-level diagnostics from page JS: prints immediately to stderr so an
 // initialisation failure is visible even when the page never paints. This is the
 // Phase 0 channel; console.log stays in host.logs.
+int32_t nat_focus_mark(wasm_exec_env_t, int32_t h) {
+    g_focus_node = node_for(h);
+    return 0;
+}
+
 int32_t nat_diag(wasm_exec_env_t, char* msg) {
     if (msg) std::fprintf(stderr, "[js] %s\n", msg);
     return 0;
@@ -1086,6 +1098,7 @@ int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module, int32_t ha
 // length (so WAMR bounds-checks the write), 'i' = i32.
 NativeSymbol kSymbols[] = {
     {"nw_log", reinterpret_cast<void*>(nat_log), "($)", nullptr},
+    {"nw_focus_mark", reinterpret_cast<void*>(nat_focus_mark), "(i)i", nullptr},
     {"nw_base_url", reinterpret_cast<void*>(nat_base_url), "(*~)i", nullptr},
     {"nw_fetch", reinterpret_cast<void*>(nat_fetch), "($*~)i", nullptr},
     {"nw_query_count", reinterpret_cast<void*>(nat_query_count), "($)i", nullptr},
@@ -1762,6 +1775,24 @@ bool js_type_text(const std::string& text) {
     return eval_guest_ok("__nw_type(" + js_literal(text) + ")", "<type>");
 }
 
+// Runs arbitrary page JS and returns whatever it logs, so a probe can read a
+// value back out of the sandbox (`--eval "location.href"`). The result goes
+// through console.log because the guest has no string channel to the host; the
+// wrapper turns an exception into a logged string too, which is otherwise
+// invisible when the error branch only appends to host.logs.
+std::string js_eval(const std::string& code) {
+    if (!js_available()) return "<no js engine>";
+    const size_t before = g_host->logs.size();
+    // `code` is an *expression*: a bare statement is a function body and would
+    // always read back undefined, which looks like "the page has no such value".
+    const std::string wrapped =
+        "__nw_log('EVAL ' + (function(){try{var __r=(" + code +
+        ");return (__r&&typeof __r==='object')?JSON.stringify(__r):String(__r);}"
+        "catch(e){return 'THREW '+e;}})())";
+    eval_guest_ok(wrapped, "<eval>");
+    return g_host->logs.substr(before);
+}
+
 bool js_focus_selector(const std::string& selector) {
     return eval_guest_ok("__nw_focus(__nw_qat(" + js_literal(selector) + ", 0))", "<focus>");
 }
@@ -1815,6 +1846,10 @@ bool js_click(Node* target, float x, float y) {
     drain_input_tasks();
     return true;
 }
+
+Node* focused_node() { return g_focus_node; }
+
+std::string js_logs() { return g_host ? g_host->logs : std::string(); }
 
 void js_shutdown() {
     g_live_inst.reset();
