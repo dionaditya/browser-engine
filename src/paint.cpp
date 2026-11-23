@@ -544,12 +544,22 @@ static cairo_surface_t* image_surface(const std::string& url, const Image** out)
                                               img->width, img->height, img->width * 4);
 }
 
+// True for a URL that names SVG even though it does not end in `.svg`: inline
+// data URLs (`data:image/svg+xml;utf8,<svg…>`, `;base64,…`) and icon endpoints
+// like `load.php?…&format=original`. Vector's header icons ship the second kind
+// and Codex's search glyph the first; testing only the suffix sent both to
+// stb_image, which cannot decode SVG, so they painted nothing at all.
+bool is_svg_url(const std::string& raw) {
+    std::string u = lowered(raw);
+    const size_t q = u.find_first_of("?#");
+    if (q != std::string::npos) u.resize(q);
+    if (u.size() > 4 && u.compare(u.size() - 4, 4, ".svg") == 0) return true;
+    return u.rfind("data:image/svg+xml", 0) == 0;
+}
+
 void paint_image(cairo_t* cr, const Box* box) {
     {
-        std::string path = lowered(box->image_url);
-        const size_t q = path.find_first_of("?#");
-        if (q != std::string::npos) path.resize(q);
-        if (path.size() > 4 && path.compare(path.size() - 4, 4, ".svg") == 0) {
+        if (is_svg_url(box->image_url)) {
             std::string bytes;
             if (load_asset_bytes(box->image_url, bytes) && paint_svg_image(cr, box, bytes)) return;
         }
@@ -632,6 +642,28 @@ const std::vector<const Box*>* g_top_layer_skip = nullptr;
 float g_band_top = 0, g_band_bottom = 1e9f;
 bool g_band_valid = false;
 
+// Subtree paint extent, cached per pass: a box's own rect says nothing about
+// where its descendants paint (body is 900 px tall, its article is 5,504 px).
+static std::unordered_map<const Box*, std::pair<float, float>> g_extent_cache;
+static void subtree_extent(const Box* b, float& top, float& bottom) {
+    const auto it = g_extent_cache.find(b);
+    if (it != g_extent_cache.end()) {
+        top = it->second.first;
+        bottom = it->second.second;
+        return;
+    }
+    float t = b->y, bo = b->y + b->height;
+    for (const Box* c : b->children) {
+        float ct = 0, cb = 0;
+        subtree_extent(c, ct, cb);
+        t = std::min(t, ct);
+        bo = std::max(bo, cb);
+    }
+    g_extent_cache[b] = {t, bo};
+    top = t;
+    bottom = bo;
+}
+
 // `backdrop-filter: blur()` (Carbon's ad card blurs the photo behind its text).
 // Works in place on the ARGB32 image surface; premultiplied samples average
 // correctly, so a straight channel mean is the right filter here.
@@ -693,10 +725,7 @@ void paint_background_image(cairo_t* cr, const Box* box, const std::string& laye
     while (!url.empty() && (url.front() == ' ' || url.front() == '"' || url.front() == '\'')) url.erase(url.begin());
     while (!url.empty() && (url.back() == ' ' || url.back() == '"' || url.back() == '\'')) url.pop_back();
     {
-        std::string probe = lowered(url);
-        const size_t q = probe.find_first_of("?#");
-        if (q != std::string::npos) probe.resize(q);
-        if (probe.size() > 4 && probe.compare(probe.size() - 4, 4, ".svg") == 0) {
+        if (is_svg_url(url)) {
             if (paint_svg_url(cr, url, box->x, box->y, box->width, box->height, "")) return;
         }
     }
@@ -1409,21 +1438,20 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
             if (t == box) return;
     }
 
-    // Off-screen subtree: nothing it paints can land on the surface. Shadows and
-    // transforms can reach outside the box, so the band carries a margin.
+    // Off-screen subtree: nothing it paints can land on the surface. A box's own
+    // rect is *not* its paint extent — `body` is 900 px tall while the article
+    // runs to 5,504 px, and Vector wraps the content in zero-height/zero-width
+    // boxes — so the extent is the union of the subtree's boxes. Computing it
+    // costs one traversal and only happens for boxes the own-rect test already
+    // wants to skip; results are cached for the rest of the pass.
     if (cull && g_band_valid && box->height >= 0 &&
         (box->y > g_band_bottom || box->y + box->height < g_band_top)) {
-        // Only skip when the subtree cannot paint outside this box: its own
-        // children are clipped in (overflow != visible) or there are none. A
-        // zero-height wrapper with visible overflow (Vector's .vector-body,
-        // .mw-body wrappers) paints its whole content outside its own rect, so
-        // culling it dropped the article: scrolling one screen blanked the page.
-        const std::string& ovf = box->style.overflow;
-        const bool clips = (!ovf.empty() && ovf != "visible") || box->scroll_port || box->frame;
-        if (box->children.empty() || clips) {
+        float top = box->y, bottom = box->y + box->height;
+        subtree_extent(box, top, bottom);
+        if (top > g_band_bottom || bottom < g_band_top) {
             if (std::getenv("NW_DEBUG_CULL"))
-                std::fprintf(stderr, "cull y=%.0f h=%.0f band=[%.0f,%.0f] tag=%s cls=%s kids=%d ovf=%s\n",
-                             box->y, box->height, g_band_top, g_band_bottom,
+                std::fprintf(stderr, "cull y=%.0f h=%.0f extent=[%.0f,%.0f] band=[%.0f,%.0f] tag=%s cls=%s kids=%d ovf=%s\n",
+                             box->y, box->height, top, bottom, g_band_top, g_band_bottom,
                              box->node ? box->node->tag.c_str() : "anon",
                              box->node ? box->node->get_attr("class").substr(0, 40).c_str() : "-",
                              (int)box->children.size(), box->style.overflow.c_str());
@@ -1558,14 +1586,46 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
             cairo_close_path(cr);
             cairo_fill(cr);
         };
-        if (bt > 0) side(box->style.border_top_color, box->style.border_style,
-                         {{x, y}, {x + w, y}, {x + w - br, y + bt}, {x + bl, y + bt}});
-        if (br > 0) side(box->style.border_right_color, box->style.border_style,
-                         {{x + w, y}, {x + w, y + h}, {x + w - br, y + h - bb}, {x + w - br, y + bt}});
-        if (bb > 0) side(box->style.border_bottom_color, box->style.border_style,
-                         {{x, y + h}, {x + bl, y + h - bb}, {x + w - br, y + h - bb}, {x + w, y + h}});
-        if (bl > 0) side(box->style.border_left_color, box->style.border_style,
-                         {{x, y}, {x + bl, y + bt}, {x + bl, y + h - bb}, {x, y + h}});
+        if (bt > 0 && bt == br && bt == bb && bt == bl) {
+            // Uniform border with a radius: an even-odd ring between the outer
+            // and inner rounded rects. The trapezoid path below draws square
+            // corners, which is what made every Codex radio and pill a plain box
+            // (`.cdx-radio__icon` is border 1px + border-radius 50%).
+            const double r = corner_radius(box);
+            const Rgb c = resolve_color(box->style.border_top_color, box);
+            const bool same = box->style.border_top_color == box->style.border_right_color &&
+                              box->style.border_top_color == box->style.border_bottom_color &&
+                              box->style.border_top_color == box->style.border_left_color;
+            if (r > 0.5 && same && c.ok && c.a > 0 && box->style.border_style != "none" &&
+                box->style.border_style != "hidden") {
+                set_source_color(cr, c);
+                cairo_new_path(cr);
+                rounded_rect(cr, x, y, w, h, r);
+                const double iw = std::max(0.0, w - 2 * bt), ih = std::max(0.0, h - 2 * bt);
+                if (iw > 0 && ih > 0) rounded_rect(cr, x + bt, y + bt, iw, ih, std::max(0.0, r - bt));
+                cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+                cairo_fill(cr);
+                cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+            } else {
+                if (bt > 0) side(box->style.border_top_color, box->style.border_style,
+                                 {{x, y}, {x + w, y}, {x + w - br, y + bt}, {x + bl, y + bt}});
+                if (br > 0) side(box->style.border_right_color, box->style.border_style,
+                                 {{x + w, y}, {x + w, y + h}, {x + w - br, y + h - bb}, {x + w - br, y + bt}});
+                if (bb > 0) side(box->style.border_bottom_color, box->style.border_style,
+                                 {{x, y + h}, {x + bl, y + h - bb}, {x + w - br, y + h - bb}, {x + w, y + h}});
+                if (bl > 0) side(box->style.border_left_color, box->style.border_style,
+                                 {{x, y}, {x + bl, y + bt}, {x + bl, y + h - bb}, {x, y + h}});
+            }
+        } else {
+            if (bt > 0) side(box->style.border_top_color, box->style.border_style,
+                             {{x, y}, {x + w, y}, {x + w - br, y + bt}, {x + bl, y + bt}});
+            if (br > 0) side(box->style.border_right_color, box->style.border_style,
+                             {{x + w, y}, {x + w, y + h}, {x + w - br, y + h - bb}, {x + w - br, y + bt}});
+            if (bb > 0) side(box->style.border_bottom_color, box->style.border_style,
+                             {{x, y + h}, {x + bl, y + h - bb}, {x + w - br, y + h - bb}, {x + w, y + h}});
+            if (bl > 0) side(box->style.border_left_color, box->style.border_style,
+                             {{x, y}, {x + bl, y + bt}, {x + bl, y + h - bb}, {x, y + h}});
+        }
     }
 
     // `overflow: hidden|clip|scroll|auto` clips the box's content to its
@@ -1949,6 +2009,7 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     g_band_top = std::getenv("NW_NO_CULL_TOP") ? -1e9f : (std::getenv("NW_NO_CULL") ? -1e9f : scroll_y - 80.0f);
     g_band_bottom = std::getenv("NW_NO_CULL_BOTTOM") ? 1e9f : (std::getenv("NW_NO_CULL") ? 1e9f : scroll_y + static_cast<float>(height) / std::max(0.1f, scale) + 80.0f);
     g_band_valid = true;
+    g_extent_cache.clear();
     // Scroll offset: the page is painted at absolute coordinates, so scrolling
     // is a translation of everything except `position: fixed` (which is anchored
     // to the viewport and therefore already correct for the scrolled window).

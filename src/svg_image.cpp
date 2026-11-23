@@ -51,7 +51,28 @@ bool load_asset_bytes(const std::string& url, std::string& out) {
         const std::string meta = url.substr(5, comma - 5);
         const std::string payload = url.substr(comma + 1);
         if (meta.find("base64") != std::string::npos) return b64_decode(payload, out);
-        out = payload;   // percent-encoded SVG works for most icon data URLs
+        // Non-base64 data URLs are percent-encoded: `%23` is `#`, and every icon
+        // that writes its fill as `fill="%23000"` parses as garbage otherwise.
+        // `+` stays literal — it is only a space in query strings, not here.
+        out.clear();
+        out.reserve(payload.size());
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < payload.size(); ++i) {
+            if (payload[i] == '%' && i + 2 < payload.size()) {
+                const int hi = hex(payload[i + 1]), lo = hex(payload[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>(hi * 16 + lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(payload[i]);
+        }
         return !out.empty();
     }
     if (url.rfind("http", 0) == 0) {
