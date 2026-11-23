@@ -903,18 +903,22 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         // interpreter (it loops in its module registry). The article itself is
         // server-rendered, so skipping the loader leaves a working page with the
         // shim's own interaction handlers still in place.
-        if (label.find("modules=startup") != std::string::npos) {
-            ++report.scripts_skipped;
-            std::fprintf(stderr, "nordwind: skipping non-terminating loader script %s\n",
-                         label.substr(0, 120).c_str());
-            continue;
-        }
+        // MediaWiki's ResourceLoader startup used to be skipped here because it
+        // appeared to hang. With connection reuse it completes and is what builds
+        // the search button and the Appearance panel, so it runs by default.
+        // Heavy pages pay for it (Cairo: minutes of module fetching), so
+        // NW_NO_RL_STARTUP=1 skips it for a fast, static render.
 
         // Mark it before evaluating: a script may itself append a <script> that
         // makes the shim rescan, and that rescan must not run this node again.
         host.ran_scripts.insert(intern(script));
         const size_t before = host.logs.size();
         const int before_err = host.errors;
+        if (label.find("modules=startup") != std::string::npos &&
+            std::getenv("NW_NO_RL_STARTUP") != nullptr) {
+            ++report.scripts_skipped;
+            continue;
+        }
         const bool ok = kind == ScriptKind::Module ? eval_module(code, label) : eval_classic(code, label);
         // Only an error counter counts as a failure: console.log output grows
         // `logs` too, and a script that merely prints is not a failed script.

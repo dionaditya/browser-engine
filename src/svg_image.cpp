@@ -140,6 +140,9 @@ bool paint_svg_image(cairo_t* cr, const Box* box, const std::string& svg) {
     std::vector<char> text(svg.begin(), svg.end());
     text.push_back('\0');
     NSVGimage* image = nsvgParse(text.data(), "px", 96.0f);
+    if (std::getenv("NW_DEBUG_SVG"))
+        std::fprintf(stderr, "[svg] %s bytes=%zu parsed=%d\n",
+                     box->image_url.substr(0, 100).c_str(), svg.size(), image ? 1 : 0);
     if (!image) return false;
     if (image->width <= 0 || image->height <= 0) {
         nsvgDelete(image);
