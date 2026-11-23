@@ -1214,6 +1214,19 @@ void paint_box_shadow(cairo_t* cr, const Box* box, double radius) {
         const double bw = box->width + 2 * spread, bh = box->height + 2 * spread;
         if (bw <= 0 || bh <= 0) continue;
         const double r = std::max(0.0, radius + spread);
+        // An outer shadow is only visible *outside* the border box: the element
+        // paints over its own footprint. Painting the translated rect whole made
+        // `box-shadow: 0 1px #c8ccd1` (Vector's toolbar hairline) a filled grey
+        // bar across the tab strip, and did the same to every Bootstrap card.
+        cairo_save(cr);
+        cairo_rectangle(cr, bx - 4096, by - 4096, bw + 8192, bh + 8192);
+        cairo_rectangle(cr, box->x, box->y, box->width, box->height);
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        cairo_clip(cr);
+        struct ClipReset {
+            cairo_t* cr;
+            ~ClipReset() { cairo_restore(cr); }
+        } clip_reset{cr};
         if (blur <= 0.5) {
             cairo_save(cr);
             set_source_color(cr, colour);
