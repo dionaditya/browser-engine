@@ -514,6 +514,8 @@ std::string guest_error() {
 }
 
 bool eval_classic(const std::string& code, const std::string& label) {
+    if (std::getenv("NW_DEBUG_PHASE"))
+        std::fprintf(stderr, "eval %zu %s\n", code.size(), label.substr(0, 100).c_str());
     if (!g_host || !g_host->inst) return false;
     uint32_t rc = 0;
     std::string err;
@@ -544,6 +546,8 @@ bool eval_classic(const std::string& code, const std::string& label) {
 }
 
 bool eval_module(const std::string& code, const std::string& label) {
+    if (std::getenv("NW_DEBUG_PHASE"))
+        std::fprintf(stderr, "eval-mod %zu %s\n", code.size(), label.substr(0, 100).c_str());
     if (!g_host || !g_host->inst) return false;
     if (!g_host->inst->has_function("nw_js_eval_module")) {
         g_host->logs += "module support missing from js engine build\n";
