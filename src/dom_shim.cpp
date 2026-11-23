@@ -703,7 +703,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
   function classList(el) {
     function parts() { return (el.getAttribute('class') || '').split(/\s+/).filter(Boolean); }
     function write(list) { el.setAttribute('class', list.join(' ')); }
-    return {
+    var list = {
       add: function () { var l = parts(); for (var i = 0; i < arguments.length; i++) if (l.indexOf(arguments[i]) < 0) l.push(arguments[i]); write(l); },
       remove: function () { var l = parts(); for (var i = 0; i < arguments.length; i++) { var k = l.indexOf(arguments[i]); if (k >= 0) l.splice(k, 1); } write(l); },
       contains: function (c) { return parts().indexOf(c) >= 0; },
@@ -716,8 +716,32 @@ const char* const kDomShim = R"NW_SHIM((function () {
       replace: function (a, b) { var l = parts(); var k = l.indexOf(a); if (k < 0) return false; l[k] = b; write(l); return true; },
       item: function (i) { return parts()[i] || null; },
       get length() { return parts().length; },
-      get value() { return el.getAttribute('class') || ''; }
+      get value() { return el.getAttribute('class') || ''; },
+      forEach: function (fn, thisArg) { parts().forEach(fn, thisArg); },
+      entries: function () { return parts().entries(); },
+      keys: function () { return parts().keys(); },
+      values: function () { return parts().values(); },
+      toString: function () { return el.getAttribute('class') || ''; }
     };
+    // A DOMTokenList is array-like and iterable. Vector's clientPreferences
+    // reads the active preferences with
+    // `Array.from(document.documentElement.classList).filter(...)`; a plain
+    // object with methods made Array.from() return [] there, so every client
+    // preference was treated as inactive and the Appearance panel was built
+    // with no controls at all.
+    Object.defineProperty(list, Symbol.iterator, {
+      value: function () { return parts()[Symbol.iterator](); }, configurable: true, writable: true
+    });
+    return new Proxy(list, {
+      get: function (t, k) {
+        if (typeof k === 'string' && /^\d+$/.test(k)) return parts()[Number(k)];
+        return t[k];
+      },
+      has: function (t, k) {
+        if (typeof k === 'string' && /^\d+$/.test(k)) return Number(k) < parts().length;
+        return k in t;
+      }
+    });
   }
 
   function styleProxy(el) {
@@ -974,7 +998,42 @@ const char* const kDomShim = R"NW_SHIM((function () {
       upgradeSubtree(child);
       return child;
     },
-    insertBefore: function (child, ref) { return this.appendChild(child); },
+    // Ordered insertion. Routing this to appendChild put every insertBefore at
+    // the end of the child list, so `after()` (build on it) and Vector's portlet
+    // builders produced the wrong order; replaceWith() did not exist at all and
+    // its TypeError aborted the whole Appearance panel build.
+    insertBefore: function (child, ref) {
+      if (child === null || child === undefined) return child;
+      if (child.nodeType === 11) {
+        var moved = child.childNodes.slice();
+        for (var m = 0; m < moved.length; m++) this.insertBefore(moved[m], ref);
+        return child;
+      }
+      if (child.__h === undefined) return child;
+      __nw_insert(this.__h, child.__h, ref && ref.__h !== undefined ? ref.__h : 0);
+      recordMutation(this, { type: 'childList', addedNodes: [child], removedNodes: [],
+                             previousSibling: null, nextSibling: ref || null });
+      if (child.__scripts) child.__scripts();
+      return child;
+    },
+    before: function () {
+      var parent = this.parentElement;
+      if (!parent) return;
+      for (var i = 0; i < arguments.length; i++) parent.insertBefore(arguments[i], this);
+    },
+    after: function () {
+      var parent = this.parentElement;
+      if (!parent) return;
+      var ref = this.nextElementSibling;
+      for (var i = 0; i < arguments.length; i++) parent.insertBefore(arguments[i], ref);
+    },
+    replaceWith: function () {
+      var parent = this.parentElement;
+      if (!parent) return;
+      var ref = this.nextElementSibling;
+      for (var i = 0; i < arguments.length; i++) parent.insertBefore(arguments[i], ref);
+      parent.removeChild(this);
+    },
     append: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
     prepend: function () { for (var i = 0; i < arguments.length; i++) this.appendChild(arguments[i]); },
     removeChild: function (child) {

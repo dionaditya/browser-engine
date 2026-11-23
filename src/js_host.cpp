@@ -487,6 +487,59 @@ int32_t nat_append(wasm_exec_env_t, int32_t parent_h, int32_t child_h) {
     return 1;
 }
 
+// insertBefore with a real position. The shim used to route insertBefore to
+// appendChild, so `parent.insertBefore(newNode, refNode)` put the node at the
+// end of its siblings; `after()`/`replaceWith()` (used by Vector's portlet and
+// client-preference builders) need the ordered version.
+int32_t nat_insert(wasm_exec_env_t, int32_t parent_h, int32_t child_h, int32_t ref_h) {
+    Node* p = node_for(parent_h);
+    Node* c = node_for(child_h);
+    if (!p || !c || p == c) return 0;
+    Node* ref = node_for(ref_h);
+    if (!ref || ref->parent != p) {
+        attach(p, c);
+        mark_node_dirty(p);
+        mark_layout_dirty();
+        return 1;
+    }
+    // Detach first so the node can move within the same parent.
+    std::function<std::unique_ptr<Node>(Node*)> extract = [&](Node* from) -> std::unique_ptr<Node> {
+        for (auto it = from->children.begin(); it != from->children.end(); ++it) {
+            if (it->get() == c) {
+                std::unique_ptr<Node> owned = std::move(*it);
+                from->children.erase(it);
+                return owned;
+            }
+            if (auto deep = extract(it->get())) return deep;
+        }
+        return nullptr;
+    };
+    std::unique_ptr<Node> owned = c->parent ? extract(c->parent) : nullptr;
+    if (!owned) {
+        for (auto it = g_host->detached.begin(); it != g_host->detached.end(); ++it) {
+            if (it->get() == c) {
+                owned = std::move(*it);
+                g_host->detached.erase(it);
+                break;
+            }
+        }
+    }
+    if (!owned) return 0;
+    owned->parent = p;
+    for (auto it = p->children.begin(); it != p->children.end(); ++it) {
+        if (it->get() == ref) {
+            p->children.insert(it, std::move(owned));
+            mark_node_dirty(p);
+            mark_layout_dirty();
+            return 1;
+        }
+    }
+    p->children.push_back(std::move(owned));
+    mark_node_dirty(p);
+    mark_layout_dirty();
+    return 1;
+}
+
 void nat_remove(wasm_exec_env_t, int32_t h) {
     Node* n = node_for(h);
     if (!n || !n->parent) return;
@@ -834,6 +887,7 @@ NativeSymbol kSymbols[] = {
     {"nw_node_type", reinterpret_cast<void*>(nat_node_type), "(i)i", nullptr},
     {"nw_create", reinterpret_cast<void*>(nat_create), "(i$)i", nullptr},
     {"nw_append", reinterpret_cast<void*>(nat_append), "(ii)i", nullptr},
+    {"nw_insert", reinterpret_cast<void*>(nat_insert), "(iii)i", nullptr},
     {"nw_remove", reinterpret_cast<void*>(nat_remove), "(i)", nullptr},
     {"nw_has_attr", reinterpret_cast<void*>(nat_has_attr), "(i$)i", nullptr},
     {"nw_attr", reinterpret_cast<void*>(nat_get_attr), "(i$*~)i", nullptr},
