@@ -27,6 +27,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url);
 // Host-side reflow: the shim calls geometry reads after mutations, and they ask
 // this hook to re-cascade and re-lay-out before answering.
 void set_reflow_hook(std::function<void()> fn);
+// Publishes the page extent from the last layout pass so the shim can answer
+// document.scrollingElement.scrollHeight when `html{height:100%}` pins the root
+// box to the viewport.
+void note_page_height(float h);
 void mark_layout_dirty();
 // True when a script mutated the DOM since the last layout pass.
 bool layout_dirty();

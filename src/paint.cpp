@@ -1879,7 +1879,7 @@ namespace {
 // scrolled frame can redraw just its 15px strip instead of repainting the page.
 void paint_viewport_scrollbar(cairo_t* cr, const Layout& layout, int width, int height,
                               float scroll_y) {
-    const float doc_h = layout.root ? layout.root->height : 0.0f;
+    const float doc_h = layout.root ? std::max(layout.root->height, layout.content_height) : 0.0f;
     if (!(doc_h > layout.viewport_height + 0.5f && layout.viewport_height > 0 && width > 20)) return;
     const double track_w = 15.0;
     const double px = width - track_w;

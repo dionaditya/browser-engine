@@ -73,6 +73,9 @@ Host* g_host = nullptr;
 // drops any root that is no longer attached.
 std::vector<Node*> g_dirty_nodes;
 
+// Page extent published by the last layout pass (see layout.h content_height).
+float g_doc_content_h = 0;
+
 int intern(Node* n) {
     if (!n) return 0;
     auto it = g_host->handle_of.find(n);
@@ -688,7 +691,6 @@ void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
 namespace {
 std::function<void()> g_reflow;
 bool g_layout_dirty = false;
-
 void flush_layout() {
     if (!g_layout_dirty || !g_reflow) return;
     g_layout_dirty = false;   // clear first: the hook must not re-enter
@@ -721,6 +723,29 @@ int32_t nat_get_style(wasm_exec_env_t, int32_t h, char* prop, char* buf, int32_t
     // `__nw_rect` is the geometry channel: "x,y,w,h" from the last layout pass,
     // laying out first if a mutation is pending. It rides the existing
     // style-get native so the wasm guest needs no new import.
+    // `__nw_scroll` is "scrollTop,scrollHeight,clientWidth,clientHeight" for the
+    // element's own scroll port; for the document it reports the page extent, so
+    // documentElement.scrollHeight is the real page length even when
+    // `html{height:100%}` pins the root box to the viewport.
+    if (std::strcmp(prop, "__nw_scroll") == 0) {
+        flush_layout();
+        char out[96];
+        float scroll_h = n->scroll_h > 0 ? n->scroll_h : n->box_h;
+        float client_h = n->client_h > 0 ? n->client_h : n->box_h;
+        // The document element and <body> both report the page extent (the
+        // document node itself is their parent, so compare by structure, not by
+        // a null parent pointer).
+        const bool page_level =
+            n->parent == nullptr || n->parent->type == NodeType::Document ||
+            (n->parent->parent && n->parent->parent->type == NodeType::Document);
+        if (page_level) {
+            if (g_doc_content_h > 0) scroll_h = std::max(scroll_h, g_doc_content_h);
+            client_h = static_cast<float>(g_viewport_height);
+        }
+        std::snprintf(out, sizeof(out), "%.2f,%.2f,%.2f,%.2f", n->scroll_y, scroll_h,
+                      n->client_w > 0 ? n->client_w : n->box_w, client_h);
+        return copy_out(out, buf, max);
+    }
     if (std::strcmp(prop, "__nw_rect") == 0) {
         flush_layout();
         char out[96];
@@ -1526,5 +1551,10 @@ void js_shutdown() {
     // not inherit roots from the previous one.
     g_dirty_nodes.clear();
 }
+
+// Publish the page extent to the shim (declared in js.h). Outside the anonymous
+// namespaces above: a definition inside one has internal linkage and the
+// session/CLI objects could not link against it.
+void note_page_height(float h) { g_doc_content_h = h; }
 
 }  // namespace nordwind

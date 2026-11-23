@@ -316,7 +316,10 @@ float view_scroll_y(const NativeView* v) {
 
 float view_document_height(const NativeView* v) {
     const Session* s = S(v);
-    return s && s->layout && s->layout->root ? s->layout->root->height : 0.0f;
+    if (!s || !s->layout || !s->layout->root) return 0.0f;
+    // The scrollable document, not the root box: `html{height:100%}` pins the
+    // root to the viewport while the content runs on for thousands of pixels.
+    return std::max(s->layout->root->height, s->layout->content_height);
 }
 
 float view_viewport_height(const NativeView* v) {

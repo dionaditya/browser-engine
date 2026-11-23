@@ -56,7 +56,10 @@ bool Session::load_shell(const std::string& url_in, int w, int h) {
     set_reflow_hook([this] {
         apply_cascade_incremental(doc, *sheet);
         auto l = compute_layout(doc, static_cast<float>(width), base_url);
-        if (l && l->root) layout = std::move(l);
+        if (l && l->root) {
+            note_page_height(std::max(l->root->height, l->content_height));
+            layout = std::move(l);
+        }
     });
     prefetch_images(collect_image_urls(doc, base_url));
     mark_layout_dirty();
@@ -83,6 +86,7 @@ bool Session::relayout() {
     apply_cascade_incremental(doc, *sheet);
     auto l = compute_layout(doc, static_cast<float>(width), base_url);
     if (!l || !l->root) return false;
+    note_page_height(std::max(l->root->height, l->content_height));
     layout = std::move(l);
     dirty = true;
     return true;

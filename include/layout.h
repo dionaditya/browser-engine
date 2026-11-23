@@ -91,6 +91,10 @@ struct Layout {
     // Document scroll offset this pass was built for (CLI --scroll, or a
     // script's window.scrollTo). Sticky boxes and the viewport scrollbar use it.
     float scroll_y = 0;
+    // Extent of the in-flow content: the scrollable height of the document. It
+    // can exceed root->height when the root is pinned to the viewport with
+    // `height:100%` but the content overflows it (Vector 2022 on Wikipedia).
+    float content_height = 0;
     std::vector<std::unique_ptr<Box>> storage;
     // Synthetic nodes for generated content (::before/::after text has no DOM
     // node of its own).

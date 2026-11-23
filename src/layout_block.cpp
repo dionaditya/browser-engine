@@ -2644,6 +2644,27 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     layout->viewport_height = g_viewport_height;
     place_absolutes(layout->root, 0, 0, viewport_width, g_viewport_height);
 
+    // The document's scrollable height is where the *content* ends, not the root
+    // box's own height: `html,body{height:100%}` (which Vector sets) makes the
+    // root exactly one viewport tall while the page is several thousand pixels
+    // long, so every consumer that used root->height -- the window's scroll
+    // range, the viewport scrollbar, JS scrollHeight -- thought the page ended at
+    // the fold and the page could not be scrolled at all. Chromium keeps the
+    // root box at one viewport and reports the larger scrollHeight separately.
+    {
+        float bottom = layout->root->height;
+        for (const auto& b : layout->storage) {
+            if (!b || b.get() == layout->root) continue;
+            if (b->style.position == "absolute" || b->style.position == "fixed") continue;
+            if (b->width <= 0 && b->height <= 0) continue;
+            bottom = std::max(bottom, b->y + b->height);
+        }
+        // Raw content extent: view_document_height() takes the max with the root
+        // box, so clamping to the viewport here would hide a page that is
+        // *shorter* than the viewport (the host-events sample grew 64 -> 264).
+        layout->content_height = bottom;
+    }
+
     // A modal <dialog> is not in flow: the browser puts it in the top layer,
     // centred horizontally in the viewport and offset by its own top margin
     // (Chromium: x=(vw-w)/2, y=margin-top). Laying it out where it sits in the
@@ -2670,7 +2691,8 @@ std::unique_ptr<Layout> compute_layout(Node* doc, float viewport_width,
     // --scroll and window.scrollTo() both land on the document node. It clamps
     // to the scrollable extent, or --scroll 500 on a 1025px page in an 800px
     // window would paint 275px of nothing (Chromium stops at 225).
-    const float max_doc_scroll = std::max(0.0f, layout->root->height - g_viewport_height);
+    const float max_doc_scroll =
+        std::max(0.0f, std::max(layout->root->height, layout->content_height) - g_viewport_height);
     if (doc->scroll_y > max_doc_scroll) doc->scroll_y = max_doc_scroll;
     if (doc->scroll_y < 0) doc->scroll_y = 0;
     if (layout->root) layout->root->scroll_y = doc->scroll_y;

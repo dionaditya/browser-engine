@@ -288,7 +288,9 @@ int main(int argc, char** argv) {
     auto build_layout = [&](bool reserve) {
         float lw = static_cast<float>(width) / zoom;
         if (reserve) lw -= 15.0f;
-        return compute_layout(doc.get(), std::max(1.0f, lw), page.base_url);
+        auto l = compute_layout(doc.get(), std::max(1.0f, lw), page.base_url);
+        if (l) note_page_height(std::max(l->root ? l->root->height : 0.0f, l->content_height));
+        return l;
     };
     auto relayout = [&]() {
         auto l = build_layout(doc_scrollbar);
