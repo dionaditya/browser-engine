@@ -514,6 +514,10 @@ void draw_text(cairo_t* cr, const TextBox& tb) {
         glyphs.push_back(cg);
     }
 
+    if (std::getenv("NW_DEBUG_DRAW") && tb.text.rfind("Read", 0) == 0)
+        std::fprintf(stderr, "DRAWDT '%s' font=%p face=%p shaped=%zu glyphs=%zu col_ok=%d fs=%.1f\n",
+                     tb.text.c_str(), (void*)font, (void*)font->face, shaped.size(), glyphs.size(),
+                     (int)color.ok, tb.font_size);
     cairo_set_font_face(cr, face_for(*font));
     cairo_set_font_size(cr, tb.font_size);
     set_source_color(cr, color);
@@ -1485,8 +1489,19 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         subtree_extent(box, top, bottom);
         if (top > g_band_bottom || bottom < g_band_top) {
             why_ret("cull");
+            if (std::getenv("NW_DEBUG_CULL")) {
+                // Text inside the culled subtree: a cull that drops visible text
+                // is a bug, a cull that drops an empty box is not.
+                std::function<size_t(const Box*)> count_text = [&](const Box* b) -> size_t {
+                    size_t n = b->textboxes.size();
+                    for (const Box* c : b->children) n += count_text(c);
+                    return n;
+                };
+                std::fprintf(stderr, "culltext %zu\n", count_text(box));
+            }
             if (std::getenv("NW_DEBUG_CULL"))
-                std::fprintf(stderr, "cull y=%.0f h=%.0f extent=[%.0f,%.0f] band=[%.0f,%.0f] tag=%s cls=%s kids=%d ovf=%s\n",
+                std::fprintf(stderr, "cull #%ld y=%.0f h=%.0f extent=[%.0f,%.0f] band=[%.0f,%.0f] tag=%s cls=%s kids=%d ovf=%s\n",
+                             g_paint_seen,
                              box->y, box->height, top, bottom, g_band_top, g_band_bottom,
                              box->node ? box->node->tag.c_str() : "anon",
                              box->node ? box->node->get_attr("class").substr(0, 40).c_str() : "-",
@@ -1698,6 +1713,11 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
             cairo_rectangle(cr, -1e6, cy0, 2e6, chh);
         }
         cairo_clip(cr);
+        if (std::getenv("NW_DEBUG_CLIP"))
+            std::fprintf(stderr, "CLIP %s.%s rect=[%.0f,%.0f %.0fx%.0f] x=%d y=%d scroll_port=%d\n",
+                         box->node ? box->node->tag.c_str() : "anon",
+                         box->node ? box->node->get_attr("class").substr(0, 26).c_str() : "-",
+                         cx0, cy0, cw, chh, (int)clip_x, (int)clip_y, (int)box->scroll_port);
         // Scrolled content moves, the box's own background and border do not.
         // The clip stays in box coordinates, so the translation applies to the
         // children and the box's own text runs only.
@@ -1926,8 +1946,22 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     }
     if (std::getenv("NW_DEBUG_PAINT_RET"))
         for (const TextBox& tb0 : box->textboxes)
-            if (tb0.x > 400) std::fprintf(stderr, "DRAW y=%.0f x=%.0f adv=%.0f '%s'\n", tb0.y, tb0.x,
-                                          tb0.advance, tb0.text.substr(0, 20).c_str());
+            if (tb0.y > 140 && tb0.y < 170) {
+                cairo_matrix_t m;
+                cairo_get_matrix(cr, &m);
+                cairo_rectangle_list_t* cl = cairo_copy_clip_rectangle_list(cr);
+                std::fprintf(stderr, "CLIPSTATE %d n=%d first=[%.0f,%.0f %.0fx%.0f]\n",
+                             cl ? (int)cl->status : -1, cl ? cl->num_rectangles : -1,
+                             (cl && cl->num_rectangles) ? cl->rectangles[0].x : 0.0,
+                             (cl && cl->num_rectangles) ? cl->rectangles[0].y : 0.0,
+                             (cl && cl->num_rectangles) ? cl->rectangles[0].width : 0.0,
+                             (cl && cl->num_rectangles) ? cl->rectangles[0].height : 0.0);
+                if (cl) cairo_rectangle_list_destroy(cl);
+                std::fprintf(stderr, "DRAW #%ld y=%.0f x=%.0f adv=%.0f c=%s ctm=[%g %g %g %g %g %g] '%s'\n",
+                             g_paint_seen,
+                             tb0.y, tb0.x, tb0.advance, tb0.color.c_str(), m.xx, m.yx, m.xy, m.yy,
+                             m.x0, m.y0, tb0.text.substr(0, 18).c_str());
+            }
     for (const TextBox& tb : box->textboxes) {
         StageTimer _t(&g_pstats.text);
         ++g_pstats.textruns;
@@ -2078,8 +2112,24 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     // `device` (Retina) multiplies that again without touching layout.
     if (scale * device != 1.0f) cairo_scale(cr, scale * device, scale * device);
     // Visible band in page coordinates, with room for shadows and sticky boxes.
-    g_band_top = std::getenv("NW_NO_CULL_TOP") ? -1e9f : (std::getenv("NW_NO_CULL") ? -1e9f : scroll_y - 80.0f);
-    g_band_bottom = std::getenv("NW_NO_CULL_BOTTOM") ? 1e9f : (std::getenv("NW_NO_CULL") ? 1e9f : scroll_y + static_cast<float>(height) / std::max(0.1f, scale) + 80.0f);
+    // A page with viewport-anchored boxes (sticky/fixed) is never culled: sticky
+    // positioning shifts boxes at paint time, so a box's laid-out y no longer
+    // says where its subtree lands, and Talk:Main_Page lost its whole article
+    // column that way while its sticky sidebar still painted. Culling is an
+    // optimisation for long static pages, which is exactly where it still runs.
+    bool anchored = false;
+    {
+        std::vector<const Box*> stack{layout.root};
+        while (!stack.empty() && !anchored) {
+            const Box* b = stack.back();
+            stack.pop_back();
+            if (!b) continue;
+            if (b->style.position == "sticky" || b->style.position == "fixed") anchored = true;
+            for (const Box* c : b->children) stack.push_back(c);
+        }
+    }
+    g_band_top = std::getenv("NW_NO_CULL_TOP") || anchored ? -1e9f : (std::getenv("NW_NO_CULL") ? -1e9f : scroll_y - 80.0f);
+    g_band_bottom = std::getenv("NW_NO_CULL_BOTTOM") || anchored ? 1e9f : (std::getenv("NW_NO_CULL") ? 1e9f : scroll_y + static_cast<float>(height) / std::max(0.1f, scale) + 80.0f);
     g_band_valid = true;
     g_extent_cache.clear();
     // Scroll offset: the page is painted at absolute coordinates, so scrolling
@@ -2110,6 +2160,9 @@ cairo_surface_t* render_surface(const Layout& layout, int width, int height,
     } else {
         paint_box(cr, layout.root, true);
     }
+    if (std::getenv("NW_DEBUG_PAINT"))
+        std::fprintf(stderr, "paint-status %s (save/restore imbalance shows as invalid-restore)\n",
+                     cairo_status_to_string(cairo_status(cr)));
     g_band_valid = false;   // selection and the frame's own chrome are never culled
     paint_viewport_scrollbar(cr, layout, width, height, scroll_y);
     // Selection highlight: page coordinates, same CTM as the page, so it lands
