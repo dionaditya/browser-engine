@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head><style>
+  #log { white-space: pre; font: 13px monospace }
+</style></head>
+<body>
+<div id="log">log: ready</div>
+<div id="host"></div>
+<script>
+  // DOM round trips jQuery depends on while it initialises: innerHTML must
+  // serialize markup (not text), cloneNode(true) must keep children and
+  // attributes, text nodes must exist as real nodes, fragments must move their
+  // children, and a synthetic document must be constructible. Before the fix
+  // every one of these came back empty, jQuery's support probe threw, and
+  // ResourceLoader marked the module graph as failed.
+  var lines = [];
+  var log = document.getElementById('log');
+  function note(k, v) { lines.push(k + '=' + v); log.textContent = 'log: ' + lines.join(' '); }
+
+  var div = document.createElement('div');
+  div.innerHTML = '<b>bold</b>hi';
+  note('innerHTML', div.innerHTML);
+  note('childNodes', div.childNodes.length);
+  note('textNodes', (function () {
+    var n = 0;
+    for (var i = 0; i < div.childNodes.length; i++) if (div.childNodes[i].nodeType === 3) n++;
+    return n;
+  })());
+
+  var clone = div.cloneNode(true);
+  note('deepClone', clone.childNodes.length + '/' + clone.innerHTML);
+  var shallow = div.cloneNode(false);
+  note('shallowClone', shallow.childNodes.length + '/' + shallow.innerHTML);
+
+  var input = document.createElement('input');
+  input.setAttribute('type', 'radio');
+  input.setAttribute('checked', 'checked');
+  div.appendChild(input);
+  var cloned = div.cloneNode(true).cloneNode(true).lastChild;
+  note('cloneAttrs', cloned.nodeName + '/' + cloned.getAttribute('type') + '/' + cloned.getAttribute('checked'));
+
+  note('outerHTML', input.outerHTML);
+
+  var frag = document.createDocumentFragment();
+  note('fragType', frag.nodeType);
+  frag.appendChild(document.createElement('i'));
+  frag.appendChild(document.createTextNode('t'));
+  note('fragChildren', frag.childNodes.length);
+  document.getElementById('host').appendChild(frag);
+  note('moved', frag.childNodes.length + '->' + document.getElementById('host').childNodes.length);
+
+  var doc2 = document.implementation.createHTMLDocument('');
+  doc2.body.innerHTML = '<form></form><form></form>';
+  note('synthDoc', doc2.body.childNodes.length + '/' + doc2.body.innerHTML);
+
+  var t = document.createTextNode('xy');
+  note('textNode', t.nodeType + '/' + t.textContent + '/' + t.length);
+</script>
+</body>
+</html>

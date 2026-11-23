@@ -134,6 +134,42 @@ int main() {
     js_key("Tab", "Tab", 0);
     js_shutdown();
 
+    // ---- DOM node semantics jQuery's support probe depends on -------------
+    // innerHTML used to answer with textContent, so cloneNode(true) came back
+    // empty and jQuery threw a bare TypeError at load time; ResourceLoader
+    // swallowed it and the whole module graph stalled in 'executing'.
+    js_shutdown();
+    std::ifstream in4(std::string(SAMPLE_DIR) + "/dom-nodes.html");
+    if (!in4) {
+        std::printf("FAIL: cannot open dom-nodes.html\n");
+        return 1;
+    }
+    std::stringstream ss4;
+    ss4 << in4.rdbuf();
+    auto doc4 = parse_html(ss4.str());
+    const JsReport r4 = run_scripts(doc4.get(), "");
+    check(r4.scripts_failed == 0, "dom-nodes sample script did not fail");
+    Node* log4 = doc4->find_by_id("log");
+    const std::string dom_log = log4 ? text_of(log4) : "";
+    std::printf("dom-nodes: %s\n", dom_log.c_str());
+    const std::pair<const char*, const char*> kDomChecks[] = {
+        {"innerHTML=<b>bold</b>hi ", "innerHTML serializes markup, not text"},
+        {"childNodes=2 ", "childNodes counts elements and text nodes"},
+        {"textNodes=1 ", "text nodes are real nodes"},
+        {"deepClone=2/<b>bold</b>hi ", "cloneNode(true) copies children"},
+        {"shallowClone=0/ ", "cloneNode(false) keeps the element empty"},
+        {"cloneAttrs=INPUT/radio/checked ", "cloneNode keeps attributes"},
+        {"outerHTML=<input type=\"radio\" checked=\"checked\"> ",
+         "outerHTML serializes the node and its attributes"},
+        {"fragType=11 ", "createDocumentFragment is nodeType 11"},
+        {"moved=0->2 ", "appending a fragment moves its children"},
+        {"synthDoc=2/<form></form><form></form> ",
+         "implementation.createHTMLDocument builds an inert document"},
+        {"textNode=3/xy/2", "createTextNode makes a text node"},
+    };
+    for (const auto& c : kDomChecks) check(dom_log.find(c.first) != std::string::npos, c.second);
+    js_shutdown();
+
     if (failures == 0) std::printf("test_js: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

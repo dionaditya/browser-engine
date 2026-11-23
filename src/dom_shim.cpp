@@ -652,6 +652,16 @@ const char* const kDomShim = R"NW_SHIM((function () {
     var tag = '';
     try { tag = __nw_tag(h); } catch (e) { return null; }
     if (!tag || tag === '#document') return document;
+    // A document fragment is a child-only container, not the document: it needs
+    // an element-shaped wrapper (appendChild/childNodes) with nodeType 11.
+    if (tag === '#fragment') {
+      var frag = Object.create(ElementProto);
+      frag.__h = h;
+      Object.defineProperty(frag, 'nodeType', { value: 11 });
+      Object.defineProperty(frag, 'nodeName', { value: '#document-fragment' });
+      wrapperCache[h] = frag;
+      return frag;
+    }
     var cached = wrapperCache[h];
     if (cached) return cached;
     var el = Object.create(ElementProto);
@@ -744,6 +754,50 @@ const char* const kDomShim = R"NW_SHIM((function () {
     return [f(p[0]), f(p[1]), f(p[2]), f(p[3])];
   }
 
+  // childNodes covers every node type; `children` stays element-only. The
+  // natives hand out a handle per child, and makeNode() decides which wrapper
+  // (element or text) to build, so jQuery's fragment building keeps its text.
+  function nodesOf(el) {
+    var n = __nw_node_count(el.__h), out = [];
+    for (var i = 0; i < n; i++) {
+      var c = makeNode(__nw_node_at(el.__h, i));
+      if (c) out.push(c);
+    }
+    out.item = function (i) { return this[i] || null; };
+    return out;
+  }
+
+  function makeText(h) {
+    if (!h) return null;
+    var w = {
+      __h: h, __text: true, nodeType: 3, nodeName: '#text',
+      get textContent() { return __nw_text(h); },
+      set textContent(v) { __nw_text_set(h, String(v)); },
+      get nodeValue() { return __nw_text(h); },
+      set nodeValue(v) { __nw_text_set(h, String(v)); },
+      get data() { return __nw_text(h); },
+      set data(v) { __nw_text_set(h, String(v)); },
+      get length() { return __nw_text(h).length; },
+      get parentNode() { return makeNode(__nw_parent(h)); },
+      get parentElement() { return makeNode(__nw_parent(h)); },
+      get childNodes() { return []; },
+      get firstChild() { return null; },
+      get lastChild() { return null; },
+      get nextSibling() { return null; },
+      cloneNode: function () { return makeText(__nw_clone(h, 1)); },
+      remove: function () { __nw_remove(h); },
+      toString: function () { return __nw_text(h); }
+    };
+    return w;
+  }
+
+  function makeNode(h) {
+    if (!h) return null;
+    var t = __nw_node_type(h);
+    if (t === 3 || t === 8) return makeText(h);
+    return makeElement(h);
+  }
+
   function childrenOf(el) {
     var n = __nw_child_count(el.__h), out = [];
     for (var i = 0; i < n; i++) {
@@ -803,7 +857,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
                              previousSibling: null, nextSibling: null });
     },
     get outerText() { return __nw_text(this.__h); },
-    get innerHTML() { return __nw_text(this.__h); },
+    get innerHTML() { return __nw_html(this.__h, 0); },
     // Scripts inserted through innerHTML never execute in a browser; only a
     // script element appended to the tree does. Rescanning here re-ran every
     // script on the page from inside a live guest call (Carbon's ad markup is
@@ -813,7 +867,7 @@ const char* const kDomShim = R"NW_SHIM((function () {
       recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [],
                              previousSibling: null, nextSibling: null });
     },
-    get outerHTML() { return __nw_text(this.__h); },
+    get outerHTML() { return __nw_html(this.__h, 1); },
     insertAdjacentHTML: function (pos, html) {
       __nw_html_set(this.__h, String(html));
       recordMutation(this, { type: 'childList', addedNodes: [], removedNodes: [],
@@ -823,8 +877,9 @@ const char* const kDomShim = R"NW_SHIM((function () {
     get childElementCount() { return childrenOf(this).length; },
     get firstElementChild() { return childrenOf(this)[0] || null; },
     get lastElementChild() { var c = childrenOf(this); return c[c.length - 1] || null; },
-    get firstChild() { return this.firstElementChild; },
-    get lastChild() { return this.lastElementChild; },
+    get childNodes() { return nodesOf(this); },
+    get firstChild() { var c = nodesOf(this); return c[0] || null; },
+    get lastChild() { var c = nodesOf(this); return c[c.length - 1] || null; },
     get parentElement() { var h = __nw_parent(this.__h); return h ? makeElement(h) : null; },
     get parentNode() { return this.parentElement; },
     get nextElementSibling() { return null; },
@@ -869,7 +924,14 @@ const char* const kDomShim = R"NW_SHIM((function () {
     getClientRects: function () { return []; },
     appendChild: function (child) {
       if (child === null || child === undefined) return child;
-      if (child.__h === undefined) {  // fragment or text node
+      // Inserting a fragment moves its children, the fragment itself never
+      // becomes a child (HTML spec). jQuery's buildFragment relies on that.
+      if (child.nodeType === 11) {
+        var moved = child.childNodes.slice();
+        for (var m = 0; m < moved.length; m++) this.appendChild(moved[m]);
+        return child;
+      }
+      if (child.__h === undefined) {  // text node without a handle
         if (child.__frag) { for (var i = 0; i < child.children.length; i++) this.appendChild(child.children[i]); }
         else if (child.text !== undefined) { var t = document.createElement('span'); t.textContent = child.text; this.appendChild(t); }
         return child;
@@ -900,7 +962,10 @@ const char* const kDomShim = R"NW_SHIM((function () {
       recordMutation(parent, { type: 'childList', addedNodes: [], removedNodes: [this],
                                previousSibling: null, nextSibling: null });
     },
-    cloneNode: function () { var c = document.createElement(__nw_tag(this.__h)); c.innerHTML = this.innerHTML; return c; },
+    // Deep/shallow copy done natively: attributes and text nodes are not
+    // reachable from JS (attributes getter is empty, childNodes only lists
+    // elements), so an innerHTML round trip lost them.
+    cloneNode: function (deep) { var h = __nw_clone(this.__h, !!deep); return h ? makeElement(h) : null; },
     contains: function (other) {
       var n = other;
       while (n) { if (n.__h === this.__h) return true; n = n.parentElement; }
@@ -1122,9 +1187,42 @@ const char* const kDomShim = R"NW_SHIM((function () {
     getElementsByName: function (n) { return document.querySelectorAll('[name="' + n + '"]'); },
     createElement: function (tag) { return makeElement(__nw_create(DOC, String(tag))); },
     createElementNS: function (ns, tag) { return makeElement(__nw_create(DOC, String(tag))); },
-    createTextNode: function (t) { return { __text: true, text: String(t), textContent: String(t) }; },
-    createDocumentFragment: function () { return { __frag: true, children: [], appendChild: function (c) { this.children.push(c); return c; } }; },
-    createComment: function () { return { __text: true, text: '' }; },
+    createTextNode: function (t) {
+      var n = makeNode(__nw_create(DOC, '#text'));
+      n.textContent = String(t);
+      return n;
+    },
+    // A real child-only container: appending into it and then appending the
+    // fragment moves the children (appendChild splices on insert).
+    createDocumentFragment: function () { return makeNode(__nw_create(DOC, '#fragment')); },
+    createComment: function (t) { return makeNode(__nw_create(DOC, '#text')); },
+    // A detached html>head>body tree with a document-shaped facade. jQuery's
+    // support probe calls this at load time (support.createHTMLDocument) and
+    // parseHTML uses it for parsing in an inert document.
+    implementation: {
+      hasFeature: function () { return true; },
+      createHTMLDocument: function (title) {
+        var root = makeNode(__nw_create(DOC, 'html'));
+        var head = makeNode(__nw_create(DOC, 'head'));
+        var body = makeNode(__nw_create(DOC, 'body'));
+        root.appendChild(head);
+        root.appendChild(body);
+        var d = Object.create(document);
+        Object.defineProperties(d, {
+          __h: { value: root.__h },
+          nodeType: { value: 9 },
+          documentElement: { value: root },
+          head: { value: head },
+          body: { value: body },
+          childNodes: { get: function () { return [root]; } },
+          defaultView: { get: function () { return null; } },
+          readyState: { get: function () { return 'complete'; } }
+        });
+        if (title) head.appendChild(document.createTextNode(String(title)));
+        return d;
+      },
+      createDocument: function () { return document.implementation.createHTMLDocument(''); }
+    },
     importNode: function (n) { return n; },
     adoptNode: function (n) { return n; },
     addEventListener: function (type, fn) { addListener(document, type, fn); },

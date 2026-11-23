@@ -97,6 +97,103 @@ std::string text_of(const Node* n) {
     return out;
 }
 
+// ---- HTML serialization ---------------------------------------------------
+//
+// The shim used to answer innerHTML/outerHTML with text_of(), which drops every
+// child element: `div.innerHTML = '<input>'` read back as "" and cloneNode()
+// came back empty. jQuery's support probe does exactly that round trip
+// (div.cloneNode(true).cloneNode(true).lastChild.checked) and threw a bare
+// TypeError, which ResourceLoader swallowed -- that one throw is what kept
+// mediawiki.base from ever executing.
+bool is_void_tag(const std::string& tag) {
+    static const char* const kVoid[] = {"area", "base", "br",  "col",   "embed", "hr",
+                                        "img",  "input", "link", "meta", "param", "source",
+                                        "track", "wbr"};
+    for (const char* v : kVoid) if (tag == v) return true;
+    return false;
+}
+
+void escape_text(const std::string& in, std::string& out) {
+    for (char c : in) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '\0': break;
+            default: out += c;
+        }
+    }
+}
+
+void escape_attr(const std::string& in, std::string& out) {
+    for (char c : in) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '"': out += "&quot;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            default: out += c;
+        }
+    }
+}
+
+void serialize_children(const Node* n, std::string& out);
+
+void serialize_node(const Node* n, bool outer, std::string& out) {
+    switch (n->type) {
+        case NodeType::Text: escape_text(n->text, out); break;
+        case NodeType::Comment: out += "<!--"; out += n->text; out += "-->"; break;
+        case NodeType::Doctype: out += "<!DOCTYPE "; out += n->tag.empty() ? "html" : n->tag; out += ">"; break;
+        case NodeType::Document: serialize_children(n, out); break;
+        case NodeType::Element: {
+            const std::string& tag = n->tag;
+            if (outer) {
+                out += '<';
+                out += tag;
+                for (const auto& a : n->attrs) {
+                    out += ' ';
+                    out += a.first;
+                    out += "=\"";
+                    escape_attr(a.second, out);
+                    out += '"';
+                }
+                out += '>';
+            }
+            if (!is_void_tag(tag) || !n->children.empty()) {
+                serialize_children(n, out);
+                if (outer) {
+                    out += "</";
+                    out += tag;
+                    out += '>';
+                }
+            }
+            break;
+        }
+    }
+}
+
+void serialize_children(const Node* n, std::string& out) {
+    for (const auto& c : n->children) serialize_node(c.get(), true, out);
+}
+
+// Deep/shallow copy of a parsed-DOM subtree. Computed style is deliberately not
+// copied: a clone is a new node and the cascade has to run for it.
+std::unique_ptr<Node> clone_subtree(const Node* n, bool deep) {
+    auto copy = std::make_unique<Node>();
+    copy->type = n->type;
+    copy->tag = n->tag;
+    copy->text = n->text;
+    copy->attrs = n->attrs;
+    if (deep) {
+        for (const auto& c : n->children) {
+            auto child = clone_subtree(c.get(), true);
+            child->parent = copy.get();
+            copy->children.push_back(std::move(child));
+        }
+    }
+    return copy;
+}
+
 void collect_scripts(Node* n, std::vector<Node*>& out) {
     if (n->type == NodeType::Element && n->tag == "script") out.push_back(n);
     for (auto& c : n->children) collect_scripts(c.get(), out);
@@ -282,6 +379,32 @@ int32_t nat_child_count(wasm_exec_env_t, int32_t h) {
     return count;
 }
 
+// Child enumeration over *all* node types (childNodes / firstChild), as
+// opposed to nw_child_count/nw_child, which only count elements (children).
+int32_t nat_node_count(wasm_exec_env_t, int32_t h) {
+    Node* n = node_for(h);
+    return n ? static_cast<int32_t>(n->children.size()) : 0;
+}
+
+int32_t nat_node_at(wasm_exec_env_t, int32_t h, int32_t index) {
+    Node* n = node_for(h);
+    if (!n || index < 0 || static_cast<size_t>(index) >= n->children.size()) return 0;
+    return intern(n->children[static_cast<size_t>(index)].get());
+}
+
+int32_t nat_node_type(wasm_exec_env_t, int32_t h) {
+    Node* n = node_for(h);
+    if (!n) return 0;
+    switch (n->type) {
+        case NodeType::Document: return 9;
+        case NodeType::Element: return 1;
+        case NodeType::Text: return 3;
+        case NodeType::Comment: return 8;
+        case NodeType::Doctype: return 10;
+    }
+    return 0;
+}
+
 int32_t nat_child(wasm_exec_env_t, int32_t h, int32_t index) {
     Node* n = node_for(h);
     if (!n || index < 0) return 0;
@@ -296,8 +419,24 @@ int32_t nat_child(wasm_exec_env_t, int32_t h, int32_t index) {
 int32_t nat_create(wasm_exec_env_t, int32_t parent_h, char* tag) {
     if (!g_host || !tag) return 0;
     auto node = std::make_unique<Node>();
-    node->type = NodeType::Element;
-    node->tag = tag;
+    // Two sentinel tags let the shim mint node types createElement cannot name:
+    // text nodes (createTextNode) and document fragments (fragments are
+    // child-only containers, which is exactly what a Document node serializes
+    // as). Without them `document.createTextNode(x)` produced a plain JS object
+    // that no native call understood, so jQuery's fragment building silently
+    // appended nothing.
+    if (std::strcmp(tag, "#text") == 0) {
+        node->type = NodeType::Text;
+    } else if (std::strcmp(tag, "#fragment") == 0) {
+        // Child-only container: a Document node serializes as its children.
+        // The tag stays set so the shim can tell it apart from the real
+        // document (whose tag is empty).
+        node->type = NodeType::Document;
+        node->tag = tag;
+    } else {
+        node->type = NodeType::Element;
+        node->tag = tag;
+    }
     Node* raw = node.get();
     g_host->detached.push_back(std::move(node));
     (void)parent_h;
@@ -397,6 +536,27 @@ void nat_set_text(wasm_exec_env_t, int32_t h, char* val) {
     t->text = val ? val : "";
     t->parent = n;
     n->children.push_back(std::move(t));
+}
+
+int32_t nat_get_html(wasm_exec_env_t, int32_t h, int32_t outer, char* buf, int32_t max) {
+    Node* n = node_for(h);
+    if (!n) return copy_out(std::string(), buf, max);
+    std::string out;
+    // innerHTML on the document is the whole document; outerHTML on it is "",
+    // matching a browser (the document has no start tag).
+    serialize_node(n, outer != 0, out);
+    return copy_out(out, buf, max);
+}
+
+// cloneNode(deep): the new subtree is detached, so it lives in Host::detached
+// until the page appends it somewhere.
+int32_t nat_clone(wasm_exec_env_t, int32_t h, int32_t deep) {
+    Node* n = node_for(h);
+    if (!n) return 0;
+    auto copy = clone_subtree(n, deep != 0);
+    Node* raw = copy.get();
+    g_host->detached.push_back(std::move(copy));
+    return intern(raw);
 }
 
 void nat_set_html(wasm_exec_env_t, int32_t h, char* html) {
@@ -618,6 +778,9 @@ NativeSymbol kSymbols[] = {
     {"nw_parent", reinterpret_cast<void*>(nat_parent), "(i)i", nullptr},
     {"nw_child_count", reinterpret_cast<void*>(nat_child_count), "(i)i", nullptr},
     {"nw_child", reinterpret_cast<void*>(nat_child), "(ii)i", nullptr},
+    {"nw_node_count", reinterpret_cast<void*>(nat_node_count), "(i)i", nullptr},
+    {"nw_node_at", reinterpret_cast<void*>(nat_node_at), "(ii)i", nullptr},
+    {"nw_node_type", reinterpret_cast<void*>(nat_node_type), "(i)i", nullptr},
     {"nw_create", reinterpret_cast<void*>(nat_create), "(i$)i", nullptr},
     {"nw_append", reinterpret_cast<void*>(nat_append), "(ii)i", nullptr},
     {"nw_remove", reinterpret_cast<void*>(nat_remove), "(i)", nullptr},
@@ -628,6 +791,8 @@ NativeSymbol kSymbols[] = {
     {"nw_text", reinterpret_cast<void*>(nat_get_text), "(i*~)i", nullptr},
     {"nw_text_set", reinterpret_cast<void*>(nat_set_text), "(i$)", nullptr},
     {"nw_html_set", reinterpret_cast<void*>(nat_set_html), "(i$)", nullptr},
+    {"nw_html", reinterpret_cast<void*>(nat_get_html), "(ii*~)i", nullptr},
+    {"nw_clone", reinterpret_cast<void*>(nat_clone), "(ii)i", nullptr},
     {"nw_style_set", reinterpret_cast<void*>(nat_set_style), "(i$$)", nullptr},
     {"nw_style_get", reinterpret_cast<void*>(nat_get_style), "(i$*~)i", nullptr},
     {"nw_run_script", reinterpret_cast<void*>(nat_run_script), "($ii)i", nullptr},
@@ -973,6 +1138,25 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
                             ready_rc, ready_err);
     drain_pending_scripts(host, report);
 
+    if (const char* extra = std::getenv("NW_EXTRA_JS_URL")) {
+        std::string body;
+        std::string err;
+        if (fetch_url(extra, body, err)) {
+            const size_t lg0 = host.logs.size();
+            const bool exok = eval_classic(body, extra);
+            uint32_t rc2 = 0;
+            std::string e2;
+            g_host->inst->call_with_strings(
+                "nw_js_eval",
+                "console.log('after-extra using=' + (typeof mw !== 'undefined' && mw.loader ? typeof mw.loader.using : 'nomw'))",
+                "<extra-probe>", rc2, e2);
+            std::fprintf(stderr, "EXTRA %s ok=%d using-log=%s\n", extra, exok ? 1 : 0,
+                         host.logs.substr(lg0).c_str());
+            if (!exok) std::fprintf(stderr, "EXTRA error: %s\n", guest_error().c_str());
+        }
+        else std::fprintf(stderr, "NW_EXTRA_JS_URL fetch failed: %s\n", err.c_str());
+        drain_pending_scripts(host, report);
+    }
     if (std::getenv("NW_PROBE_LOADER")) {
         const char* probe_unused = nullptr;
         (void)probe_unused;
