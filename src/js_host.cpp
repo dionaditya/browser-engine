@@ -953,6 +953,17 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
                             ready_rc, ready_err);
     drain_pending_scripts(host, report);
 
+    if (std::getenv("NW_PROBE_LOADER")) {
+        const char* probe =
+            "try{var st=(typeof mw!=='undefined'&&mw.loader)?mw.loader.state(['skins.vector.js']):null;"
+            "var d=document.createElement('div');d.id='nwprobe';"
+            "d.textContent='STATE '+JSON.stringify(st)+' REG '+(typeof mw!=='undefined'&&mw.loader?Object.keys(mw.loader.moduleRegistry||{}).length:-1);"
+            "document.body.appendChild(d);}catch(e){var d2=document.createElement('div');d2.id='nwprobe';d2.textContent='ERR '+e;document.body.appendChild(d2);}";
+        uint32_t rc = 0;
+        std::string err;
+        inst->call_with_strings("nw_js_eval", probe, "<probe>", rc, err);
+    }
+
     // Page code schedules work from timers and promise jobs; drain them so the
     // DOM it builds is present when layout runs.
     for (int i = 0; i < 4; ++i) {
