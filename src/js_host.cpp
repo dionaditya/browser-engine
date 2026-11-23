@@ -579,6 +579,14 @@ int32_t nat_viewport(wasm_exec_env_t, int32_t which) {
                       : static_cast<int32_t>(g_viewport_width);
 }
 
+// Host-level diagnostics from page JS: prints immediately to stderr so an
+// initialisation failure is visible even when the page never paints. This is the
+// Phase 0 channel; console.log stays in host.logs.
+int32_t nat_diag(wasm_exec_env_t, char* msg) {
+    if (msg) std::fprintf(stderr, "[js] %s\n", msg);
+    return 0;
+}
+
 int32_t nat_run_script(wasm_exec_env_t, char* url, int32_t is_module, int32_t handle) {
     if (!g_host || !url) return -1;
     if (handle && g_host->ran_scripts.count(handle)) return 0;
@@ -924,6 +932,18 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
             continue;
         }
         const bool ok = kind == ScriptKind::Module ? eval_module(code, label) : eval_classic(code, label);
+        if (std::getenv("NW_PROBE_LOADER")) {
+            uint32_t prc = 0;
+            std::string perr;
+            const size_t plog0 = host.logs.size();
+            g_host->inst->call_with_strings(
+                "nw_js_eval",
+                "console.log('loader using=' + (typeof mw !== 'undefined' && mw.loader ? typeof mw.loader.using : 'nomw'))",
+                "<probe-eval>", prc, perr);
+            if (host.logs.size() > plog0)
+                std::fprintf(stderr, "[script %s] %s", label.substr(0, 60).c_str(),
+                             host.logs.substr(plog0).c_str());
+        }
         // Only an error counter counts as a failure: console.log output grows
         // `logs` too, and a script that merely prints is not a failed script.
         const bool threw = host.errors != before_err;
@@ -954,17 +974,24 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     drain_pending_scripts(host, report);
 
     if (std::getenv("NW_PROBE_LOADER")) {
+        const char* probe_unused = nullptr;
+        (void)probe_unused;
         const char* probe =
             "try{var st=(typeof mw!=='undefined'&&mw.loader)?mw.loader.state(['skins.vector.js']):null;"
             "var d=document.createElement('div');d.id='nwprobe';"
             "d.textContent='RLQ '+(window.RLQ?(window.RLQ.length!==undefined?window.RLQ.length:'obj'):'none')"
             "+' LOAD '+(typeof mw!=='undefined'&&mw.loader&&typeof mw.loader.load==='function'?'fn':'no')"
             "+' READY '+JSON.stringify(typeof mw!=='undefined'&&mw.loader?mw.loader.state(['mediawiki.page.ready']):null)"
-            "+' REG '+(typeof mw!=='undefined'&&mw.loader?Object.keys(mw.loader.moduleRegistry||{}).length:-1);"
-            "document.body.appendChild(d);}catch(e){var d2=document.createElement('div');d2.id='nwprobe';d2.textContent='ERR '+e;document.body.appendChild(d2);}";
+            "+' REG '+(typeof mw!=='undefined'&&mw.loader?Object.keys(mw.loader.moduleRegistry||{}).length:-1)"
+            "+' KEYS '+JSON.stringify(Object.keys((mw.loader.moduleRegistry||{})).slice(0,6))"
+            "+' API reg='+(typeof mw.loader.register)+' impl='+(typeof mw.loader.impl)+' using='+(typeof mw.loader.using)"
+            "+' LEN '+(mw.loader.moduleRegistry&&mw.loader.moduleRegistry.length)"
+            "+' LOG '+JSON.stringify(window.__nw_using_log||[]);"
+            "throw new Error('PROBE '+d.textContent);}catch(e){throw e;}";
         uint32_t rc = 0;
         std::string err;
-        inst->call_with_strings("nw_js_eval", probe, "<probe>", rc, err);
+        (void)rc; (void)err;
+        eval_classic(probe, "<probe>");
     }
 
     // Page code schedules work from timers and promise jobs; drain them so the
