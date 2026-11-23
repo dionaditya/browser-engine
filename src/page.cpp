@@ -234,6 +234,25 @@ bool fetch_url(const std::string& url, std::string& body, std::string& error) {
 std::string url_join(const std::string& base, const std::string& ref) {
     if (ref.empty()) return base;
     if (is_http(ref) || ref.rfind("file://", 0) == 0) return ref;
+    // A reference that carries its own scheme is already absolute and must never
+    // be glued onto the base: Codex ships its search glyph as
+    // `url('data:image/svg+xml;utf8,<svg…>')`, and rewriting that to
+    // `/tmp/data:image/svg+xml;…` turned every such icon into a failed file read.
+    if (ref[0] == '#') return base;
+    {
+        const size_t colon = ref.find(':');
+        if (colon != std::string::npos && colon > 0) {
+            bool scheme = true;
+            for (size_t i = 0; i < colon; ++i) {
+                const char c = ref[i];
+                if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '+' || c == '-' || c == '.')) {
+                    scheme = false;
+                    break;
+                }
+            }
+            if (scheme) return ref;
+        }
+    }
     if (!is_http(base)) {
         // Local file: resolve relative to the file's directory.
         if (ref.rfind("//", 0) == 0) return ref.substr(2);
