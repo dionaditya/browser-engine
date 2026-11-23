@@ -1241,6 +1241,7 @@ struct GridTrack {
     float px = -1;    // fixed size, -1 when not fixed
     float fr = 0;     // flex factor
     bool auto_size = false;
+    bool capped = false;  // minmax(min, <definite max>): px is a cap, not a demand
     float used = 0;   // resolved width
 };
 
@@ -1281,13 +1282,15 @@ float layout_grid(Box* box, float x, float y, float width) {
     const int ncols = static_cast<int>(spec.size());
 
     std::vector<GridTrack> tracks(static_cast<size_t>(ncols));
-    float fixed_sum = 0, fr_total = 0;
+    float fixed_sum = 0, fr_total = 0, capped_sum = 0;
     for (int i = 0; i < ncols; ++i) {
         std::string t = spec[static_cast<size_t>(i)];
+        bool from_minmax = false;
         if (t.rfind("minmax(", 0) == 0 && t.back() == ')') {
             const size_t comma = t.find(',');
             if (comma != std::string::npos) t = t.substr(comma + 1);
             while (!t.empty() && (t.back() == ')' || t.back() == ' ')) t.pop_back();
+            from_minmax = true;
         }
         if (t.find("fr") != std::string::npos) {
             tracks[static_cast<size_t>(i)].fr = std::max(0.0f, static_cast<float>(std::atof(t.c_str())));
@@ -1297,7 +1300,9 @@ float layout_grid(Box* box, float x, float y, float width) {
         } else {
             const float v = css_len(t, content_w, -1);
             tracks[static_cast<size_t>(i)].px = v >= 0 ? v : content_w;
+            tracks[static_cast<size_t>(i)].capped = from_minmax && v >= 0;
             fixed_sum += tracks[static_cast<size_t>(i)].px;
+            if (tracks[static_cast<size_t>(i)].capped) capped_sum += tracks[static_cast<size_t>(i)].px;
         }
     }
 
@@ -1405,13 +1410,35 @@ float layout_grid(Box* box, float x, float y, float width) {
 
     const float gap_total = col_gap * static_cast<float>(ncols - 1);
     float free_space = content_w - gap_total - fixed_sum - auto_sum;
+    // A definite max inside minmax() is a cap, not a demand. Vector's article
+    // column is `minmax(0, 59.25rem) min-content`: taking 59.25rem literally
+    // (948px) overflowed a 972px row, so the end column — the Appearance panel
+    // and the TOC — was placed at x=1236, outside the 1280 viewport. Chromium
+    // resolves the capped track to whatever the row leaves: 752px here.
+    float capped_scale = 1.0f;
+    if (free_space < 0 && capped_sum > 0) {
+        const float room = std::max(0.0f, content_w - gap_total - auto_sum);
+        capped_scale = room / capped_sum;
+        free_space = 0;
+    }
     if (free_space < 0) free_space = 0;
 
+    if (std::getenv("NW_DEBUG_GRID")) {
+        std::fprintf(stderr, "grid %s cols='%s' n=%d content_w=%.0f gap=%.0f fixed=%.0f auto=%.0f free=%.0f",
+                     box->node ? (box->node->tag + "." + box->node->get_attr("class")).substr(0, 40).c_str() : "anon",
+                     box->style.grid_template_columns.c_str(), ncols, content_w, col_gap, fixed_sum,
+                     auto_sum, free_space);
+        for (int i = 0; i < ncols; ++i) {
+            const GridTrack& t = tracks[static_cast<size_t>(i)];
+            std::fprintf(stderr, " [%d px=%.0f fr=%.2f auto=%d]", i, t.px, t.fr, (int)t.auto_size);
+        }
+        std::fprintf(stderr, "\n");
+    }
     float col_x = content_x;
     for (int i = 0; i < ncols; ++i) {
         GridTrack& t = tracks[static_cast<size_t>(i)];
         if (t.fr > 0 && fr_total > 0) t.used = free_space * t.fr / fr_total;
-        else if (t.px >= 0) t.used = t.px;
+        else if (t.px >= 0) t.used = t.capped ? t.px * capped_scale : t.px;
         else t.used = auto_w[static_cast<size_t>(i)];
         t.used = std::max(0.0f, t.used);
     }
@@ -1803,11 +1830,19 @@ void layout_flex_column(Box* box, float x, float y, float width) {
 
     const std::string ai = box->style.align_items;
 
+    // Absolutely positioned children are out of flow: they are placed once by
+    // place_absolutes(). Treating them as column items pushed every label down a
+    // row (Codex's `.cdx-radio` is a column flex whose input and icon are both
+    // absolute, so each option was 62px tall with its text on a second line).
+    std::vector<Box*> flow;
+    for (Box* c : box->children)
+        if (!is_abs_pos(c)) flow.push_back(c);
+
     // Measure pass: lay every child out at its cross-axis width so we know its
     // natural height, then place them properly in the second pass.
     std::vector<float> ml, mr, mt, mb, grow, main_h;
     float total = 0;
-    for (Box* c : box->children) {
+    for (Box* c : flow) {
         float cw = content_w;
         const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto") ? ai : c->style.align_self;
         const float dw = declared_width(c, content_w);
@@ -1832,7 +1867,7 @@ void layout_flex_column(Box* box, float x, float y, float width) {
         main_h.push_back(h);
         total += mt.back() + h + mb.back();
     }
-    if (!box->children.empty()) total += row_gap * static_cast<float>(box->children.size() - 1);
+    if (!flow.empty()) total += row_gap * static_cast<float>(flow.size() - 1);
 
     const float declared_h = declared_height(box);
     const bool fixed_main = declared_h >= 0;
@@ -1850,24 +1885,24 @@ void layout_flex_column(Box* box, float x, float y, float width) {
     if (fixed_main && total < content_h) {
         float used = 0;
         for (size_t i = 0; i < main_h.size(); ++i) used += mt[i] + main_h[i] + mb[i];
-        used += row_gap * static_cast<float>(box->children.empty() ? 0 : box->children.size() - 1);
+        used += row_gap * static_cast<float>(flow.empty() ? 0 : flow.size() - 1);
         const float rest = content_h - used;
         const std::string j = box->style.justify_content;
         if (j == "center") cursor += rest / 2.0f;
         else if (j == "flex-end" || j == "end") cursor += rest;
-        else if (j == "space-between" && box->children.size() > 1) {
+        else if (j == "space-between" && flow.size() > 1) {
             /* distributed as extra gap below */
         }
     }
     const float extra_gap = [&] {
-        if (!fixed_main || box->children.size() < 2) return 0.0f;
+        if (!fixed_main || flow.size() < 2) return 0.0f;
         float used = 0;
         for (size_t i = 0; i < main_h.size(); ++i) used += mt[i] + main_h[i] + mb[i];
-        used += row_gap * static_cast<float>(box->children.size() - 1);
+        used += row_gap * static_cast<float>(flow.size() - 1);
         const float rest = content_h - used;
         if (rest <= 0) return 0.0f;
         const std::string j = box->style.justify_content;
-        const float n = static_cast<float>(box->children.size());
+        const float n = static_cast<float>(flow.size());
         if (j == "space-between") return rest / (n - 1);
         if (j == "space-around") return rest / n;
         if (j == "space-evenly") return rest / (n + 1);
@@ -1875,8 +1910,8 @@ void layout_flex_column(Box* box, float x, float y, float width) {
     }();
     if (box->style.justify_content == "space-around" && extra_gap > 0) cursor += extra_gap / 2.0f;
 
-    for (size_t i = 0; i < box->children.size(); ++i) {
-        Box* c = box->children[i];
+    for (size_t i = 0; i < flow.size(); ++i) {
+        Box* c = flow[i];
         const std::string self = (c->style.align_self.empty() || c->style.align_self == "auto") ? ai : c->style.align_self;
         float cw = content_w;
         float dw = declared_width(c, content_w);
