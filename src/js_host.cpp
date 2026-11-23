@@ -962,6 +962,13 @@ bool module_blocked(const std::string& name) {
 // Rewrites a load.php request to the allowed modules. Returns false when every
 // requested module is blocked, after filling `stub` with a ready-state payload.
 bool filter_load_php(const std::string& url, std::string& filtered_url, std::string& stub) {
+    // The contract is "filtered_url is what to fetch". Leaving it empty on the
+    // pass-through path made every *nested module import* fetch "" and fail
+    // with curl's URL_MALFORMAT ("bad/illegal format or missing URL"): a page's
+    // top-level scripts loaded, then the first `import` threw and the whole
+    // module graph was dead — Bootstrap's docs ran with no JS at all, so its
+    // dialogs and tabs never initialised.
+    filtered_url = url;
     if (url.find("load.php") == std::string::npos) return true;
     const size_t m = url.find("modules=");
     if (m == std::string::npos) return true;
@@ -1529,8 +1536,29 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     }
 
     // Page code schedules work from timers and promise jobs; drain them so the
-    // DOM it builds is present when layout runs.
+    // DOM it builds is present when layout runs. ResourceLoader turns this into
+    // a treadmill: each pass runs the 0 ms job timers those jobs scheduled, and
+    // three passes on Wikipedia/Cairo cost 4.4 + 12.2 + 8.6 s. A wall-clock
+    // budget hands the rest to the live tick instead of blocking the first
+    // frame; the article is server-rendered, so what is skipped is widget
+    // chrome that can appear after the page is already readable.
+    const char* drain_budget_env = std::getenv("NW_JS_DRAIN_MS");
+    // 3 s is enough for jQuery + mediawiki + the skin bundle to register; what
+    // is left is module chrome, which the live tick still runs.
+    const double drain_budget = drain_budget_env ? std::atof(drain_budget_env) : 3000.0;
+    const auto drain_clock0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 12; ++i) {
+        if (drain_budget > 0 && i > 0) {
+            const double spent = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - drain_clock0)
+                                     .count();
+            if (spent > drain_budget) {
+                if (std::getenv("NW_DEBUG_PHASE"))
+                    std::fprintf(stderr, "timers-drain: budget %.0fms spent %.0fms at pass %d\n",
+                                 drain_budget, spent, i);
+                break;
+            }
+        }
         uint32_t rc = 0;
         std::string terr;
         const auto t_timers0 = std::chrono::steady_clock::now();

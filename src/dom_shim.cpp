@@ -445,6 +445,88 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.queueMicrotask = function (fn) {
     if (typeof fn === 'function') microtasks.push(fn);
   };
+  // TextEncoder/TextDecoder: QuickJS ships neither. wasm-bindgen glue (Pagefind's
+  // search bundle, which is what "Could not load search bundle" was hiding)
+  // constructs a TextDecoder at module init and dies with "TextDecoder is not
+  // defined" before it ever fetches its .wasm — so one missing global killed a
+  // whole component. UTF-8 both ways, plus latin1/win-1252 for completeness.
+  if (typeof globalThis.TextEncoder === 'undefined') {
+    globalThis.TextEncoder = function () { this.encoding = 'utf-8'; };
+    globalThis.TextEncoder.prototype.encode = function (input) {
+      var s = String(input === undefined ? '' : input);
+      var out = [];
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+          var d = s.charCodeAt(i + 1);
+          if (d >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }
+        }
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      var u = new Uint8Array(out.length);
+      for (var k = 0; k < out.length; k++) u[k] = out[k];
+      return u;
+    };
+    globalThis.TextEncoder.prototype.encodeInto = function (input, dst) {
+      var bytes = this.encode(input);
+      var n = Math.min(bytes.length, dst.length);
+      for (var i = 0; i < n; i++) dst[i] = bytes[i];
+      return { read: String(input).length, written: n };
+    };
+  }
+  if (typeof globalThis.TextDecoder === 'undefined') {
+    globalThis.TextDecoder = function (label, opts) {
+      var l = String(label || 'utf-8').toLowerCase();
+      this.encoding = (l === 'latin1' || l === 'iso-8859-1' || l === 'ascii' ||
+                       l === 'windows-1252' || l === 'us-ascii') ? 'windows-1252' : 'utf-8';
+      this.fatal = !!(opts && opts.fatal);
+      this.ignoreBOM = !!(opts && opts.ignoreBOM);
+    };
+    globalThis.TextDecoder.prototype.decode = function (input) {
+      if (input === undefined || input === null) return '';
+      var b = input;
+      if (b instanceof ArrayBuffer) b = new Uint8Array(b);
+      else if (b.buffer instanceof ArrayBuffer) b = new Uint8Array(b.buffer, b.byteOffset || 0, b.byteLength);
+      var out = '';
+      var chunk = [];
+      var i = 0;
+      if (this.encoding === 'windows-1252') {
+        for (; i < b.length; i++) {
+          chunk.push(String.fromCharCode(b[i]));
+          if (chunk.length >= 4096) { out += chunk.join(''); chunk = []; }
+        }
+        return out + chunk.join('');
+      }
+      if (!this.ignoreBOM && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;
+      while (i < b.length) {
+        var c = b[i++], cp = -1, need = 0;
+        if (c < 0x80) cp = c;
+        else if ((c & 0xe0) === 0xc0) { need = 1; cp = c & 31; }
+        else if ((c & 0xf0) === 0xe0) { need = 2; cp = c & 15; }
+        else if ((c & 0xf8) === 0xf0) { need = 3; cp = c & 7; }
+        if (need) {
+          if (i + need > b.length) { cp = -1; i = b.length; }
+          else {
+            for (var k = 0; k < need; k++) {
+              var cc = b[i++];
+              if ((cc & 0xc0) !== 0x80) { cp = -1; break; }
+              cp = (cp << 6) | (cc & 63);
+            }
+          }
+        }
+        if (cp < 0) { if (this.fatal) throw new TypeError('invalid UTF-8'); cp = 0xfffd; }
+        if (cp > 0xffff) {
+          cp -= 0x10000;
+          chunk.push(String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 1023)));
+        } else chunk.push(String.fromCharCode(cp));
+        if (chunk.length >= 4096) { out += chunk.join(''); chunk = []; }
+      }
+      return out + chunk.join('');
+    };
+  }
   var microtasks = [];
   function runMicrotasks() {
     for (var guard = 0; guard < 16 && microtasks.length; guard++) {
