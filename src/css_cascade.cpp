@@ -1344,20 +1344,36 @@ std::string resolve_line_height(const std::string& value, const std::string& fon
 
 // ---- cascade --------------------------------------------------------------
 
+// The pseudo-element tail of a selector (`::name`, or a legacy single-colon
+// form), "" when the selector targets an element. Any `::name` counts, not only
+// the ones we build.
+std::string pseudo_element_of(const std::string& text) {
+    std::string s = text;
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    const size_t c = s.rfind(':');
+    if (c == std::string::npos || c + 1 >= s.size()) return std::string();
+    const bool dbl = c > 0 && s[c - 1] == ':';
+    const std::string nm = s.substr(c + 1);
+    for (char ch : nm) {
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '-')) return std::string();
+    }
+    if (dbl) return nm;
+    // Legacy single-colon pseudo-elements; `:hover`, `:checked` and friends are
+    // ordinary states and must keep matching the element.
+    static const char* legacy[] = {"before", "after", "first-line", "first-letter"};
+    for (const char* l : legacy)
+        if (nm == l) return nm;
+    return std::string();
+}
+
 // `X::before` / `X:after` rules describe a generated box we do not build. We
 // approximate them on the element itself, but only for properties that paint:
 // applying their `position`/`inset` to the element collapses real layouts
 // (bootstrap.com lost 58px of page height when content/position leaked through).
-static bool pseudo_element_selector(const std::string& text) {
-    static const char* tails[] = {":before", "::before", ":after", "::after", ":first-line",
-                                  ":first-letter", "::backdrop", ":backdrop"};
-    for (const char* t : tails) {
-        const size_t n = std::strlen(t);
-        if (text.size() > n && text.compare(text.size() - n, n, t) == 0) return true;
-    }
-    return false;
-}
-
+//
+// Any `::name` tail is a pseudo-element, including the ones we do not model —
+// `pseudo_element_of` decides, and a rule whose subject is an unmodelled
+// pseudo-element is skipped entirely (see the match loop below).
 static bool pseudo_paint_prop(const std::string& name) {
     return name.rfind("background", 0) == 0 || name == "backdrop-filter" ||
            name == "-webkit-backdrop-filter" || name == "filter" || name == "opacity" ||
@@ -2002,9 +2018,17 @@ void cascade_element(Node* n, const ComputedStyle& parent_style, std::vector<con
             }
             if (!match_parts(n, parts, parts.size() - 1)) continue;
             const int spec = parts.empty() ? cs.specificity : std::max(cs.specificity, spec_of_parts(parts));
+            // A selector whose subject is a pseudo-element we do not build must
+            // not style the element: `::-webkit-search-cancel-button{display:none}`
+            // hid every Codex search input.
+            std::string pname;
+            if (!pseudo_element_of(cs.text).empty()) {
+                pname = pseudo_name_of(cs.text);
+                if (pname.empty()) continue;
+            }
             if (spec > best) {
                 best = spec;
-                pseudo = pseudo_element_selector(cs.text) ? pseudo_name_of(cs.text) : std::string();
+                pseudo = pname;
             }
         }
         if (best < 0) continue;

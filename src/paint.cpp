@@ -1461,6 +1461,13 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
 
     const double radius = corner_radius(box);
     ++g_pstats.boxes;
+    // An anonymous box is a layout artefact (the block that wraps an inline run,
+    // the row a flex container generates), and CSS gives it no background and no
+    // border. It carries a copy of its parent's ComputedStyle, so painting those
+    // unconditionally drew the parent's border a second time inside it — the
+    // duplicated rectangle across Wikipedia's search field was the input's 1px
+    // border repeated on the anonymous block holding the placeholder text.
+    const bool styled = box->node != nullptr;
 
     // A modal <dialog> paints the ::backdrop layer first: full viewport, tinted
     // by the dialog's own `::backdrop` rule when the site has one. Bootstrap 6
@@ -1491,7 +1498,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
 
     // box-shadow paints behind the box: outer shadows only (inset ones are
     // rare and would need the box's own fill as a mask).
-    if (!box->style.box_shadow.empty() && lowered(box->style.box_shadow) != "none") {
+    if (styled && !box->style.box_shadow.empty() && lowered(box->style.box_shadow) != "none") {
         StageTimer _t(&g_pstats.shadow);
         paint_box_shadow(cr, box, radius);
     }
@@ -1501,7 +1508,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         std::fprintf(stderr, "bg %-28s y=%.0f h=%.0f w=%.0f %s\n",
                      box->node ? (box->node->tag + "." + box->node->get_attr("class")).substr(0, 28).c_str() : "anon",
                      box->y, box->height, box->width, box->background.c_str());
-    if (box->style.mask_image.empty() &&
+    if (styled && box->style.mask_image.empty() &&
         (!box->background.empty() || !box->background_image.empty() || radius > 0.5)) {
         StageTimer _t(&g_pstats.bg);
         // An empty background is transparent, NOT the element's text colour:
@@ -1544,7 +1551,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     // Background images stack: the FIRST layer is painted last (on top), so the
     // list is walked backwards. Multiple layers are how hero sections compose
     // several translucent radial glows over a base linear gradient.
-    if (!box->background_image.empty() && box->style.mask_image.empty()) {
+    if (styled && !box->background_image.empty() && box->style.mask_image.empty()) {
         if (getenv("NW_DEBUG_BG"))
             fprintf(stderr, "BG <%s> %s | %s\n", box->node ? box->node->tag.c_str() : "?",
                     box->node ? box->node->get_attr("class").c_str() : "",
@@ -1570,7 +1577,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     const double br = std::max(0.0, num(box->style.border_right_width));
     const double bb = std::max(0.0, num(box->style.border_bottom_width));
     const double bl = std::max(0.0, num(box->style.border_left_width));
-    const bool any_border = bt > 0 || br > 0 || bb > 0 || bl > 0;
+    const bool any_border = styled && (bt > 0 || br > 0 || bb > 0 || bl > 0);
     if (any_border) {
         StageTimer _t(&g_pstats.border);
         const double x = box->x, y = box->y, w = box->width, h = box->height;
@@ -1831,7 +1838,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         }
     }
 
-    if (!box->style.mask_image.empty()) {
+    if (styled && !box->style.mask_image.empty()) {
         const size_t at = box->style.mask_image.find("url(");
         if (at != std::string::npos) {
             const size_t open = at + 4;

@@ -15,6 +15,16 @@
 
 namespace nordwind {
 
+// The scrollable extent of the document. `root->height` is NOT it: Wikipedia's
+// `html{height:100%}` pins the root box to the viewport while the article runs
+// to 5,504 px, so clamping to root->height made max scroll 0 — the page could
+// not scroll in the live view at all. `content_height` is the extent layout
+// published for the whole document.
+static float doc_extent(const Layout& l) {
+    return std::max(l.root ? l.root->height : 0.0f, l.content_height);
+}
+
+
 void Session::read_title() {
     title.clear();
     std::function<void(const Node*)> walk = [&](const Node* n) {
@@ -172,7 +182,7 @@ void collect_anchored(const Box* b, Bands& bands, bool& modal, float extra) {
 bool Session::render_rgba() {
     if (!layout || !layout->root) return false;
     const int page_css_height = static_cast<int>(std::ceil(layout->root->height));
-    const float max_scroll = std::max(0.0f, layout->root->height - height);
+    const float max_scroll = std::max(0.0f, doc_extent(*layout) - height);
     scroll_y = std::min(std::max(0.0f, scroll_y), max_scroll);
     if (doc) doc->scroll_y = scroll_y;
     const int view_h = std::max(1, std::min(height, page_css_height > 0 ? page_css_height : height));
@@ -302,7 +312,7 @@ void Session::after_input() {
     if (scroll_only) {
         // Scrolling is a paint-time change: no scripts, no timers, no layout.
         if (layout && layout->root) {
-            const float maxs = std::max(0.0f, layout->root->height - height);
+            const float maxs = std::max(0.0f, doc_extent(*layout) - height);
             scroll_y = std::min(std::max(0.0f, scroll_y), maxs);
             if (doc) doc->scroll_y = scroll_y;
             update_scroll(layout->root, scroll_y);
@@ -327,7 +337,7 @@ void Session::after_input() {
     // sticky boxes and repaint. This is the difference between ~1.2s and
     // ~15ms per wheel notch on a 4.6k-rule page.
     if (scroll_only && layout && layout->root) {
-        const float maxs = std::max(0.0f, layout->root->height - height);
+        const float maxs = std::max(0.0f, doc_extent(*layout) - height);
         scroll_y = std::min(std::max(0.0f, scroll_y), maxs);
         if (doc) doc->scroll_y = scroll_y;
         update_scroll(layout->root, scroll_y);

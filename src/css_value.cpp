@@ -154,7 +154,25 @@ Length parse_length(const std::string& raw, float font_size, float root_font) {
         // A product term: `1.5rem * 2`, `100% / 3`, `-.5 * var(--gutter)`
         // (var() is substituted upstream). CSS only permits a unitless
         // scalar on one side of * and /.
-        auto eval_term = [&](const std::string& term) -> Length {
+        auto eval_term = [&](const std::string& raw_term) -> Length {
+            // A parenthesised sub-expression, e.g. `calc((12px + 40px) - (18px + 8px))`
+            // — Vector's search box offsets itself with exactly that. Without
+            // unwrapping, the inner term parsed as a plain length and every
+            // nested calc() silently evaluated to 0.
+            std::string term = trim(raw_term);
+            if (term.size() >= 2 && term.front() == '(' && term.back() == ')') {
+                int depth = 0;
+                bool wraps = true;
+                for (size_t i = 0; i < term.size(); ++i) {
+                    if (term[i] == '(') ++depth;
+                    else if (term[i] == ')') {
+                        --depth;
+                        if (depth == 0 && i + 1 != term.size()) { wraps = false; break; }
+                    }
+                }
+                if (wraps) return parse_length("calc(" + trim(term.substr(1, term.size() - 2)) + ")",
+                                               font_size, root_font);
+            }
             const auto parts = split_product(term);
             if (parts.size() == 1) return parse_length(term, font_size, root_font);
             Length acc = parse_length(parts.front().second, font_size, root_font);
