@@ -92,7 +92,7 @@ int main() {
     js_frame(48.0f);
     Node* raf = doc2->find_by_id("raf");
     const std::string raf_text = raf ? text_of(raf) : "";
-    check(raf_text.find("frame 2") != std::string::npos,
+    check(raf_text.find("frame 3") != std::string::npos,
           "requestAnimationFrame ran once per frame");
     check(raf_text.find("t=48") != std::string::npos, "rAF timestamp followed the clock");
     check(raf_text.find("clock=48") != std::string::npos,

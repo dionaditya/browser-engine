@@ -117,7 +117,11 @@ const char* const kDomShim = R"NW_SHIM((function () {
     }
     if (!capture) {
       var h = el['on' + ev.type];
-      if (typeof h === 'function') { try { h.call(el, ev); } catch (e) {} }
+      // An exception in a property handler (script.onload, img.onerror) used to
+      // vanish: ResourceLoader's module loader advances its state machine from
+      // script.onload, so a throw there left modules in 'loading'/'executing'
+      // forever with nothing in the log.
+      if (typeof h === 'function') { try { h.call(el, ev); } catch (e) { __nw_log('on' + ev.type + ': ' + e); } }
       else {
         var f = inlineHandler(el, ev.type);
         if (f) {
@@ -401,7 +405,6 @@ const char* const kDomShim = R"NW_SHIM((function () {
   var clock = 0;
   var timers = [];
   var timerSeq = 1;
-  var rafQueue = [];
   function schedule(fn, delay, repeat) {
     var id = timerSeq++;
     var d = (typeof delay === 'number' && isFinite(delay) && delay > 0) ? delay : 0;
@@ -421,13 +424,23 @@ const char* const kDomShim = R"NW_SHIM((function () {
     for (var i = 0; i < timers.length; i++) if (timers[i].id === id) { timers.splice(i, 1); return; }
   };
   globalThis.clearInterval = globalThis.clearTimeout;
+  // Two rAF queues. During load the host flushes queued frame callbacks without
+  // moving the clock (ResourceLoader inserts embedded module CSS from a rAF
+  // callback). A callback registered *from inside* such a flush belongs to the
+  // next real frame, not to the load flush — otherwise a self-rearming animation
+  // would burn every frame of the page at t=0 while the loader drains.
+  var rafLoadQueue = [];
+  var rafFrameQueue = [];
+  var inRafFlush = false;
   globalThis.requestAnimationFrame = function (fn) {
     var id = timerSeq++;
-    if (typeof fn === 'function') rafQueue.push({ id: id, fn: fn });
+    if (typeof fn === 'function') (inRafFlush ? rafFrameQueue : rafLoadQueue).push({ id: id, fn: fn });
     return id;
   };
   globalThis.cancelAnimationFrame = function (id) {
-    for (var i = 0; i < rafQueue.length; i++) if (rafQueue[i].id === id) { rafQueue.splice(i, 1); return; }
+    var qs = [rafLoadQueue, rafFrameQueue];
+    for (var q = 0; q < qs.length; q++)
+      for (var i = 0; i < qs[q].length; i++) if (qs[q][i].id === id) { qs[q].splice(i, 1); return; }
   };
   globalThis.queueMicrotask = function (fn) {
     if (typeof fn === 'function') microtasks.push(fn);
@@ -476,7 +489,9 @@ const char* const kDomShim = R"NW_SHIM((function () {
     if (!isFinite(target) || target <= clock) target = clock + 16;
     clock = target;
     runDue(clock);
-    var batch = rafQueue; rafQueue = [];
+    var batch = rafFrameQueue.concat(rafLoadQueue);
+    rafFrameQueue = [];
+    rafLoadQueue = [];
     for (var i = 0; i < batch.length; i++) {
       try { batch[i].fn(clock); } catch (e) { __nw_log('rAF: ' + e); }
     }
@@ -484,11 +499,26 @@ const char* const kDomShim = R"NW_SHIM((function () {
     deliverMutations();
     return clock;
   };
+  // Run queued rAF callbacks without moving the clock. The load drain needs
+  // them (ResourceLoader buffers embedded module CSS and flushes it from a
+  // frame callback), but advancing page time before the first paint would shift
+  // the page's animation clock and every later frame timestamp.
+  globalThis.__nw_flush_raf = function () {
+    var batch = rafLoadQueue;
+    rafLoadQueue = [];
+    inRafFlush = true;
+    for (var i = 0; i < batch.length; i++) {
+      try { batch[i].fn(clock); } catch (e) { __nw_log('rAF: ' + e); }
+    }
+    inRafFlush = false;
+    runMicrotasks();
+    deliverMutations();
+  };
   globalThis.__nw_clock = function () { return clock; };
   // How much work the page has queued. The host uses it to skip frames on an
   // idle page instead of re-laying-out a static document forever.
   globalThis.__nw_pending = function () {
-    return timers.length + rafQueue.length + microtasks.length + moQueue.length;
+    return timers.length + rafLoadQueue.length + rafFrameQueue.length + microtasks.length + moQueue.length;
   };
   globalThis.__nw_run_microtasks = function () { runMicrotasks(); deliverMutations(); };
 

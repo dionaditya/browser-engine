@@ -705,6 +705,20 @@ bool eval_classic(const std::string& code, const std::string& label) {
     return false;
 }
 
+// Every eval the host issues itself counts as an active guest call. Without
+// this, a <script> the page appends (or a fetch the loader starts) from inside
+// that eval looks like a depth-0 call and nat_run_script re-enters wasm, which
+// WAMR rejects with "guest malloc failed" and "invalid exec env". That is what
+// left ResourceLoader modules stuck in 'executing'/'loading'.
+bool eval_from_host(WasmInstance* inst, const std::string& code, const std::string& label,
+                    uint32_t& rc, std::string& err) {
+    if (!inst) return false;
+    if (g_host) ++g_host->guest_depth;
+    const bool ok = inst->call_with_strings("nw_js_eval", code, label, rc, err);
+    if (g_host) --g_host->guest_depth;
+    return ok;
+}
+
 bool eval_module(const std::string& code, const std::string& label) {
     if (std::getenv("NW_DEBUG_PHASE"))
         std::fprintf(stderr, "eval-mod %zu %s\n", code.size(), label.substr(0, 100).c_str());
@@ -867,7 +881,7 @@ std::string last_error(WasmInstance* inst) {
 bool eval_in_guest(WasmInstance* inst, const std::string& code, const std::string& label,
                    std::string& err) {
     uint32_t rc = 0;
-    if (!inst->call_with_strings("nw_js_eval", code, label, rc, err)) return false;
+    if (!eval_from_host(inst, code, label, rc, err)) return false;
     if (rc == 0) return true;
     const std::string msg = last_error(inst);
     err = msg.empty() ? "JS exception" : msg;
@@ -945,6 +959,10 @@ bool run_js_file(const std::string& path, const std::string& engine_wasm, std::s
 // <script> appended from JS). Each entry is evaluated at top level, one at a
 // time, and may itself queue more.
 static void drain_pending_scripts(Host& host, JsReport& report) {
+    // Only at depth 0: draining evaluates wasm, so doing it inside a live guest
+    // call is the re-entry that WAMR rejects. Every caller sits in a host-side
+    // eval after the outer call returned.
+    if (host.guest_depth != 0) return;
     int guard = 0;
     while (!host.pending_scripts.empty() && ++guard < 64) {
         auto item = std::move(host.pending_scripts.front());
@@ -1133,30 +1151,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     // drain whatever they queued.
     uint32_t ready_rc = 0;
     std::string ready_err;
-    inst->call_with_strings("nw_js_eval",
-                            "typeof __nw_dom_ready === 'function' && __nw_dom_ready()", "<ready>",
-                            ready_rc, ready_err);
+    eval_from_host(inst.get(), "typeof __nw_dom_ready === 'function' && __nw_dom_ready()", "<ready>",
+                   ready_rc, ready_err);
     drain_pending_scripts(host, report);
 
-    if (const char* extra = std::getenv("NW_EXTRA_JS_URL")) {
-        std::string body;
-        std::string err;
-        if (fetch_url(extra, body, err)) {
-            const size_t lg0 = host.logs.size();
-            const bool exok = eval_classic(body, extra);
-            uint32_t rc2 = 0;
-            std::string e2;
-            g_host->inst->call_with_strings(
-                "nw_js_eval",
-                "console.log('after-extra using=' + (typeof mw !== 'undefined' && mw.loader ? typeof mw.loader.using : 'nomw'))",
-                "<extra-probe>", rc2, e2);
-            std::fprintf(stderr, "EXTRA %s ok=%d using-log=%s\n", extra, exok ? 1 : 0,
-                         host.logs.substr(lg0).c_str());
-            if (!exok) std::fprintf(stderr, "EXTRA error: %s\n", guest_error().c_str());
-        }
-        else std::fprintf(stderr, "NW_EXTRA_JS_URL fetch failed: %s\n", err.c_str());
-        drain_pending_scripts(host, report);
-    }
     if (std::getenv("NW_PROBE_LOADER")) {
         const char* probe_unused = nullptr;
         (void)probe_unused;
@@ -1180,14 +1178,51 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
 
     // Page code schedules work from timers and promise jobs; drain them so the
     // DOM it builds is present when layout runs.
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 12; ++i) {
         uint32_t rc = 0;
         std::string terr;
-        if (!inst->call_with_strings("nw_js_eval", "typeof __nw_run_timers === 'function' && __nw_run_timers()",
-                                     "<timers>", rc, terr))
+        if (!eval_from_host(inst.get(), "typeof __nw_run_timers === 'function' && __nw_run_timers()",
+                            "<timers>", rc, terr))
             break;
         drain_pending_scripts(host, report);
+        // Flush queued frame callbacks without moving the clock. ResourceLoader
+        // buffers embedded module CSS and flushes it from a requestAnimationFrame
+        // callback, so without a frame those modules sit in 'executing' forever
+        // and everything that depends on them (skins.vector.js,
+        // mediawiki.page.ready) never runs. The clock is left alone: it has to
+        // start where the first real paint says it does.
+        eval_from_host(inst.get(), "typeof __nw_flush_raf === 'function' && __nw_flush_raf()", "<raf>",
+                       rc, terr);
+        drain_pending_scripts(host, report);
         if (!host.logs.empty() && host.logs.size() > 4000000) break;
+    }
+    if (const char* extra = std::getenv("NW_EXTRA_JS_URL")) {
+        std::string body;
+        std::string err;
+        if (fetch_url(extra, body, err)) {
+            const size_t lg0 = host.logs.size();
+            const bool exok = eval_classic(body, extra);
+            uint32_t rc2 = 0;
+            std::string e2;
+            eval_from_host(
+                g_host->inst,
+                "console.log('after-extra using=' + (typeof mw !== 'undefined' && mw.loader ? typeof mw.loader.using : 'nomw'))",
+                "<extra-probe>", rc2, e2);
+            std::fprintf(stderr, "EXTRA %s ok=%d using-log=%s\n", extra, exok ? 1 : 0,
+                         host.logs.substr(lg0).c_str());
+            if (!exok) std::fprintf(stderr, "EXTRA error: %s\n", guest_error().c_str());
+        }
+        else std::fprintf(stderr, "NW_EXTRA_JS_URL fetch failed: %s\n", err.c_str());
+        drain_pending_scripts(host, report);
+    }
+
+    // Page console output is only kept for the first script error; this dumps
+    // the tail of it (mw.trackError and friends land here) for debugging.
+    if (std::getenv("NW_DUMP_LOGS")) {
+        const size_t cap = 8000;
+        const std::string tail = host.logs.size() > cap ? host.logs.substr(host.logs.size() - cap) : host.logs;
+        std::fprintf(stderr, "PAGE LOGS (tail %zu of %zu bytes):\n%s\n", tail.size(), host.logs.size(),
+                     tail.c_str());
     }
 
     std::vector<Node*> styles;
@@ -1238,7 +1273,7 @@ bool js_frame(float until_ms) {
     std::snprintf(code, sizeof(code), "__nw_frame(%g)", static_cast<double>(until_ms));
     uint32_t rc = 0;
     std::string err;
-    if (!g_live_inst->call_with_strings("nw_js_eval", code, "<frame>", rc, err)) return false;
+    if (!eval_from_host(g_live_inst.get(), code, "<frame>", rc, err)) return false;
     if (rc != 0) {
         g_host->logs += "frame: " + guest_error() + "\n";
         ++g_host->errors;
@@ -1264,9 +1299,9 @@ bool js_run_microtasks() {
     if (!js_available()) return false;
     uint32_t rc = 0;
     std::string err;
-    if (!g_live_inst->call_with_strings("nw_js_eval",
-                                        "typeof __nw_run_microtasks === 'function' && __nw_run_microtasks()",
-                                        "<microtasks>", rc, err))
+    if (!eval_from_host(g_live_inst.get(),
+                        "typeof __nw_run_microtasks === 'function' && __nw_run_microtasks()",
+                        "<microtasks>", rc, err))
         return false;
     return rc == 0;
 }
@@ -1303,7 +1338,7 @@ bool eval_guest_ok(const std::string& code, const char* label) {
     if (!js_available()) return false;
     uint32_t rc = 0;
     std::string err;
-    if (!g_live_inst->call_with_strings("nw_js_eval", code, label, rc, err)) return false;
+    if (!eval_from_host(g_live_inst.get(), code, label, rc, err)) return false;
     if (rc != 0) {
         g_host->logs += std::string(label) + ": " + guest_error() + "\n";
         ++g_host->errors;
@@ -1351,7 +1386,7 @@ bool js_dispatch(Node* target, const std::string& type, float x, float y) {
                              std::to_string(static_cast<int>(y)) + "})";
     uint32_t rc = 0;
     std::string err;
-    if (!g_live_inst->call_with_strings("nw_js_eval", code, "<input>", rc, err)) {
+    if (!eval_from_host(g_live_inst.get(), code, "<input>", rc, err)) {
         std::fprintf(stderr, "nordwind: dispatch %s failed: %s\n", type.c_str(), err.c_str());
         return false;
     }
@@ -1369,7 +1404,7 @@ bool js_click(Node* target, float x, float y) {
                              std::to_string(static_cast<int>(y)) + ")";
     uint32_t rc = 0;
     std::string err;
-    if (!g_live_inst->call_with_strings("nw_js_eval", code, "<click>", rc, err)) {
+    if (!eval_from_host(g_live_inst.get(), code, "<click>", rc, err)) {
         std::fprintf(stderr, "nordwind: click failed: %s\n", err.c_str());
         return false;
     }

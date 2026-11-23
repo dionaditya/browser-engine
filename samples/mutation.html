@@ -38,7 +38,10 @@
     frames++;
     document.getElementById('raf').textContent =
         'frame ' + frames + ' t=' + t + ' clock=' + Math.round(performance.now());
-    if (frames < 2) requestAnimationFrame(step);
+    // Three frames: the engine fires one frame during load (ResourceLoader
+    // flushes embedded module CSS from a rAF callback), then the two frames the
+    // host drives with js_frame().
+    if (frames < 3) requestAnimationFrame(step);
   });
 </script>
 </body>
