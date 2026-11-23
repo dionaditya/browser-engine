@@ -529,6 +529,14 @@ std::string resolve_vars(const std::string& value, const VarLookup& lookup, int 
         bool found = lookup(name, replacement);
         if (found) {
             replacement = resolve_vars(replacement, lookup, depth + 1);
+            // A definition that resolves back into a var() (a self-referential or
+            // too-deep chain) is not a usable value: use the fallback, which is
+            // what the browser does. Vector sizes every icon with
+            // `calc(var(--font-size-medium, 1rem) + 4px)`; leaving the raw chain
+            // in place made the whole navbar 4px tall.
+            if (!fallback.empty() && replacement.find("var(") != std::string::npos) {
+                replacement = resolve_vars(fallback, lookup, depth + 1);
+            }
         } else if (!fallback.empty()) {
             replacement = resolve_vars(fallback, lookup, depth + 1);
         }
