@@ -38,6 +38,15 @@ void count_text(const Box* b, int& lines, size_t& chars) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Whole-process wall clock for NW_DEBUG_TIME. Every printed phase starts
+    // *after* this, so "total - sum(phases)" is the part of a load that no phase
+    // line owns: document fetch, wasm boot, font enumeration, thread joins.
+    const auto t_proc0 = std::chrono::steady_clock::now();
+    auto proc_ms = [&] {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t_proc0).count();
+    };
+
     // `--run-wasm <file.wasm> [args...]`: execute a WASI module as a command.
     // This is the proof path for "another language inside wasm" -- whatever the
     // module was compiled from, the engine only sees `_start` and its output.
@@ -108,6 +117,7 @@ int main(int argc, char** argv) {
     float page_time_ms = 16;   // one frame of page time by default
     std::string focus_sel, type_text, select_spec;
     std::vector<std::string> key_specs;
+    std::vector<std::string> eval_specs;   // --eval: probe page state, prints what it logs
     int serve_port = 0;
     bool windowed = false;
     float zoom = 1.0f;   // device scale: layout at width/zoom, paint scaled
@@ -181,6 +191,8 @@ int main(int argc, char** argv) {
             focus_sel = argv[++i];
         } else if (a == "--type" && i + 1 < argc) {
             type_text = argv[++i];
+        } else if (a == "--eval" && i + 1 < argc) {
+            eval_specs.push_back(argv[++i]);
         } else if ((a == "--key" || a == "--press") && i + 1 < argc) {
             // Named key, optionally with modifiers: Enter, Tab, Escape, ArrowDown,
             // ctrl+Enter. Repeatable; each fires keydown/keypress/keyup.
@@ -224,7 +236,13 @@ int main(int argc, char** argv) {
         return run_view_server(cfg);
     }
 
+    const auto t_load0 = std::chrono::steady_clock::now();
     LoadedPage page = load_page(input);
+    const auto t_load1 = std::chrono::steady_clock::now();
+    const double fetch_ms =
+        std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: fetch %.0fms (%zu bytes)\n", fetch_ms, page.html.size());
     if (!page.error.empty()) {
         std::fprintf(stderr, "nordwind: %s\n", page.error.c_str());
         return 1;
@@ -235,10 +253,10 @@ int main(int argc, char** argv) {
 
     const auto t_parse0 = std::chrono::steady_clock::now();
     auto doc = parse_html(page.html);
+    const double parse_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count();
     if (std::getenv("NW_DEBUG_TIME"))
-        std::fprintf(stderr, "phase: html parse %.0fms (%zu bytes)\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count(),
-                     page.html.size());
+        std::fprintf(stderr, "phase: html parse %.0fms (%zu bytes)\n", parse_ms, page.html.size());
     if (!doc) {
         std::fprintf(stderr, "nordwind: parse failed\n");
         return 1;
@@ -258,7 +276,14 @@ int main(int argc, char** argv) {
     StyleSheet sheet = StyleSheet::parse(css_text);
     const long long t_css1 = now_ms();
     // Webfonts must be on disk before anything measures text.
+    const auto t_font0 = std::chrono::steady_clock::now();
     load_font_faces(sheet.font_faces, page.base_url);
+    const auto t_font1 = std::chrono::steady_clock::now();
+    const double fonts_ms =
+        std::chrono::duration<double, std::milli>(t_font1 - t_font0).count();
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: fonts %.0fms\n", fonts_ms);
+
     if (dump_none) {
         for (const Rule& r : sheet.rules) {
             for (const Declaration& d : r.decls) {
@@ -275,9 +300,10 @@ int main(int argc, char** argv) {
     auto sheet_ptr = std::make_shared<StyleSheet>(std::move(sheet));
     const auto t_cas0b = std::chrono::steady_clock::now();
     apply_cascade(doc.get(), *sheet_ptr);
+    const auto t_cas1b = std::chrono::steady_clock::now();
     if (std::getenv("NW_DEBUG_TIME"))
         std::fprintf(stderr, "phase: cascade %.0fms\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cas0b).count());
+                     std::chrono::duration<double, std::milli>(t_cas1b - t_cas0b).count());
 
     // Layout in one place, with the viewport scrollbar handled the way a browser
     // does it: a document taller than the viewport reserves the classic 15px
@@ -347,9 +373,9 @@ int main(int argc, char** argv) {
 
     const auto t_js0b = std::chrono::steady_clock::now();
     const JsReport js = run_scripts(doc.get(), page.base_url);
+    const double js_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_js0b).count();
     if (std::getenv("NW_DEBUG_TIME")) {
-        const double js_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_js0b).count();
         std::fprintf(stderr, "phase: js %.0fms (network %.0fms in %lld requests, cumulative)\n", js_ms,
                      g_fetch_us / 1000.0, g_fetch_count);
     }
@@ -405,9 +431,12 @@ int main(int argc, char** argv) {
         prefetch_images(urls);
     }
     auto layout = relayout_plain();
+    const auto t_lay0s = t_lay0;
+    const auto t_lay1s = std::chrono::steady_clock::now();
+    const double layout_ms =
+        std::chrono::duration<double, std::milli>(t_lay1s - t_lay0s).count();
     if (std::getenv("NW_DEBUG_TIME"))
-        std::fprintf(stderr, "phase: layout %.0fms\n",
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count());
+        std::fprintf(stderr, "phase: layout %.0fms\n", layout_ms);
     const long long t_lay1 = now_ms();
     if (!layout || !layout->root) {
         std::fprintf(stderr, "nordwind: layout failed\n");
@@ -464,19 +493,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (std::getenv("NW_DUMP_DOM")) {
-        std::function<void(const Node*, int)> dump = [&](const Node* n, int depth) {
-            if (n->type == NodeType::Element) {
-                const auto it = n->computed_style.find("display");
-                const std::string disp = it == n->computed_style.end() ? "-" : it->second;
-                std::printf("DOM %*s%s.%s display=%s\n", depth * 2, "", n->tag.c_str(),
-                            n->get_attr("class").c_str(), disp.c_str());
-                ++depth;
-            }
-            for (const auto& c : n->children) dump(c.get(), depth);
-        };
-        dump(doc.get(), 0);
-    }
+    // Shared by the pre-input dump and the post-input one below: the first shows
+    // what the page built on load, the second what a click/typing changed (a
+    // search dialog that stays on its skeleton is only visible in the latter).
+    std::function<void(const Node*, int)> dump_dom_tree = [&](const Node* n, int depth) {
+        if (n->type == NodeType::Element) {
+            const auto it = n->computed_style.find("display");
+            const std::string disp = it == n->computed_style.end() ? "-" : it->second;
+            std::printf("DOM %*s%s.%s display=%s\n", depth * 2, "", n->tag.c_str(),
+                        n->get_attr("class").c_str(), disp.c_str());
+            ++depth;
+        }
+        for (const auto& c : n->children) dump_dom_tree(c.get(), depth);
+    };
+    if (std::getenv("NW_DUMP_DOM")) dump_dom_tree(doc.get(), 0);
 
     // ---- page time ----------------------------------------------------------
     // The browser contract this engine now runs: mutations invalidate layout,
@@ -487,24 +517,47 @@ int main(int argc, char** argv) {
     // the result instead of the pre-script skeleton.
     float page_now = 0;
     auto pump = [&](float until_ms) {
+        const bool dbg = std::getenv("NW_DEBUG_TIME") != nullptr;
         for (int pass = 0; pass < 256 && page_now < until_ms + 16.0f; ++pass) {
             if (!js_available()) break;
             page_now += 16.0f;
+            const auto p0 = std::chrono::steady_clock::now();
             if (!js_frame(page_now)) break;
+            const auto p1 = std::chrono::steady_clock::now();
             {
                 const std::string secs = std::to_string(page_now / 1000.0f);
                 setenv("NW_ANIM_TIME", secs.c_str(), 1);
             }
+            double cas_ms = 0, lay_ms = 0;
+            bool relaid = false;
             if (layout_dirty()) {
                 clear_layout_dirty();
+                const auto c0 = std::chrono::steady_clock::now();
                 apply_cascade_incremental(doc.get(), *sheet_ptr);
+                const auto c1 = std::chrono::steady_clock::now();
                 auto l = relayout_plain();
+                const auto c2 = std::chrono::steady_clock::now();
+                cas_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
+                lay_ms = std::chrono::duration<double, std::milli>(c2 - c1).count();
+                relaid = true;
                 if (l && l->root) layout = std::move(l);
             }
+            if (dbg)
+                std::fprintf(stderr, "pump-pass %d t=%.0fms js_frame %.0fms%s cascade %.0fms layout %.0fms\n",
+                             pass, page_now,
+                             std::chrono::duration<double, std::milli>(p1 - p0).count(),
+                             relaid ? "" : " (no reflow)", cas_ms, lay_ms);
             if (page_now >= until_ms && !layout_dirty()) break;
         }
     };
+    const auto t_pump0 = std::chrono::steady_clock::now();
     pump(page_time_ms);
+    const auto t_pump1 = std::chrono::steady_clock::now();
+    const double frame_ms =
+        std::chrono::duration<double, std::milli>(t_pump1 - t_pump0).count();
+    if (std::getenv("NW_DEBUG_TIME"))
+        std::fprintf(stderr, "phase: first-frame %.0fms\n", frame_ms);
+
 
     // ---- selection ---------------------------------------------------------
     if (!select_spec.empty()) {
@@ -603,6 +656,13 @@ int main(int argc, char** argv) {
         relayout_now();
         pump(page_now + 16.0f);
     }
+    for (const std::string& code : eval_specs) {
+        if (!js_available()) break;
+        const std::string out = js_eval(code);
+        std::printf("nordwind: eval %s\n", out.empty() ? "(no output)" : out.c_str());
+        relayout_now();
+        pump(page_now + 16.0f);
+    }
     for (const std::string& spec : key_specs) {
         if (!js_available()) break;
         std::string key;
@@ -611,6 +671,14 @@ int main(int argc, char** argv) {
         if (!js_key(key, key, mods)) std::fprintf(stderr, "nordwind: key %s failed\n", spec.c_str());
         relayout_now();
         pump(page_now + 16.0f);
+    }
+    if (std::getenv("NW_JS_DEBUG")) {
+        const std::string logs = js_logs();
+        if (!logs.empty()) std::fprintf(stderr, "---- page logs ----\n%s\n", logs.c_str());
+    }
+    if (std::getenv("NW_DUMP_DOM_AFTER")) {
+        std::printf("---- dom after input ----\n");
+        dump_dom_tree(doc.get(), 0);
     }
     js_shutdown();
 
@@ -700,13 +768,19 @@ int main(int argc, char** argv) {
     const int paint_h = height > 0 ? std::min(height, max_height) : 1;
 
     const float paint_scroll = layout->root ? layout->root->scroll_y : scroll_y;
-    const long long t_paint0 = now_ms();
-    if (!paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll, zoom, device)) {
+    bool paint_ok = true;
+    const double paint_ms = [&] {
+        const auto p0 = std::chrono::steady_clock::now();
+        const bool ok = paint_to_png(*layout, out_png, width, paint_h, "#ffffff", paint_scroll, zoom, device);
+        paint_ok = ok;
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+    }();
+    if (!paint_ok) {
         std::fprintf(stderr, "nordwind: paint failed\n");
         return 1;
     }
     if (std::getenv("NW_DEBUG_TIME")) {
-        const long long t_paint1 = now_ms();
+        const long long t_paint1 = now_ms(), t_paint0 = t_paint1 - static_cast<long long>(paint_ms);
         std::fprintf(stderr,
                      "time: parse+css %.0fms | cascade %.0fms | layout %.0fms | paint %.0fms\n",
                      (t_css1 - t_css0) / 1000.0, (t_cas1 - t_cas0) / 1000.0,
@@ -714,5 +788,20 @@ int main(int argc, char** argv) {
     }
     std::printf("nordwind: wrote %s (%dx%d%s)\n", out_png.c_str(), width, paint_h,
                 paint_h < height ? ", clipped" : "");
+    if (std::getenv("NW_DEBUG_TIME")) {
+        const double cssparse_ms = static_cast<double>(t_css1 - t_css0);
+        const double cascade0_ms = static_cast<double>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t_cas1b - t_cas0b).count());
+        const double cascade1_ms = static_cast<double>(t_cas1 - t_cas0);
+        const double total = proc_ms();
+        const double sum = fetch_ms + parse_ms + cssparse_ms + cascade0_ms + fonts_ms + js_ms +
+                           cascade1_ms + layout_ms + frame_ms + paint_ms;
+        std::fprintf(stderr,
+                     "time-total: %.0fms | fetch %.0f | parse %.0f | cssparse %.0f | cascade0 %.0f | "
+                     "fonts %.0f | js %.0f | cascade1 %.0f | layout %.0f | frame %.0f | paint %.0f | "
+                     "unaccounted %.0f\n",
+                     total, fetch_ms, parse_ms, cssparse_ms, cascade0_ms, fonts_ms, js_ms,
+                     cascade1_ms, layout_ms, frame_ms, paint_ms, total - sum);
+    }
     return 0;
 }
