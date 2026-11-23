@@ -58,7 +58,9 @@ bool load_asset_bytes(const std::string& url, std::string& out) {
         std::string err;
         return fetch_url(url, out, err) && !out.empty();
     }
-    std::ifstream in(url, std::ios::binary);
+    std::string path = url;
+    if (path.rfind("file://", 0) == 0) path = path.substr(7);
+    std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     std::ostringstream ss;
     ss << in.rdbuf();

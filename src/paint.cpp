@@ -1439,7 +1439,8 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
         paint_box_shadow(cr, box, radius);
     }
 
-    if (!box->background.empty() || !box->background_image.empty() || radius > 0.5) {
+    if (box->style.mask_image.empty() &&
+        (!box->background.empty() || !box->background_image.empty() || radius > 0.5)) {
         StageTimer _t(&g_pstats.bg);
         // An empty background is transparent, NOT the element's text colour:
         // resolve_color()'s currentColor fallback would otherwise flood every
@@ -1481,7 +1482,7 @@ void paint_box(cairo_t* cr, const Box* box, bool cull) {
     // Background images stack: the FIRST layer is painted last (on top), so the
     // list is walked backwards. Multiple layers are how hero sections compose
     // several translucent radial glows over a base linear gradient.
-    if (!box->background_image.empty()) {
+    if (!box->background_image.empty() && box->style.mask_image.empty()) {
         if (getenv("NW_DEBUG_BG"))
             fprintf(stderr, "BG <%s> %s | %s\n", box->node ? box->node->tag.c_str() : "?",
                     box->node ? box->node->get_attr("class").c_str() : "",
