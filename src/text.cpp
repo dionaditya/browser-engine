@@ -3,6 +3,7 @@
 #include <hb-ft.h>
 
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -239,6 +240,41 @@ std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
     FT_Face face = font.shape_face ? font.shape_face : font.face;
     if (!face || utf8.empty()) return out;
 
+    // Cross-pass shaped-run cache, the same idea as Nordstjernen's
+    // ns-shape-cache.c: a word is measured for line breaking, then shaped again
+    // when its TextBox is emitted, and the whole document is laid out twice (a
+    // pre-script frame, then the post-script one), so identical bytes are
+    // shaped over and over. hb_shape on a run depends only on the face, the
+    // size and the text here (no pre/post context is set), so that is the key.
+    struct ShapeKey {
+        std::string text, path;
+        int size64;
+        bool operator==(const ShapeKey& o) const {
+            return size64 == o.size64 && path == o.path && text == o.text;
+        }
+    };
+    struct ShapeKeyHash {
+        size_t operator()(const ShapeKey& k) const {
+            size_t h = std::hash<std::string>{}(k.text);
+            h ^= std::hash<std::string>{}(k.path) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.size64) * 0x9e3779b97f4a7c15ull;
+            return h;
+        }
+    };
+    static std::unordered_map<ShapeKey, std::vector<Glyph>, ShapeKeyHash> cache;
+    static long long hits = 0, misses = 0;
+    const ShapeKey key{utf8, font.path, static_cast<int>(font.size_px * 64.0f)};
+    auto hit = cache.find(key);
+    if (hit != cache.end()) {
+        ++hits;
+        if (std::getenv("NW_DEBUG_TEXT_CACHE"))
+            std::fprintf(stderr, "shape-cache: hit %lld miss %lld entries %zu\n", hits, misses,
+                         cache.size());
+        return hit->second;
+    }
+    ++misses;
+    if (cache.size() >= 50000) cache.clear();
+
     // A HarfBuzz font wraps an FT_Face and is expensive to build; one per face
     // is enough. Reusing the buffer too — line breaking shapes thousands of
     // words, and create/destroy per call was ~1ms each (11k unique words = 14s
@@ -276,6 +312,12 @@ std::vector<Glyph> shape_text(const Font& font, const std::string& utf8) {
         out.push_back(g);
     }
 
+    // Only runs that fit the cache: a huge text node (a script's pre block,
+    // an inline JSON blob) would evict everything useful for one hit.
+    if (utf8.size() <= 4096) cache.emplace(key, out);
+    if (std::getenv("NW_DEBUG_TEXT_CACHE"))
+        std::fprintf(stderr, "shape-cache: hit %lld miss %lld entries %zu\n", hits, misses,
+                     cache.size());
     return out;
 }
 
