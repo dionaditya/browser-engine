@@ -27,6 +27,11 @@ JsReport run_scripts(Node* doc, const std::string& base_url);
 // Host-side reflow: the shim calls geometry reads after mutations, and they ask
 // this hook to re-cascade and re-lay-out before answering.
 void set_reflow_hook(std::function<void()> fn);
+// Attribution for the script phase: time spent in the reflow hook (incremental
+// cascade + full relayout) *while page scripts run*. Those seconds are inside
+// the eval that asked for geometry, so a phase total minus eval time hides them.
+extern long long g_reflow_us;
+extern long long g_reflow_count;
 // Publishes the page extent from the last layout pass so the shim can answer
 // document.scrollingElement.scrollHeight when `html{height:100%}` pins the root
 // box to the viewport.

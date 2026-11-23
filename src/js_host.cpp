@@ -77,6 +77,15 @@ std::vector<Node*> g_dirty_nodes;
 // Page extent published by the last layout pass (see layout.h content_height).
 float g_doc_content_h = 0;
 
+// Script-phase attribution (printed by run_scripts under NW_DEBUG_TIME). The
+// phase total on Main_Page was 6.9 s while evals summed to 2.1 s and network to
+// 2.7 s; the missing seconds are here, not in QuickJS.
+double g_eval_ms = 0;   // inside nw_js_eval, reflow included
+double g_boot_ms = 0;   // wasm load + instantiate + nw_js_init + DOM shim
+double g_timers_ms = 0; // __nw_run_timers evals
+double g_raf_ms = 0;    // __nw_flush_raf evals
+double g_ready_ms = 0;  // __nw_dom_ready
+
 // Defined below (module blocklist); nat_fetch/nat_run_script both use it.
 bool filter_load_php(const std::string& url, std::string& filtered_url, std::string& stub);
 bool module_blocked(const std::string& name);
@@ -822,9 +831,10 @@ bool eval_classic_impl(const std::string& code, const std::string& label) {
         const std::string& label;
         size_t bytes;
         ~EvalTimer() {
-            if (!std::getenv("NW_DEBUG_PHASE")) return;
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0).count();
+            g_eval_ms += static_cast<double>(ms);
+            if (!std::getenv("NW_DEBUG_PHASE")) return;
             if (std::getenv("NW_DEBUG_PHASE_ALL") || ms >= 20)
                 std::fprintf(stderr, "eval-time %5lld ms  %7zu B  %s\n", (long long)ms, bytes,
                              label.substr(0, 80).c_str());
@@ -1288,6 +1298,10 @@ std::unique_ptr<Host> g_host_owner;
 
 JsReport run_scripts(Node* doc, const std::string& base_url) {
     JsReport report;
+    const auto t_total0 = std::chrono::steady_clock::now();
+    const long long net0 = g_fetch_us;
+    g_eval_ms = g_boot_ms = g_timers_ms = g_raf_ms = g_ready_ms = 0;
+    const long long reflow0 = g_reflow_us;
 
     std::vector<Node*> scripts;
     collect_scripts(doc, scripts);
@@ -1361,6 +1375,7 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         std::fprintf(stderr, "nordwind: DOM shim failed: %s\n", err.c_str());
         report.first_error = "DOM shim: " + err;
     }
+    g_boot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
 
     // NW_PRE_JS_URL evaluates a probe *before* the page's own scripts, so it can
     // wrap APIs (mw.util.addPortlet, mw.message) before a skin module calls them.
@@ -1486,8 +1501,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     // drain whatever they queued.
     uint32_t ready_rc = 0;
     std::string ready_err;
+    const auto t_ready0 = std::chrono::steady_clock::now();
     eval_from_host(inst.get(), "typeof __nw_dom_ready === 'function' && __nw_dom_ready()", "<ready>",
                    ready_rc, ready_err);
+    g_ready_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ready0).count();
     drain_pending_scripts(host, report);
 
     if (std::getenv("NW_PROBE_LOADER")) {
@@ -1516,9 +1533,14 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     for (int i = 0; i < 12; ++i) {
         uint32_t rc = 0;
         std::string terr;
+        const auto t_timers0 = std::chrono::steady_clock::now();
         if (!eval_from_host(inst.get(), "typeof __nw_run_timers === 'function' && __nw_run_timers()",
                             "<timers>", rc, terr))
             break;
+        g_timers_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_timers0).count();
+        if (std::getenv("NW_DEBUG_PHASE"))
+            std::fprintf(stderr, "timers-pass %d: %.0fms\n", i,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_timers0).count());
         drain_pending_scripts(host, report);
         // Flush queued frame callbacks without moving the clock. ResourceLoader
         // buffers embedded module CSS and flushes it from a requestAnimationFrame
@@ -1526,8 +1548,10 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
         // and everything that depends on them (skins.vector.js,
         // mediawiki.page.ready) never runs. The clock is left alone: it has to
         // start where the first real paint says it does.
+        const auto t_raf0 = std::chrono::steady_clock::now();
         eval_from_host(inst.get(), "typeof __nw_flush_raf === 'function' && __nw_flush_raf()", "<raf>",
                        rc, terr);
+        g_raf_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_raf0).count();
         drain_pending_scripts(host, report);
         if (!host.logs.empty() && host.logs.size() > 4000000) break;
     }
@@ -1569,8 +1593,25 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
     // The instance stays alive so the CLI can dispatch input events (--click /
     // --hover) after layout; js_shutdown() releases it.
     g_live_inst = std::move(inst);
+
+    if (std::getenv("NW_DEBUG_TIME")) {
+        const double total = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_total0).count();
+        const double net = (g_fetch_us - net0) / 1000.0;
+        const double accounted = g_boot_ms + g_eval_ms + g_timers_ms + g_raf_ms + g_ready_ms + net;
+        std::fprintf(stderr,
+                     "js-detail: boot %.0f | eval %.0f (reflow %.0f in %lld) | timers %.0f | "
+                     "raf %.0f | ready %.0f | network %.0f | other %.0f = %.0f\n",
+                     g_boot_ms, g_eval_ms, (g_reflow_us - reflow0) / 1000.0, g_reflow_count,
+                     g_timers_ms, g_raf_ms, g_ready_ms, net, total - accounted, total);
+    }
     return report;
 }
+
+// Public reflow counters: defined outside the anonymous namespace above so the
+// host's reflow hook (main.cpp) accumulates into the same object.
+long long g_reflow_us = 0;
+long long g_reflow_count = 0;
 
 // Public reflow API (outside the anonymous namespace so the CLI can register it).
 void set_reflow_hook(std::function<void()> fn) { g_reflow = std::move(fn); }

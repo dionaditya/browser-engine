@@ -292,29 +292,58 @@ int main(int argc, char** argv) {
         if (l) note_page_height(std::max(l->root ? l->root->height : 0.0f, l->content_height));
         return l;
     };
-    auto relayout = [&]() {
+    auto relayout = [&](bool verbose) {
+        const auto t0 = std::chrono::steady_clock::now();
         auto l = build_layout(doc_scrollbar);
+        const auto t1 = std::chrono::steady_clock::now();
         if (!l || !l->root) return l;
         const bool needs = l->root->height > g_viewport_height + 0.5f;
+        bool corrected = false;
         if (needs != doc_scrollbar) {
             doc_scrollbar = needs;
             l = build_layout(doc_scrollbar);
+            corrected = true;
         }
+        if (verbose && std::getenv("NW_DEBUG_TIME"))
+            std::fprintf(stderr, "reflow-layout: pass1 %.0fms | correction %s %.0fms | height %.0f\n",
+                         std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                         corrected ? "yes" : "no",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(),
+                         l && l->root ? l->root->height : 0.0);
         return l;
     };
+    auto relayout_plain = [&]() { return relayout(false); };
 
     // Re-run cascade + layout on demand: a script that mutates the DOM and then
     // reads offsetWidth/getBoundingClientRect gets real numbers back. Only the
     // subtrees the mutation natives recorded are re-cascaded; the hook falls
     // back to a document cascade when nothing was recorded.
     set_reflow_hook([&] {
+        const auto t_ref0 = std::chrono::steady_clock::now();
         apply_cascade_incremental(doc.get(), *sheet_ptr);
-        auto l = relayout();
+        auto l = relayout(true);
         (void)l;
+        // Attribute the seconds a geometry read costs: a script that mutates and
+        // measures pays a cascade + full relayout per read, and that lands inside
+        // the eval that asked, not in the layout phase.
+        g_reflow_us += static_cast<long long>(
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_ref0).count());
+        ++g_reflow_count;
     });
 
     // No layout has been published yet: the first geometry read must build it.
     mark_layout_dirty();
+
+    // Measured negative: fetching the parsed document's images *before* scripts
+    // (NW_PREFETCH_EARLY) overlaps them with the JS phase but starves a 1-core
+    // host — js phase went 6.0 s → 5.5–7.2 s across runs, eval 2.26 s → 2.5–3.2 s.
+    // Left off by default; the post-script prefetch stays where it was.
+    if (std::getenv("NW_PREFETCH_EARLY")) {
+        const auto early = collect_image_urls(doc.get(), page.base_url);
+        if (std::getenv("NW_DEBUG_TIME"))
+            std::fprintf(stderr, "phase: prefetch-early %zu images\n", early.size());
+        prefetch_images(early);
+    }
 
     const auto t_js0b = std::chrono::steady_clock::now();
     const JsReport js = run_scripts(doc.get(), page.base_url);
@@ -375,7 +404,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "phase: prefetch %zu images\n", urls.size());
         prefetch_images(urls);
     }
-    auto layout = relayout();
+    auto layout = relayout_plain();
     if (std::getenv("NW_DEBUG_TIME"))
         std::fprintf(stderr, "phase: layout %.0fms\n",
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count());
@@ -469,7 +498,7 @@ int main(int argc, char** argv) {
             if (layout_dirty()) {
                 clear_layout_dirty();
                 apply_cascade_incremental(doc.get(), *sheet_ptr);
-                auto l = relayout();
+                auto l = relayout_plain();
                 if (l && l->root) layout = std::move(l);
             }
             if (page_now >= until_ms && !layout_dirty()) break;
@@ -504,7 +533,7 @@ int main(int argc, char** argv) {
     };
     auto relayout_now = [&] {
         apply_cascade_incremental(doc.get(), *sheet_ptr);
-        auto l = relayout();
+        auto l = relayout_plain();
         if (l && l->root) layout = std::move(l);
     };
 
