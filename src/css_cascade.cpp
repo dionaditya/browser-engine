@@ -1519,6 +1519,40 @@ const Node* g_hover_node = nullptr;
 
 const Node* hover_node_for_cascade() { return g_hover_node; }
 
+namespace {
+// The inputs a cascade can depend on beyond recorded mutations: the document,
+// the pointer state, NW_STATE and the viewport width. A cascade that just ran
+// leaves all of them exactly as this snapshot says, so the next call with no
+// recorded mutations is provably a no-op — Nordstjernen's `ns_css_compute`
+// relies on the same rule (one style table, reused until something invalidates
+// it). Recorded after *every* cascade path, not only the empty one: the initial
+// load cascades straight through `apply_cascade`, and leaving the snapshot
+// stale made the first post-layout reflow re-cascade the whole document for
+// nothing (2.3 s on Wikipedia/Cairo).
+struct CascadeSignature {
+    const Node* doc = nullptr;
+    const Node* hover = nullptr;
+    std::string forced;
+    float width = -1;
+} g_last_cascade;
+
+void remember_cascade(const Node* doc, float width) {
+    const char* forced_env = std::getenv("NW_STATE");
+    g_last_cascade.doc = doc;
+    g_last_cascade.hover = hover_node_for_cascade();
+    g_last_cascade.forced = forced_env ? forced_env : "";
+    g_last_cascade.width = width;
+}
+
+bool cascade_is_noop(const Node* doc, float width) {
+    const char* forced_env = std::getenv("NW_STATE");
+    const std::string forced = forced_env ? forced_env : "";
+    return doc == g_last_cascade.doc && hover_node_for_cascade() == g_last_cascade.hover &&
+           forced == g_last_cascade.forced &&
+           std::fabs(width - g_last_cascade.width) < 0.01f;
+}
+}  // namespace
+
 bool state_forced(const std::string& name) {
     const char* env = std::getenv("NW_STATE");
     if (!env || !*env) return false;
@@ -2592,6 +2626,7 @@ void apply_cascade(Node* doc, const StyleSheet& sheet, float viewport_width) {
     // heavily while its scripts run would carry those roots into the first live
     // reflow and fall back to a full cascade on it.
     take_dirty_nodes();
+    remember_cascade(doc, viewport_width);
     report_cascade_stats("document");
 }
 
@@ -2607,6 +2642,7 @@ void apply_cascade_subtree(Node* root, const StyleSheet& sheet, float viewport_w
     stats_begin();
     const CascadeSetup& setup = build_setup(sheet, viewport_width);
     cascade_subtree_with(root, setup, viewport_width, doc ? root_font_size(doc) : 16.0f);
+    remember_cascade(doc, viewport_width);
     report_cascade_stats("subtree");
 }
 
@@ -2618,6 +2654,7 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
     auto full = [&](const char* why) {
         const auto t0 = std::chrono::steady_clock::now();
         apply_cascade(doc, sheet, viewport_width);
+        remember_cascade(doc, viewport_width);
         if (debug) {
             const auto t1 = std::chrono::steady_clock::now();
             const double ms =
@@ -2637,19 +2674,7 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
         // inputs that legitimately need a re-cascade here are the pointer state,
         // NW_STATE's forced states and the viewport width; anything else marks
         // its nodes dirty.
-        static const Node* last_hover = nullptr;
-        static std::string last_forced;
-        static float last_width = -1;
-        static const Node* last_doc = nullptr;
-        const char* forced_env = std::getenv("NW_STATE");
-        const std::string forced = forced_env ? forced_env : "";
-        if (doc == last_doc && hover_node_for_cascade() == last_hover &&
-            forced == last_forced && std::fabs(viewport_width - last_width) < 0.01f)
-            return;
-        last_hover = hover_node_for_cascade();
-        last_forced = forced;
-        last_width = viewport_width;
-        last_doc = doc;
+        if (cascade_is_noop(doc, viewport_width)) return;
         full("nothing recorded");
         return;
     }
@@ -2708,6 +2733,7 @@ void apply_cascade_incremental(Node* doc, const StyleSheet& sheet, float viewpor
                      "(setup %.1fms + walk %.1fms)\n",
                      roots.size(), elements, ms(t0, t2), ms(t0, t1), ms(t1, t2));
     }
+    remember_cascade(doc, viewport_width);
     report_cascade_stats("incremental");
 }
 
