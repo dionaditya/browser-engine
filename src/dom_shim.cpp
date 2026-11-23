@@ -1478,6 +1478,13 @@ const char* const kDomShim = R"NW_SHIM((function () {
   globalThis.addEventListener = function (type, fn) { addListener(globalThis, type, fn); };
   globalThis.removeEventListener = function () {};
   globalThis.dispatchEvent = function (ev) { return fire(globalThis, ev.type, ev); };
+  // The document lifecycle events were never fired, so frameworks that wait for
+  // DOMContentLoaded (MediaWiki's ResourceLoader processes its RLQ queue there)
+  // never started their deferred work — the skin modules were never requested.
+  globalThis.__nw_dom_ready = function () {
+    fire(document, 'DOMContentLoaded', { bubbles: false, cancelable: false });
+    fire(globalThis, 'load', { bubbles: false, cancelable: false });
+  };
 
   var log = function () {
     __nw_log(Array.prototype.slice.call(arguments).map(function (a) {

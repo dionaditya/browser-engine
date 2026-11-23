@@ -944,6 +944,15 @@ JsReport run_scripts(Node* doc, const std::string& base_url) {
 
     drain_pending_scripts(host, report);
 
+    // Fire DOMContentLoaded + load (deferred scripts and RLQ run here), then
+    // drain whatever they queued.
+    uint32_t ready_rc = 0;
+    std::string ready_err;
+    inst->call_with_strings("nw_js_eval",
+                            "typeof __nw_dom_ready === 'function' && __nw_dom_ready()", "<ready>",
+                            ready_rc, ready_err);
+    drain_pending_scripts(host, report);
+
     // Page code schedules work from timers and promise jobs; drain them so the
     // DOM it builds is present when layout runs.
     for (int i = 0; i < 4; ++i) {
