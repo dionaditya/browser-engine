@@ -60,8 +60,32 @@ using namespace nordwind;
 - (void)displayLinkFired:(id)link;
 @end
 
+// The CSS cursor kind the engine resolved for a point, as an AppKit cursor.
+// Without this the pointer stayed an arrow over every link and text field: the
+// engine already answered cursor_at() (the live view uses it for img.style.cursor)
+// but nothing asked it in the native window.
+static NSCursor* nw_cursor(int kind) {
+    switch (kind) {
+        case kCursorPointer: return [NSCursor pointingHandCursor];
+        case kCursorText: return [NSCursor IBeamCursor];
+        case kCursorCrosshair: return [NSCursor crosshairCursor];
+        case kCursorMove: return [NSCursor openHandCursor];
+        case kCursorGrab: return [NSCursor openHandCursor];
+        case kCursorGrabbing: return [NSCursor closedHandCursor];
+        case kCursorNotAllowed: return [NSCursor operationNotAllowedCursor];
+        case kCursorColResize: return [NSCursor resizeLeftRightCursor];
+        case kCursorRowResize: return [NSCursor resizeUpDownCursor];
+        case kCursorVerticalText: return [NSCursor IBeamCursorForVerticalLayout];
+        case kCursorCell: return [NSCursor crosshairCursor];
+        case kCursorWait: case kCursorProgress: return [NSCursor arrowCursor];
+        case kCursorZoomIn: case kCursorZoomOut: return [NSCursor crosshairCursor];
+        default: return [NSCursor arrowCursor];
+    }
+}
+
 @implementation NWPageView {
     NSTrackingArea* _tracking;
+    int _lastCursor;
 }
 
 - (BOOL)isFlipped { return YES; }          // top-left origin, like the engine
@@ -178,6 +202,11 @@ using namespace nordwind;
 - (void)mouseMoved:(NSEvent*)e {
     const NSPoint p = [self pagePoint:e];
     [self repaintIfChanged:view_move(_page, (float)p.x, (float)p.y)];
+    const int kind = view_cursor(_page, (float)p.x, (float)p.y);
+    if (kind != _lastCursor) {
+        _lastCursor = kind;
+        [nw_cursor(kind) set];
+    }
 }
 
 - (void)updateTrackingAreas {
